@@ -12,6 +12,11 @@
    * gives itself, the one it announces on the network, is shown under it and never changes
    * here.
    *
+   * With more than one timer, each has a **part** (docs/primitives.md §12.1): the primary at
+   * the start/finish, an alternate that backs it up, or a split gate. The part is picked on
+   * the timer's row and saved straight away, into the timing profile in use. The
+   * **Timing** card above the list holds the profiles, the split gates and the speed traps.
+   *
    * Under the list, **Found on the network** shows the timers that advertise themselves and
    * are not added yet. Each has an Add button that adds it in one click, with the name the
    * timer gives itself and the address it was found at. It can be renamed afterwards.
@@ -35,10 +40,21 @@
     CreateTimerRequest,
     DiscoveredTimer,
     TimerKind,
-    TimerView
+    TimerView,
+    TimingProfileRequest,
+    TimingProfiles
   } from '@gridfpv/types';
   import Page from '../Page.svelte';
   import ConfirmButton from '../lib/ConfirmButton.svelte';
+  import TimingCard from './TimingCard.svelte';
+  import {
+    emptyProfile,
+    followTrouble,
+    profileInUse,
+    roleOf,
+    roleValue,
+    setRole
+  } from '../lib/timing.js';
   import type { Session } from '../lib/session.svelte.js';
   import {
     clockSentence,
@@ -90,9 +106,68 @@
     }
   }
 
-  /** Read both lists. Each stands alone: one failing does not hide the other. */
+  // ── Each timer's part ──────────────────────────────────────────────────────
+  /** The timing profiles, or `undefined` before the first read lands. */
+  let timing = $state.raw<TimingProfiles | undefined>(undefined);
+  /** The profile in use: the one a timer's part is saved into. */
+  const inUse = $derived(profileInUse(timing));
+  /** Why the last change to the timing was refused, in the Director's words. */
+  let timingError = $state<string | undefined>(undefined);
+  /** True while a change to the timing is being saved. */
+  let timingSaving = $state(false);
+  /**
+   * Counts the changes tried. The part pickers are drawn again after each one, so a
+   * picker whose change was refused goes back to showing the part the timer has.
+   */
+  let timingTries = $state(0);
+
+  async function loadTiming() {
+    try {
+      const read = await session.getTiming();
+      // The page reads every couple of seconds; only a real change is passed on, so a
+      // field being typed in is not redrawn under the cursor.
+      if (JSON.stringify(read) !== JSON.stringify(timing)) timing = read;
+    } catch {
+      // Keep what we have. The timers list says when the Director cannot be reached.
+    }
+  }
+
+  /**
+   * Run one change to the timing and read it back. A refusal is shown above the list in
+   * the Director's own words.
+   */
+  async function changeTiming(change: () => Promise<unknown>) {
+    if (timingSaving) return;
+    timingSaving = true;
+    timingError = undefined;
+    try {
+      await change();
+    } catch (err) {
+      timingError = err instanceof Error ? err.message : String(err);
+    } finally {
+      timingSaving = false;
+      await loadTiming();
+      timingTries += 1;
+    }
+  }
+
+  /** Save the profile in use as `next`. With no profile yet, the first one is made. */
+  function saveProfile(next: TimingProfileRequest) {
+    const id = inUse?.id;
+    return changeTiming(() =>
+      id === undefined ? session.createTimingProfile(next) : session.updateTimingProfile(id, next)
+    );
+  }
+
+  /** Give a timer a part. The first part ever given makes a profile called Default. */
+  function choosePart(timer: AdapterId, value: string) {
+    const { id: _id, ...now } = inUse ?? { id: '', ...emptyProfile('Default') };
+    return saveProfile(setRole(now, timer, value));
+  }
+
+  /** Read every list. Each stands alone: one failing does not hide the others. */
   async function load() {
-    await Promise.all([loadTimers(), loadFound()]);
+    await Promise.all([loadTimers(), loadFound(), loadTiming()]);
   }
 
   // Read now, then every couple of seconds until the page closes.
@@ -232,6 +307,28 @@
       <Banner tone="danger" title="The timers could not be read.">{loadError}</Banner>
     {/if}
 
+    {#if timingError}
+      <div data-testid="timing-problem">
+        <Banner
+          tone="danger"
+          title="The timing was not changed."
+          ondismiss={() => (timingError = undefined)}>{timingError}</Banner
+        >
+      </div>
+    {/if}
+
+    {#if timers && timers.length > 0 && timing}
+      <TimingCard
+        {timing}
+        {timers}
+        busy={timingSaving}
+        onsave={saveProfile}
+        oncreate={(name) => changeTiming(() => session.createTimingProfile(emptyProfile(name)))}
+        onuse={(id) => changeTiming(() => session.useTimingProfile(id))}
+        ondelete={(id) => changeTiming(() => session.deleteTimingProfile(id))}
+      />
+    {/if}
+
     <Card elevation="sm">
       <div class="wrap">
         {#if timers === undefined}
@@ -243,6 +340,8 @@
             {#each timers as view (view.timer.id)}
               {@const status = view.status}
               {@const control = controlTrouble(view.timer, status)}
+              {@const follow = followTrouble(view.timer.name, status)}
+              {@const part = roleValue(roleOf(inUse, view.timer.id))}
               <li class="timer" aria-label={view.timer.name}>
                 <div class="main">
                   <div class="headline">
@@ -274,6 +373,11 @@
                       {/if}
                     </p>
                   {/if}
+                  {#if follow}
+                    <p class="problem" data-testid="timer-follow" title={follow.detail}>
+                      {follow.trouble}
+                    </p>
+                  {/if}
                   {#each timerProblems(view.timer.name, status) as problem (problem.code)}
                     <p class="problem" data-testid="timer-reported" title={problem.detail}>
                       {problem.trouble}
@@ -298,6 +402,35 @@
                   </p>
                 </div>
                 <div class="actions">
+                  {#if timing}
+                    <div
+                      class="part"
+                      title="Primary: the start/finish, and the default timer of a new heat. Alternate: backs the primary up at the same gate. Split: another gate on the course."
+                    >
+                      {#key timingTries}
+                        <Select
+                          value={part}
+                          aria-label="Part of {view.timer.name}"
+                          disabled={timingSaving}
+                          onchange={(e: Event) =>
+                            void choosePart(
+                              view.timer.id,
+                              (e.currentTarget as HTMLSelectElement).value
+                            )}
+                        >
+                          <option value="none">No part</option>
+                          <option value="primary">Primary</option>
+                          {#if inUse?.primary !== undefined && inUse.primary !== view.timer.id}
+                            <option value="alternate">Alternate</option>
+                            {#each inUse.splits as gate, index (gate.name)}
+                              <option value="split:{index}">{gate.name}</option>
+                            {/each}
+                            <option value="split:new">New split gate</option>
+                          {/if}
+                        </Select>
+                      {/key}
+                    </div>
+                  {/if}
                   {#if ontune && view.timer.kind === 'Oft'}
                     <Button
                       variant="secondary"
@@ -530,6 +663,9 @@
     align-items: center;
     gap: var(--gf-space-2);
     flex-shrink: 0;
+  }
+  .part {
+    width: 10.5rem;
   }
   .form {
     display: flex;

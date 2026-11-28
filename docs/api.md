@@ -220,6 +220,10 @@ Director on a machine with no screen, open an SSH tunnel to it
 | `GET /timers/{id}/profiles`, `POST /timers/{id}/profiles` | A timer's saved seat profiles and which one is active; save settings as a new one |
 | `PUT /timers/{id}/profiles/{pid}`, `DELETE /timers/{id}/profiles/{pid}` | Rename a profile or replace its settings; remove one. Neither writes to the timer |
 | `POST /timers/{id}/profiles/{pid}/apply` | Write a profile to its timer, with the same readback as a settings write. The profile becomes the active one |
+| `GET /timing` | Every timing profile and which is in use (`docs/primitives.md` §12.1): the primary, its alternates, the split gates, the speed traps and the speed unit |
+| `POST /timing/profiles` | Save a new timing profile. The first one saved is put in use |
+| `PUT /timing/profiles/{pid}`, `DELETE /timing/profiles/{pid}` | Change or remove a timing profile. Removing the one in use leaves none in use |
+| `PUT /timing/active` | Choose the timing profile in use: `{"profile": "<id>"}`, or `{}` for none |
 | `GET /formats`, `POST /formats`, `PUT /formats/{id}`, `DELETE /formats/{id}` | The saved formats. A new Director starts with four |
 
 **A timer is followed to a new address.** An OFT timer has an id of its own. The Director
@@ -252,6 +256,17 @@ written to a timer when a race starts.
 `profiles.json`. Applying one is the only profile call that writes to the timer. A console
 compares the active profile with the timer's settings to say whether the timer has been
 changed since.
+
+**A timing profile is the Director's saved answer to "which timer does what"**, kept in
+`timing.json`. A timer is named by its handle and can have one part only. When a race
+starts, the profile in use is written into the race's `RaceSetup.timing`, so a later change
+to the profile changes no race already flown. In the event snapshot each race then has
+`timing` (the split gates' names, the speed traps, the unit, the alternates) and each seat
+has `alternates` (every crossing an alternate gave and what became of it) and `splits`
+(split times and speeds, lap by lap). A speed is in millimetres a second. Saving the
+primary's settings, or changing the profile, also writes the primary's channels to every
+other timer in the profile; a timer that could not be set says why in `follow_problem` on
+its status.
 
 **A saved format is a template.** Setting one on a phase copies it into the event's log, so
 changing or deleting a saved format never changes a phase that uses it. They are kept in

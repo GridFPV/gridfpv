@@ -5,17 +5,21 @@
    *
    * Seats belong to a timer, so the page shows one timer at a time: the one named in the
    * URL, or the first one that is connected. With more than one timer a box at the top
-   * picks between them. Everything under it is {@link TimerSeats}.
+   * picks between them. Everything under it is {@link TimerSeats}. With a timing profile in
+   * use (docs/primitives.md §12.1) the primary is the one shown first, and a timer that
+   * follows it says so: its channels are the primary's, and are set there.
    *
    * The timer list (names and status) is read here, again every {@link TIMER_POLL_MS}, and
    * handed down. Timers are added and removed on the Timers page.
    */
   import { Banner, Card, Select, StatusPill } from '@gridfpv/components';
-  import type { AdapterId, TimerView } from '@gridfpv/types';
+  import type { AdapterId, TimerView, TimingProfiles } from '@gridfpv/types';
   import Page from '../Page.svelte';
   import { formatHash } from '../lib/route.js';
   import type { Session } from '../lib/session.svelte.js';
+  import { timerName } from '../lib/seats.js';
   import { TIMER_POLL_MS } from '../lib/timers.js';
+  import { profileInUse, roleLabel, roleOf } from '../lib/timing.js';
   import TimerSeats from './TimerSeats.svelte';
 
   let {
@@ -42,20 +46,49 @@
     }
   }
 
+  /** The timing profiles: which timer is the primary and which follow it. */
+  let timing = $state.raw<TimingProfiles | undefined>(undefined);
+
+  async function loadTiming() {
+    try {
+      const read = await session.getTiming();
+      if (JSON.stringify(read) !== JSON.stringify(timing)) timing = read;
+    } catch {
+      // Keep what we have: the page works without it.
+    }
+  }
+
   $effect(() => {
     void loadTimers();
-    const poll = setInterval(() => void loadTimers(), TIMER_POLL_MS);
+    void loadTiming();
+    const poll = setInterval(() => {
+      void loadTimers();
+      void loadTiming();
+    }, TIMER_POLL_MS);
     return () => clearInterval(poll);
   });
 
   /** Timers whose seats Grid can set. A RotorHazard timer's are set on its own pages for now. */
   const tunable = $derived((timers ?? []).filter((view) => view.timer.kind === 'Oft'));
   /** The timer on the page: the one named, else the first connected one, else the first. */
+  const profile = $derived(profileInUse(timing));
   const shown = $derived(
     named !== undefined
       ? (timers ?? []).find((view) => view.timer.id === named)
-      : (tunable.find((view) => view.status.connected) ?? tunable[0])
+      : (tunable.find((view) => view.timer.id === profile?.primary) ??
+          tunable.find((view) => view.status.connected) ??
+          tunable[0])
   );
+  /** The shown timer's part in the profile in use: "Primary", "Alternate", a gate's name. */
+  const part = $derived(shown ? roleLabel(profile, shown.timer.id) : '');
+  /** The primary's name, when the shown timer follows it. */
+  const follows = $derived.by(() => {
+    if (!shown || !profile?.primary) return undefined;
+    const role = roleOf(profile, shown.timer.id).part;
+    return role === 'alternate' || role === 'split'
+      ? timerName(timers ?? [], profile.primary)
+      : undefined;
+  });
   const timersHref = formatHash({ kind: 'page', page: 'timers' });
 </script>
 
@@ -94,12 +127,23 @@
             onchange={(e: Event) => onpick((e.currentTarget as HTMLSelectElement).value)}
           >
             {#each tunable as view (view.timer.id)}
-              <option value={view.timer.id}>{view.timer.name}</option>
+              {@const role = roleLabel(profile, view.timer.id)}
+              <option value={view.timer.id}>{view.timer.name}{role ? ` (${role})` : ''}</option>
             {/each}
           </Select>
         </label>
       {:else}
         <span class="timer-name" data-testid="timer-name">{shown.timer.name}</span>
+      {/if}
+      {#if part}
+        <span
+          class="part"
+          data-testid="timer-part"
+          title={follows === undefined
+            ? 'The start/finish. Its channels are put on every other timer in the timing profile.'
+            : `Its channels are ${follows}'s, and are set there. Its levels are its own.`}
+          >{part}</span
+        >
       {/if}
       {#if shown.status.connected}
         <StatusPill status="Connected" label="Connected" size="sm" />
@@ -117,7 +161,7 @@
     </div>
     <!-- Keyed on the timer, so another timer starts a fresh draft and a fresh live feed. -->
     {#key shown.timer.id}
-      <TimerSeats {session} timer={shown.timer.id} {timers} />
+      <TimerSeats {session} timer={shown.timer.id} {timers} {follows} />
     {/key}
   {/if}
 </Page>
@@ -155,6 +199,15 @@
   .own-name {
     color: var(--gf-text-muted);
     font-size: var(--gf-font-size-sm);
+  }
+  .part {
+    padding: 0 var(--gf-space-2);
+    border: 1px solid var(--gf-border-strong);
+    border-radius: var(--gf-radius-sm);
+    color: var(--gf-text-muted);
+    font-size: var(--gf-font-size-xs);
+    text-transform: uppercase;
+    letter-spacing: var(--gf-tracking-caps);
   }
   .address {
     color: var(--gf-text-muted);

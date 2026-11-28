@@ -149,9 +149,14 @@ export function canChoose(source: SeatSource): boolean {
   return source.unavailable === undefined;
 }
 
-/** The source a new heat starts on: the first connected timer with seats, else the bench. */
-export function defaultSource(sources: readonly SeatSource[]): SeatSource {
+/**
+ * The source a new heat starts on. The **default timer** when there is one and it can be
+ * chosen: the primary of the timing profile in use (docs/primitives.md §12.1). Otherwise
+ * the first connected timer with seats, else the bench.
+ */
+export function defaultSource(sources: readonly SeatSource[], preferred?: AdapterId): SeatSource {
   return (
+    sources.find((source) => source.id === preferred && !source.bench && canChoose(source)) ??
     sources.find((source) => !source.bench && source.connected && canChoose(source)) ??
     sources.find((source) => source.bench) ??
     benchSource()
@@ -164,10 +169,11 @@ export function defaultSource(sources: readonly SeatSource[]): SeatSource {
  */
 export function chosenSource(
   sources: readonly SeatSource[],
-  picked: AdapterId | undefined
+  picked: AdapterId | undefined,
+  preferred?: AdapterId
 ): SeatSource {
   const match = sources.find((source) => source.id === picked);
-  return match && canChoose(match) ? match : defaultSource(sources);
+  return match && canChoose(match) ? match : defaultSource(sources, preferred);
 }
 
 /** What a source is called in the "Timed by" list, with the reason when it cannot be chosen. */

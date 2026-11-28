@@ -1683,6 +1683,7 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
     assert_eq!(view.splits, vec!["Far end".to_owned()]);
     assert_eq!(view.traps[0].name, "Front straight");
     assert_eq!(view.alternates, vec![alternate_id.clone()]);
+    assert_eq!(view.speed_unit, SpeedUnit::Mph);
 
     // A pass that arrives just after the stop still belongs to the race, from any of
     // its timers: the pilot crossed before the stop and the timer said so a moment late.

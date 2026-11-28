@@ -79,14 +79,24 @@
   let {
     session,
     timer: timerProp,
-    timers
+    timers,
+    follows = undefined
   }: {
     session: Session;
     /** The timer's id. A wire handle: it is never shown. */
     timer: AdapterId;
     /** The timer list, as the Seats page last read it. This timer is in it. */
     timers: readonly TimerView[];
+    /**
+     * The name of the primary timer this one follows, when it is an alternate or at a split
+     * gate (docs/primitives.md §12.1). Its channels and which seats are on come from the
+     * primary, so they are shown here and set there. Its levels are its own.
+     */
+    follows?: string | undefined;
   } = $props();
+
+  /** Why a channel field cannot be changed here, as a tooltip. */
+  const followTitle = $derived(follows === undefined ? undefined : `Set on ${follows}`);
 
   const say = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
@@ -603,10 +613,9 @@
         {#snippet actions()}
           <Button
             variant="secondary"
-            disabled={nextSeat(draft!) === undefined}
-            title={nextSeat(draft!) === undefined
-              ? 'This timer already has all 8 seats.'
-              : undefined}
+            disabled={follows !== undefined || nextSeat(draft!) === undefined}
+            title={followTitle ??
+              (nextSeat(draft!) === undefined ? 'This timer already has all 8 seats.' : undefined)}
             onclick={add}>+ Add seat</Button
           >
         {/snippet}
@@ -636,6 +645,8 @@
                   <Select
                     size="sm"
                     aria-label="{label} channel"
+                    disabled={follows !== undefined}
+                    title={followTitle}
                     value={pickerValue(mhz)}
                     onchange={(e: Event) =>
                       pickChannel(position, (e.currentTarget as HTMLSelectElement).value)}
@@ -657,6 +668,8 @@
                       min="1"
                       step="1"
                       aria-label="{label} frequency in MHz"
+                      disabled={follows !== undefined}
+                      title={followTitle}
                       bind:value={seat.mhz}
                     />
                     <span class="unit">MHz</span>
@@ -668,6 +681,8 @@
                     type="checkbox"
                     role="switch"
                     aria-label="{label} on"
+                    disabled={follows !== undefined}
+                    title={followTitle}
                     bind:checked={seat.enabled}
                   />
                   <span>{seat.enabled ? 'On' : 'Off'}</span>

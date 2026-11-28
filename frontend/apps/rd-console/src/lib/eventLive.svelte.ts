@@ -32,13 +32,16 @@ import type {
   RaceId,
   RaceSignal,
   SavedFormat,
+  AdapterId,
   SeatChannel,
   TimerView,
+  TimingProfiles,
   VideoSettings,
   VideoStatus
 } from '@gridfpv/types';
 import { buildNames, type Names } from './names.js';
 import { seatSources, type SeatSource } from './seats.js';
+import { defaultTimer } from './timing.js';
 import type { Session } from './session.svelte.js';
 import { TIMER_POLL_MS } from './timers.js';
 
@@ -65,6 +68,11 @@ export type LiveSession = Pick<
    * has no timers; seats are then named without a channel.
    */
   listChannels?: () => Promise<SeatChannel[]>;
+  /**
+   * The timing profiles and which is in use. Left out by a stand-in that has none; there
+   * is then no default timer and speeds are shown in km/h.
+   */
+  getTiming?: () => Promise<TimingProfiles>;
 };
 
 /** How often to ask which channel each seat is on, in milliseconds. They change rarely. */
@@ -108,6 +116,13 @@ export class EventLive {
    * every seat's name (see `names.seat`). A read that fails keeps the last answer.
    */
   channels = $state.raw<SeatChannel[]>([]);
+  /**
+   * The timing profiles and which is in use (docs/primitives.md §12.1), read with the
+   * timer list. `undefined` until read. A read that fails keeps the last answer.
+   */
+  timing = $state.raw<TimingProfiles | undefined>(undefined);
+  /** The default timer: the one a new heat is put on unless another is picked. */
+  defaultTimer: AdapterId | undefined = $derived(defaultTimer(this.timing));
   /** What a heat can be timed by: every timer, then the bench. */
   seatSources: SeatSource[] = $derived(seatSources(this.timers));
   /** The one resolver from ids to names for this event. */
@@ -314,6 +329,13 @@ export class EventLive {
       // The list is read every couple of seconds; only a real change is passed on.
       if (JSON.stringify(timers) !== JSON.stringify(this.timers)) this.timers = timers;
       this.timersLoaded = true;
+    } catch {
+      // Keep what we have.
+    }
+    try {
+      const timing = await this.#session.getTiming?.();
+      if (this.#stopped || timing === undefined) return;
+      if (JSON.stringify(timing) !== JSON.stringify(this.timing)) this.timing = timing;
     } catch {
       // Keep what we have.
     }

@@ -7,6 +7,7 @@
  * ("Qualifying Heat 1 · race 2"); pilots, seats and timers go through `lib/names.ts`.
  */
 import type {
+  AdapterId,
   EventView,
   LogRef,
   PhaseId,
@@ -25,6 +26,7 @@ import type { Names } from './names.js';
 import { racesOfHeat } from './phases.js';
 import { raceStateLabel } from './run.js';
 import { isBench } from './seats.js';
+import { standInFor } from './timing.js';
 
 /** A race's number in its heat, counted from 1, discarded races included. 0 if not found. */
 export function raceNumber(view: EventView, race: RaceView): number {
@@ -215,6 +217,12 @@ export interface LapRow {
   micros?: number;
   /** Whether this is the seat's best lap. */
   best: boolean;
+  /**
+   * The alternate timer whose crossing this is: the primary missed the pass, so the
+   * alternate's stands in. A handle; show it through `names.timer`. Left out for a pass
+   * the primary heard.
+   */
+  standIn?: AdapterId;
 }
 
 /**
@@ -223,12 +231,18 @@ export interface LapRow {
  */
 export function lapRows(seat: RaceSeatView): LapRow[] {
   const rows: LapRow[] = [];
+  /** The alternate that stood in for a crossing, as a key to spread in only when there is one. */
+  const heardBy = (crossing: LogRef): Pick<LapRow, 'standIn'> => {
+    const standIn = standInFor(seat, crossing);
+    return standIn === undefined ? {} : { standIn };
+  };
   if (seat.hole_shot) {
     rows.push({
       kind: 'holeshot',
       crossing: seat.hole_shot.crossing,
       at: seat.hole_shot.at,
-      best: false
+      best: false,
+      ...heardBy(seat.hole_shot.crossing)
     });
   }
   let number = 0;
@@ -239,7 +253,8 @@ export function lapRows(seat: RaceSeatView): LapRow[] {
         kind: lap.restart ? 'restart' : 'timerRestart',
         crossing: lap.crossing,
         at: lap.ended_at,
-        best: false
+        best: false,
+        ...heardBy(lap.crossing)
       });
       continue;
     }
@@ -252,7 +267,8 @@ export function lapRows(seat: RaceSeatView): LapRow[] {
       at: lap.ended_at,
       number,
       micros: lap.micros,
-      best
+      best,
+      ...heardBy(lap.crossing)
     });
   }
   return rows;

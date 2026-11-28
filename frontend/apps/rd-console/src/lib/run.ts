@@ -5,6 +5,7 @@
 import type {
   DiscardReason,
   LapView,
+  LogRef,
   PhaseView,
   PilotId,
   RaceSeatView,
@@ -12,6 +13,23 @@ import type {
 } from '@gridfpv/types';
 import type { Names } from './names.js';
 import { isBench } from './seats.js';
+import {
+  fastestThroughTraps,
+  formatSpeed,
+  gateName,
+  hasSplitsOrTraps,
+  lapTiming,
+  latestSpeed,
+  latestSplit,
+  speedCells,
+  speedUnitOf,
+  splitsInTheAir,
+  splitsOfLap,
+  standInFor,
+  trapStretch,
+  type SpeedCell,
+  type SplitCell
+} from './timing.js';
 
 /** What the big clock shows. Times are in milliseconds, as `RaceClock` takes them. */
 export interface ClockReading {
@@ -83,6 +101,71 @@ export interface SeatRow {
    * to it while the race is flown. `pilot` and `who` are then whoever has it now.
    */
   open: boolean;
+  /**
+   * The laps an alternate timer stood in for (the primary missed the pass): the crossing
+   * that ended each, and that timer's name. Left out when there are none.
+   */
+  standIns?: ReadonlyMap<LogRef, string>;
+  /** The alternate timer that alone heard the hole shot, by name. */
+  holeShotStandIn?: string;
+  /** The seat's split and speeds, in a race with split gates or traps that has some. */
+  timing?: SeatTiming;
+}
+
+/** The one line of split and speed on a seat card. */
+export interface SeatTiming {
+  /** The last split of the lap being flown now. */
+  split?: SplitCell;
+  /** The last speed of the lap being flown now. */
+  speed?: SpeedCell;
+  /** The speeds of the seat's last finished lap. */
+  last: SpeedCell[];
+}
+
+/**
+ * A seat's split and speeds for its card: the lap in the air, and the speeds of the last
+ * of `laps`. `undefined` in a race with no split gate or trap, and when there is nothing yet.
+ */
+export function seatTiming(
+  race: Pick<RaceView, 'timing'>,
+  seat: Pick<RaceSeatView, 'splits'>,
+  laps: readonly LapView[]
+): SeatTiming | undefined {
+  if (!hasSplitsOrTraps(race)) return undefined;
+  const unit = speedUnitOf(race);
+  const air = splitsInTheAir(seat);
+  const split = latestSplit(race.timing, air);
+  const speed = latestSpeed(race.timing, air, unit);
+  const done = laps.at(-1);
+  const last = done ? speedCells(race.timing, splitsOfLap(seat, done.crossing), unit) : [];
+  if (split === undefined && speed === undefined && last.length === 0) return undefined;
+  return {
+    ...(split === undefined ? {} : { split }),
+    ...(speed === undefined ? {} : { speed }),
+    last
+  };
+}
+
+/** What only a race with more than one timer adds to a seat row. Empty for any other. */
+function timingOfSeat(
+  race: RaceView,
+  seat: RaceSeatView,
+  laps: readonly LapView[],
+  names: Names,
+  holeShot: boolean
+): Pick<SeatRow, 'standIns' | 'holeShotStandIn' | 'timing'> {
+  const standIns = new Map<LogRef, string>();
+  for (const lap of laps) {
+    const adapter = standInFor(seat, lap.crossing);
+    if (adapter !== undefined) standIns.set(lap.crossing, names.timer(adapter));
+  }
+  const first = holeShot && seat.hole_shot ? standInFor(seat, seat.hole_shot.crossing) : undefined;
+  const timing = seatTiming(race, seat, laps);
+  return {
+    ...(standIns.size > 0 ? { standIns } : {}),
+    ...(first === undefined ? {} : { holeShotStandIn: names.timer(first) }),
+    ...(timing === undefined ? {} : { timing })
+  };
 }
 
 /** The rows for a race in progress: one per seat of its lineup, with the laps so far. */
@@ -108,7 +191,9 @@ export function raceSeatRows(race: RaceView, names: Names): SeatRow[] {
         onCourse: counted.length > 0,
         falseStart: false,
         out: false,
-        open: true
+        open: true,
+        // The seat's hole shot was before this pilot took it, so it is not theirs to mark.
+        ...timingOfSeat(race, seat, counted, names, false)
       };
     }
     const laps = counted;
@@ -129,7 +214,8 @@ export function raceSeatRows(race: RaceView, names: Names): SeatRow[] {
       onCourse: seat.hole_shot !== undefined || laps.length > 0,
       falseStart: seat.false_start,
       out: seat.out,
-      open: seat.pilot === undefined
+      open: seat.pilot === undefined,
+      ...timingOfSeat(race, seat, laps, names, true)
     };
   });
 }
@@ -258,6 +344,78 @@ export interface LapRow {
   micros: number;
   /** Whether it is the fastest lap of its pilot on its seat. */
   best: boolean;
+  /** The alternate timer that alone heard the pass that ended the lap, by name. */
+  standIn?: string;
+  /** The lap's split times, in course order. Empty for a lap with none. */
+  splits: SplitCell[];
+  /** The lap's speeds, in the order the traps were set up. Empty for a lap with none. */
+  speeds: SpeedCell[];
+}
+
+/** The split and speed columns of the All laps table. Both empty for a race on one timer. */
+export interface LapColumns {
+  /** One per split gate, in course order. */
+  splits: { gate: number; name: string }[];
+  /** One per speed trap. `stretch` says what it measures. */
+  traps: { trap: number; name: string; stretch: string }[];
+}
+
+/** The split and speed columns a race's All laps table has. */
+export function lapColumns(race: Pick<RaceView, 'timing'>): LapColumns {
+  const timing = race.timing;
+  return {
+    splits: (timing?.splits ?? []).map((_, index) => ({
+      gate: index + 1,
+      name: gateName(timing, index + 1)
+    })),
+    traps: (timing?.traps ?? []).map((trap, index) => ({
+      trap: index,
+      name: trap.name,
+      stretch: trapStretch(timing, trap)
+    }))
+  };
+}
+
+/** The fastest pass through one trap, ready to show. */
+export interface TrapBestRow {
+  trap: number;
+  /** The trap's name. */
+  name: string;
+  /** What the trap measures: "Start/finish to Far end, 25 m". */
+  stretch: string;
+  /** "72.4 km/h". */
+  speed: string;
+  /** Who flew it: a callsign, or the seat's name for an open seat nobody held. */
+  who: string;
+}
+
+/**
+ * The fastest pass through each trap of a race, in the order the traps were set up. A trap
+ * nobody has been through is left out. On an open seat the pass is the pilot's whose stint
+ * the lap is in (or who holds the seat, for the lap in the air); failing that, the seat's.
+ */
+export function trapBestRows(race: RaceView, names: Names): TrapBestRow[] {
+  const unit = speedUnitOf(race);
+  return fastestThroughTraps(race).map((best) => {
+    const seat = race.seats[best.seat];
+    const pilot =
+      seat.pilot ??
+      (best.crossing === undefined
+        ? seat.holder
+        : seat.stints.find((stint) => stint.laps.some((lap) => lap.crossing === best.crossing))
+            ?.pilot);
+    const trap = race.timing?.traps[best.trap];
+    return {
+      trap: best.trap,
+      name: best.name,
+      stretch: trap ? trapStretch(race.timing, trap) : best.name,
+      speed: formatSpeed(best.mmPerS, unit),
+      who:
+        pilot === undefined
+          ? names.seatWho('Open', seat.adapter, seat.seat, best.seat)
+          : names.pilot(pilot)
+    };
+  });
 }
 
 /**
@@ -275,7 +433,8 @@ export function allLapRows(race: RaceView, names: Names): LapRow[] {
     const push = (laps: LapView[], pilot: PilotId | undefined) => {
       const flown = laps.filter(counts);
       const fastest = Math.min(...flown.map((lap) => lap.micros));
-      flown.forEach((lap, at) =>
+      flown.forEach((lap, at) => {
+        const standIn = standInFor(seat, lap.crossing);
         rows.push({
           key: `${seatKey}/${lap.crossing}`,
           seatKey,
@@ -287,9 +446,11 @@ export function allLapRows(race: RaceView, names: Names): LapRow[] {
           best:
             pilot !== undefined &&
             lap.micros === fastest &&
-            at === flown.findIndex((l) => l.micros === fastest)
-        })
-      );
+            at === flown.findIndex((l) => l.micros === fastest),
+          ...(standIn === undefined ? {} : { standIn: names.timer(standIn) }),
+          ...lapTiming(race, seat, lap.crossing)
+        });
+      });
     };
     if (seat.pilot !== undefined) {
       push(seat.laps, seat.pilot);

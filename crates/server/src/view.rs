@@ -15,7 +15,7 @@ use gridfpv_engine::state::EventState;
 use gridfpv_events::{
     AdapterId, ClassId, DiscardReason, EndCondition, Format, LapRules, LogRef, PhaseDef, PhaseId,
     PilotId, ProtestId, ProtestOutcome, RaceId, RemovalReason, SeatRef, SignupRules, SourceTime,
-    SpeedTrap, StartOwner,
+    SpeedTrap, SpeedUnit, StartOwner,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -492,6 +492,8 @@ pub struct RaceTimingView {
     pub splits: Vec<String>,
     /// The speed traps. A speed names its trap by its place here, counted from 0.
     pub traps: Vec<SpeedTrap>,
+    /// The unit to show this race's speeds in.
+    pub speed_unit: SpeedUnit,
 }
 
 /// A crossing an alternate timer gave, and what became of it.
@@ -911,6 +913,7 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
                 .collect(),
             splits: timing.splits.iter().map(|gate| gate.name.clone()).collect(),
             traps: timing.traps.clone(),
+            speed_unit: timing.speed_unit,
         }),
         seats: race
             .setup

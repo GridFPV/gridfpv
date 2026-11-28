@@ -68,6 +68,8 @@
           hole_shot: { crossing: 1, at: startedAt + HOLE_SHOT * S },
           laps,
           uncounted: [],
+          alternates: [],
+          splits: [],
           best_lap_micros: Math.round(Math.min(...LAPS) * S),
           total_micros: at - (startedAt + HOLE_SHOT * S)
         }

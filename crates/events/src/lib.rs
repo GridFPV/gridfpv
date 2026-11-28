@@ -411,6 +411,21 @@ pub struct RaceTiming {
     /// The **speed traps**: two gates with a known distance between them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub traps: Vec<SpeedTrap>,
+    /// The unit this race's speeds are shown in. For views only: a speed is stored in
+    /// millimetres a second whatever this says.
+    #[serde(default)]
+    pub speed_unit: SpeedUnit,
+}
+
+/// The unit speeds are shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub enum SpeedUnit {
+    /// Kilometres an hour.
+    #[default]
+    Kmh,
+    /// Miles an hour.
+    Mph,
 }
 
 impl RaceTiming {

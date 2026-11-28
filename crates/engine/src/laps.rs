@@ -1586,6 +1586,7 @@ mod timing_tests {
                 },
             ],
             traps: Vec::new(),
+            speed_unit: Default::default(),
         }
     }
 
@@ -2389,6 +2390,7 @@ mod timing_tests {
                 }],
             }],
             traps: Vec::new(),
+            speed_unit: Default::default(),
         };
         let events = vec![
             started(Some(timing)),

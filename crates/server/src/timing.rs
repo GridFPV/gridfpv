@@ -28,6 +28,7 @@ use std::collections::BTreeSet;
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+pub use gridfpv_events::SpeedUnit;
 use gridfpv_events::{
     AdapterId, GateIndex, LineupEntry, RaceTiming, SeatPair, SeatRef, SpeedTrap, SplitGate,
     TimingSource,
@@ -46,17 +47,6 @@ pub const TIMING_FILE: &str = "timing.json";
 
 /// The longest stretch a speed trap may have: ten kilometres, in millimetres.
 pub const MAX_TRAP_MM: u32 = 10_000_000;
-
-/// The unit speeds are shown in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "bindings/")]
-pub enum SpeedUnit {
-    /// Kilometres an hour.
-    #[default]
-    Kmh,
-    /// Miles an hour.
-    Mph,
-}
 
 /// One split gate in a profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -259,7 +249,7 @@ impl TimingProfileRequest {
 /// itself, so the number holds when the timer is off or a seat is switched off. Any other
 /// handle is numbered by its place in the seats the timer reported.
 pub fn seat_number(reported: &[SeatRef], seat: &SeatRef) -> Option<u32> {
-    if !seat.0.is_empty() && seat.0.bytes().all(|b| b.is_ascii_digit()) {
+    if numbered(seat) {
         return seat.0.parse::<u32>().ok().and_then(|n| n.checked_add(1));
     }
     reported
@@ -268,16 +258,23 @@ pub fn seat_number(reported: &[SeatRef], seat: &SeatRef) -> Option<u32> {
         .map(|index| index as u32 + 1)
 }
 
+/// Whether a seat handle is a number: a seat counted from 0, as an OFT seat and a
+/// RotorHazard node are.
+fn numbered(seat: &SeatRef) -> bool {
+    !seat.0.is_empty() && seat.0.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The seat on another timer that is the same seat as `seat` on the primary.
+///
+/// A timer that numbers its seats is not asked whether it has the seat: seat 3 there is
+/// "2", whatever it last listed. The list a timer gave when it connected goes stale when
+/// seats are added to it, and a pair for a seat it does not have costs nothing (no pass
+/// ever comes on it). Only a timer that names its seats is matched through its list.
 fn same_seat(primary: &[SeatRef], theirs: &[SeatRef], seat: &SeatRef) -> Option<SeatRef> {
-    if theirs.is_empty() {
-        // The timer has said nothing since the Director started (it is off, or still
-        // connecting). A handle that is a number means the same seat on any timer; any
-        // other handle cannot be matched until the timer has listed its seats.
-        let numbered = !seat.0.is_empty() && seat.0.bytes().all(|b| b.is_ascii_digit());
-        return numbered.then(|| seat.clone());
-    }
     let number = seat_number(primary, seat)?;
+    if theirs.iter().all(numbered) {
+        return Some(SeatRef((number - 1).to_string()));
+    }
     theirs
         .iter()
         .find(|candidate| seat_number(theirs, candidate) == Some(number))
@@ -337,6 +334,7 @@ pub fn race_timing(
             })
             .collect(),
         traps: profile.traps.clone(),
+        speed_unit: profile.speed_unit,
     })
 }
 
@@ -792,11 +790,13 @@ mod tests {
             pairs(&timing.alternates[0]),
             vec![("0", "0"), ("1", "1"), ("3", "3")]
         );
-        // A timer with fewer seats covers the ones it has.
+        // A timer that listed fewer seats is still paired for every seat: the list is from
+        // when it connected and seats may have been added since. A seat it does not have
+        // gives no pass, so the pair costs nothing.
         assert_eq!(timing.splits[0].name, "Split 1");
         assert_eq!(
             pairs(&timing.splits[0].sources[0]),
-            vec![("0", "0"), ("1", "1")]
+            vec![("0", "0"), ("1", "1"), ("3", "3")]
         );
         // A timer that has said nothing yet is taken to number its seats the same way.
         assert_eq!(
@@ -804,6 +804,7 @@ mod tests {
             vec![("0", "0"), ("1", "1"), ("3", "3")]
         );
         assert_eq!(timing.traps, profile.traps);
+        assert_eq!(timing.speed_unit, SpeedUnit::Mph);
     }
 
     #[test]
@@ -825,9 +826,11 @@ mod tests {
             entry("nh", "green"),
         ];
         let timing = race_timing(&profile, &lineup, &timers).unwrap();
+        // (The alternate listed two seats. It numbers them, so the third is paired too;
+        // if it really has no third seat, no pass comes on it.)
         assert_eq!(
             pairs(&timing.alternates[0]),
-            vec![("red", "0"), ("blue", "1")]
+            vec![("red", "0"), ("blue", "1"), ("green", "2")]
         );
         // And the other way round.
         let timers = [view("nh", &["0", "1"]), view("b1", &["red", "blue"])];
@@ -837,17 +840,65 @@ mod tests {
     }
 
     #[test]
-    fn a_named_seat_cannot_be_matched_to_a_timer_that_has_listed_no_seats() {
+    fn a_named_seat_is_matched_by_its_place_to_a_timer_that_has_listed_no_seats() {
         let profile = TimingProfileRequest {
             name: "Mixed".into(),
             primary: Some(id("nh")),
             alternates: vec![id("b1")],
             ..Default::default()
         };
+        // The alternate is off. The primary's second seat is seat 2, which is "1" on a
+        // timer that numbers its seats.
         let timers = [view("nh", &["red", "blue"]), view("b1", &[])];
-        let timing = race_timing(&profile, &[entry("nh", "red")], &timers).unwrap();
+        let timing = race_timing(&profile, &[entry("nh", "blue")], &timers).unwrap();
+        assert_eq!(pairs(&timing.alternates[0]), vec![("blue", "1")]);
+    }
+
+    #[test]
+    fn a_seat_the_primary_never_listed_cannot_be_matched() {
+        let profile = TimingProfileRequest {
+            name: "Mixed".into(),
+            primary: Some(id("nh")),
+            alternates: vec![id("b1")],
+            ..Default::default()
+        };
+        let timers = [view("nh", &["red"]), view("b1", &["0", "1"])];
+        let timing = race_timing(&profile, &[entry("nh", "ghost")], &timers).unwrap();
         // The alternate is still named, with no seats: it gives nothing this race.
         assert!(timing.alternates[0].seats.is_empty());
+    }
+
+    #[test]
+    fn a_timer_whose_listed_seats_went_stale_is_still_paired_for_seats_added_since() {
+        let profile = TimingProfileRequest {
+            name: "Stale".into(),
+            primary: Some(id("nh")),
+            alternates: vec![id("b1")],
+            ..Default::default()
+        };
+        // The alternate listed one seat when it connected. Grid has since put the
+        // primary's four channels on it.
+        let timers = [view("nh", &["0", "1", "2", "3"]), view("b1", &["0"])];
+        let lineup = [entry("nh", "0"), entry("nh", "2"), entry("nh", "3")];
+        let timing = race_timing(&profile, &lineup, &timers).unwrap();
+        assert_eq!(
+            pairs(&timing.alternates[0]),
+            vec![("0", "0"), ("2", "2"), ("3", "3")]
+        );
+    }
+
+    #[test]
+    fn a_timer_that_names_its_seats_is_paired_only_for_the_seats_it_listed() {
+        let profile = TimingProfileRequest {
+            name: "Named".into(),
+            primary: Some(id("nh")),
+            alternates: vec![id("b1")],
+            ..Default::default()
+        };
+        let timers = [view("nh", &["0", "1", "2"]), view("b1", &["red", "blue"])];
+        let lineup = [entry("nh", "0"), entry("nh", "2")];
+        let timing = race_timing(&profile, &lineup, &timers).unwrap();
+        assert_eq!(pairs(&timing.alternates[0]), vec![("0", "red")]);
     }
 
     #[test]

@@ -18,6 +18,10 @@
    *
    * A lap picked in the list is highlighted on the trace, and a crossing clicked on the trace
    * is picked in the list.
+   *
+   * A lap or hole shot that only an alternate timer heard says "from ‹timer›", so the
+   * marshal can check it. In a race with split gates or traps a lap has its split times and
+   * speeds under its time.
    */
   import { Badge, Button, Input, formatMicros } from '@gridfpv/components';
   import type { Command, LogRef, RaceSeatView, RaceView, SeatSignal } from '@gridfpv/types';
@@ -35,7 +39,9 @@
   } from '../lib/marshal.js';
   import { ordinal, type Names } from '../lib/names.js';
   import { isBench } from '../lib/seats.js';
+  import { lapTiming } from '../lib/timing.js';
   import RaceTrace from './RaceTrace.svelte';
+  import StandInMark from './StandInMark.svelte';
 
   let {
     race,
@@ -357,11 +363,29 @@
                   restarted{:else}Lap
                   {row.number}{/if}
               </button>
+              {#if row.standIn !== undefined}
+                {@const from = names.timer(row.standIn)}
+                <StandInMark timer={from} label="from {from}" />
+              {/if}
             </th>
             <td class="num">
               {#if row.kind === 'lap'}
                 <span data-lap-time>{formatMicros(row.micros)}</span>
                 {#if row.best}<Badge tone="success">Best</Badge>{/if}
+                {@const timing = lapTiming(race, seat, row.crossing)}
+                {#if timing.splits.length > 0 || timing.speeds.length > 0}
+                  <span class="row-timing" data-row-timing>
+                    {#each timing.splits as cell (cell.gate)}
+                      <span data-timing="split" title="Sector {formatMicros(cell.sectorMicros)}">
+                        <span class="l">{cell.name}</span>
+                        {formatMicros(cell.micros)}
+                      </span>
+                    {/each}
+                    {#each timing.speeds as cell (cell.trap)}
+                      <span data-timing="speed" title={cell.name}>{cell.text}</span>
+                    {/each}
+                  </span>
+                {/if}
               {:else if row.kind === 'restart'}
                 <span class="muted">No lap time</span>
               {:else if row.kind === 'timerRestart'}
@@ -549,6 +573,18 @@
     letter-spacing: var(--gf-tracking-caps);
     color: var(--gf-text-muted);
     font-weight: var(--gf-font-weight-semibold);
+  }
+  /* A lap's splits and speeds: a quiet line under its time. */
+  .row-timing {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--gf-space-3);
+    font-size: var(--gf-font-size-xs);
+    color: var(--gf-text-muted);
+  }
+  .row-timing .l {
+    text-transform: uppercase;
+    letter-spacing: var(--gf-tracking-caps);
   }
   .laps tr.selected,
   .uncounted li.selected {

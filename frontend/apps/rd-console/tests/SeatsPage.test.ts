@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/svelte';
 import { fireEvent, waitFor } from '@testing-library/dom';
-import type { TimerConfig, TimerProfiles, TimerView } from '@gridfpv/types';
+import type { TimerConfig, TimerProfiles, TimerView, TimingProfiles } from '@gridfpv/types';
 import SeatsPage from '../src/screens/SeatsPage.svelte';
 import { timerView } from './competition.js';
 import { makeTestSession, type SessionSeams } from './support.js';
@@ -228,5 +228,101 @@ describe('SeatsPage', () => {
     expect(stopped()).toBe(1);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(listTimersImpl).toHaveBeenCalledTimes(2);
+  });
+
+  // --- A timing profile in use (docs/primitives.md §12.1) ---------------------------
+
+  const timingOf = (primary: string, alternates: string[], splitTimer?: string) =>
+    vi.fn(
+      async (): Promise<TimingProfiles> => ({
+        active: 'p',
+        profiles: [
+          {
+            id: 'p',
+            name: 'Field',
+            primary,
+            alternates,
+            splits: splitTimer ? [{ name: 'Back straight', timers: [splitTimer] }] : [],
+            traps: [],
+            speed_unit: 'Kmh'
+          }
+        ]
+      })
+    );
+
+  it('shows the primary first, though another timer is listed before it', async () => {
+    const { getTimerConfigImpl } = open([GATE, FAR], undefined, {
+      getTimingImpl: timingOf(FAR.timer.id, [GATE.timer.id])
+    });
+    const picker = (await screen.findByLabelText('Timer')) as HTMLSelectElement;
+    await waitFor(() => expect(picker.value).toBe(FAR.timer.id));
+    expect(await screen.findByTestId('timer-part')).toHaveTextContent('Primary');
+    await waitFor(() =>
+      expect(getTimerConfigImpl).toHaveBeenCalledWith(
+        'http://d.local',
+        FAR.timer.id,
+        expect.anything()
+      )
+    );
+    // The picker says each timer's part beside its name.
+    expect([...picker.options].map((option) => option.textContent)).toEqual([
+      'Gate (Alternate)',
+      'Far Gate (Primary)'
+    ]);
+    expectNoTimerIds();
+  });
+
+  it('leaves the primary’s channel fields open', async () => {
+    open([GATE, FAR], GATE.timer.id, { getTimingImpl: timingOf(GATE.timer.id, [FAR.timer.id]) });
+    expect(await screen.findByTestId('timer-part')).toHaveTextContent('Primary');
+    const seat = await screen.findByRole('listitem', { name: /Seat 1/ });
+    expect(within(seat).getByLabelText(/channel$/)).toBeEnabled();
+    expect(within(seat).getByLabelText(/frequency in MHz$/)).toBeEnabled();
+    expect(within(seat).getByRole('switch')).toBeEnabled();
+    expect(screen.getByRole('button', { name: '+ Add seat' })).toBeEnabled();
+  });
+
+  it('locks an alternate’s channels and says where they are set', async () => {
+    open([GATE, FAR], FAR.timer.id, { getTimingImpl: timingOf(GATE.timer.id, [FAR.timer.id]) });
+    const tag = await screen.findByTestId('timer-part');
+    expect(tag).toHaveTextContent('Alternate');
+    expect(tag.getAttribute('title')).toContain("Gate's");
+    const seat = await screen.findByRole('listitem', { name: /Seat 1/ });
+    const channel = within(seat).getByLabelText(/channel$/);
+    await waitFor(() => expect(channel).toBeDisabled());
+    expect(channel).toHaveAttribute('title', 'Set on Gate');
+    expect(within(seat).getByLabelText(/frequency in MHz$/)).toBeDisabled();
+    expect(within(seat).getByRole('switch')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '+ Add seat' })).toBeDisabled();
+    expectNoTimerIds();
+  });
+
+  it('locks a split gate’s timer the same way, and names its gate', async () => {
+    open([GATE, FAR], FAR.timer.id, {
+      getTimingImpl: timingOf(GATE.timer.id, [], FAR.timer.id)
+    });
+    expect(await screen.findByTestId('timer-part')).toHaveTextContent('Back straight');
+    const seat = await screen.findByRole('listitem', { name: /Seat 1/ });
+    await waitFor(() => expect(within(seat).getByLabelText(/channel$/)).toBeDisabled());
+  });
+
+  it('shows no part and locks nothing for a timer the profile does not name', async () => {
+    open([GATE, FAR], FAR.timer.id, { getTimingImpl: timingOf(GATE.timer.id, []) });
+    const seat = await screen.findByRole('listitem', { name: /Seat 1/ });
+    expect(within(seat).getByLabelText(/channel$/)).toBeEnabled();
+    expect(screen.queryByTestId('timer-part')).toBeNull();
+  });
+
+  it('works as before when the timing profiles cannot be read', async () => {
+    open([GATE, FAR], undefined, {
+      getTimingImpl: vi.fn(async () => {
+        throw new Error('no route');
+      })
+    });
+    const picker = (await screen.findByLabelText('Timer')) as HTMLSelectElement;
+    expect(picker.value).toBe(GATE.timer.id);
+    expect(screen.queryByTestId('timer-part')).toBeNull();
+    const seat = await screen.findByRole('listitem', { name: /Seat 1/ });
+    expect(within(seat).getByLabelText(/channel$/)).toBeEnabled();
   });
 });
