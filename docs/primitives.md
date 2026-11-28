@@ -1546,12 +1546,41 @@ What that changed (built 2026-11-18):
 ### 12.1 More than one timer (Agreed in outline, not designed, not built)
 
 Today a heat's seats are on one timer, and the Seats page shows one timer at a time, with
-a picker when there are several. Two things are wanted, and they are different:
+a picker when there are several. Four things are wanted, and they are different:
 
 - **Primary and backups.** Two or more timers at the **same gate**, the start/finish. One
   is the primary. If it misses a pass, or fails, a backup's pass stands in.
 - **Splits.** Timers at **other gates** round the course. A pass there is not a lap. It
   gives split times, and shows a pilot's progress during a lap.
+- **Direction** (wanted 2026-11-28). Two timers at the **same gate**, one aimed at the side
+  pilots come from, one at the side they leave by. A drone flying the right way is loudest
+  on the front timer first and on the rear timer second. The order of the two peaks says
+  which way it went. A pass the wrong way is then known not to be a lap. So is a drone at
+  a nearby gate that only one of the two hears well. This is for courses with other gates
+  close to the timing gate. The two timers can also be each other's primary and backup.
+  There are two ways to get it, and Grid should take both:
+  - **The timer works it out.** An OFT timer with two receivers per seat reports a pass
+    **and its direction**. Grid never sees the two receivers. This is being talked about
+    for OFT.
+  - **Grid works it out** from two separate timers at the gate.
+
+  Either way direction is **extra data for the marshal** (agreed 2026-11-28). It never
+  drops a pass by itself. The pass counts as it does today, and the Marshal page marks it
+  **wrong way**, or **direction missed** when only one of the two heard it, for the
+  marshal to check.
+- **Speed trap** (wanted 2026-11-28). A **split with a distance on it**, not a thing of its
+  own (agreed 2026-11-28): two timers a **known distance** apart. Speed is that
+  distance divided by the time between the two passes. It is the average speed over that
+  stretch, not a top speed. When it is turned on, the speed is shown live as it happens
+  and is stored, and results can name the fastest through the trap (agreed 2026-11-28).
+
+Direction and the speed trap are ideas, written down so they are not lost. Neither is a
+priority.
+
+All four compare passes from two timers. A pass's time is on its own timer's clock (§3.3),
+so all four need the two clocks tied together. How tightly differs a great deal: matching
+a backup's pass to the primary's needs about a tenth of a second, and direction and speed
+need a few thousandths.
 
 Open questions, to settle before any of it is built:
 
@@ -1566,6 +1595,29 @@ Open questions, to settle before any of it is built:
    them. Whether the channel is set once and written to every timer, or per timer.
 5. **The Seats page** with several timers: one page per timer as now, or one row per seat
    with a column per timer.
+6. **Two clocks.** Grid already measures each OFT timer's clock, to place the start tone
+   on it (§8). Timers are wired to the Director, not on Wi-Fi (2026-11-28), which
+   helps. Whether that measurement is tight enough for direction and speed is still to
+   be measured. The other way is both receivers on **one** timer, so there is one
+   clock and nothing to tie. That is the timer's own work (see Direction above), and
+   Grid then has no clocks to tie at all.
+7. **Direction.**
+   - How a timer that works out direction itself says so. Not known yet. It comes with
+     a change to the OFT spec, and Grid follows that.
+   - The lap time is the **primary's** time. When the primary did not hear the pass it is
+     the alternate's (agreed 2026-11-28).
+   - How far apart the two peaks must be before their order is trusted. A slow whoop and
+     a fast 5-inch give very different gaps.
+   - What Grid does when one of the two timers drops: time on without direction, and say
+     so.
+8. **Speed trap.**
+   - How far apart the timers must be for the number to mean anything. At 90 km/h a drone
+     covers 5 m in 0.2 s, so an error of 0.01 s in either pass is 5% of the speed. A
+     longer stretch gives a truer number, and a less exciting one.
+   - Whether the start/finish gate can be one end of the stretch.
+   - The distance is the straight line between the timers. A drone that does not fly
+     straight went further, so the speed shown is a little low.
+   - Where a speed is kept in the log, and which pages show it live.
 
 ### 12.2 Saved OBS profiles (Wanted, not designed)
 
