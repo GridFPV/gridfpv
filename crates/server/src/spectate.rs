@@ -82,6 +82,8 @@ fn seat_for_visitors(seat: RaceSeatView) -> RaceSeatView {
         hole_shot,
         laps,
         uncounted: _,
+        alternates: _,
+        splits,
         best_lap_micros,
         total_micros,
     } = seat;
@@ -99,6 +101,10 @@ fn seat_for_visitors(seat: RaceSeatView) -> RaceSeatView {
         laps,
         // What the marshal set aside is the marshal's business.
         uncounted: Vec::new(),
+        // Which timer heard a pass is the marshal's business too.
+        alternates: Vec::new(),
+        // Split times and speeds are part of the race, like lap times.
+        splits,
         best_lap_micros,
         total_micros,
     }
@@ -120,6 +126,7 @@ fn race_for_visitors(race: RaceView) -> RaceView {
         note: _,
         discard_reason,
         locked,
+        timing,
         seats,
     } = race;
     RaceView {
@@ -138,6 +145,12 @@ fn race_for_visitors(race: RaceView) -> RaceView {
         note: None,
         discard_reason,
         locked,
+        // What the gates and traps are called. Which timers back the primary up is not
+        // a visitor's business.
+        timing: timing.map(|timing| crate::view::RaceTimingView {
+            alternates: Vec::new(),
+            ..timing
+        }),
         seats: seats.into_iter().map(seat_for_visitors).collect(),
     }
 }
@@ -251,6 +264,7 @@ pub fn timer_for_visitors(view: TimerView) -> TimerView {
         timer_problems: _,
         // Where the timer is on the director's network.
         manage_url: _,
+        follow_problem: _,
     } = status;
     TimerView {
         timer: Timer {
@@ -277,6 +291,7 @@ pub fn timer_for_visitors(view: TimerView) -> TimerView {
             config_rev: None,
             timer_problems: Vec::new(),
             manage_url: None,
+            follow_problem: None,
         },
     }
 }

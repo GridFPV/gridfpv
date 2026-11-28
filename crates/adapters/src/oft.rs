@@ -62,6 +62,9 @@ pub struct OftNode {
     /// means tenths of a dB.
     #[serde(default)]
     pub level: Option<OftLevel>,
+    /// The most seats the Node can serve. Absent on a Timer that does not say.
+    #[serde(default)]
+    pub max_seats: Option<u32>,
 }
 
 /// The unit of a Node's levels: multiply a level by `scale` and label it with `unit`.

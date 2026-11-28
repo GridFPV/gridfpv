@@ -135,6 +135,11 @@ impl Session<'_> {
                     .iter()
                     .map(|entry| entry.adapter.clone())
                     .collect();
+                // A timer that has to be told when to listen is told as an alternate
+                // or a split gate too.
+                if let Some(timing) = &race.setup.timing {
+                    timers.extend(timing.other_timers().into_iter().cloned());
+                }
                 timers.sort();
                 timers.dedup();
                 Some(crate::events::RaceNow {
@@ -174,7 +179,10 @@ impl Session<'_> {
             facts = self
                 .state
                 .check(only.clone(), self.now)
-                .map_err(|refusal| self.refused(self.state, refusal))?;
+                .map_err(|refusal| self.refused(self.state, refusal))?
+                .into_iter()
+                .map(|fact| self.with_timing(fact))
+                .collect();
         } else {
             scratch = self.state.clone();
             for command in commands {
@@ -182,6 +190,7 @@ impl Session<'_> {
                     .check(command, self.now)
                     .map_err(|refusal| self.refused(&scratch, refusal))?;
                 for fact in checked {
+                    let fact = self.with_timing(fact);
                     scratch.apply(scratch.applied, Some(self.now), &fact);
                     facts.push(fact);
                 }
@@ -191,6 +200,25 @@ impl Session<'_> {
             self.append(self.now, fact)?;
         }
         Ok(())
+    }
+
+    /// A race that is being started is told which other timers time it: the alternates,
+    /// split gates and speed traps of the timing profile in use
+    /// (`docs/primitives.md` §12.1). The engine knows nothing of timers, so this is
+    /// written into the fact here, once, as the race begins. The start at the tone
+    /// carries it on from the countdown.
+    fn with_timing(&self, fact: Event) -> Event {
+        match fact {
+            Event::RaceStarting { mut setup, tone_at } if setup.timing.is_none() => {
+                setup.timing = crate::timing::race_timing_now(self.registry, &setup.lineup);
+                Event::RaceStarting { setup, tone_at }
+            }
+            Event::RaceStarted { mut setup } if setup.timing.is_none() => {
+                setup.timing = crate::timing::race_timing_now(self.registry, &setup.lineup);
+                Event::RaceStarted { setup }
+            }
+            other => other,
+        }
     }
 
     /// Log an observation from a timer. A pass is stamped with the race it belongs to: the

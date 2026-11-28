@@ -586,7 +586,12 @@ impl EventState {
             .setup
             .lineup
             .iter()
-            .any(|entry| entry.adapter == pass.adapter);
+            .any(|entry| entry.adapter == pass.adapter)
+            || stopped
+                .setup
+                .timing
+                .as_ref()
+                .is_some_and(|timing| timing.other_timers().contains(&&pass.adapter));
         let stopped_at = stopped.stopped_at?;
         let in_time = match self.clock_offsets.get(&pass.adapter) {
             Some(offset) => pass.at.micros <= stopped_at + offset,
@@ -1023,6 +1028,7 @@ impl EventState {
             heat,
             lineup,
             owner: StartOwner::Grid,
+            timing: None,
         };
         let starting = setup.heat.clone();
         let mut facts = self.races.check(if staging > 0 {

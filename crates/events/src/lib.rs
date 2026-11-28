@@ -383,6 +383,113 @@ pub struct RaceSetup {
     pub lineup: Vec<LineupEntry>,
     /// Who owned the start.
     pub owner: StartOwner,
+    /// The other timers that time this race beside the lineup's own: alternates at the
+    /// start/finish, split gates and speed traps (`docs/primitives.md` §12.1). Fixed when
+    /// the race starts, so a race is always read with the timers it was flown on. `None`
+    /// for a race timed by its lineup's timer alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timing: Option<RaceTiming>,
+}
+
+/// The timers that time a race beside the one its lineup names (`docs/primitives.md`
+/// §12.1). It says nothing about what kind of timer each is: a source is a timer, one of
+/// that timer's own gates, and which of its seats stands for which seat of the lineup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct RaceTiming {
+    /// The **primary**: the timer the lineup's seats are on. Lap times are on its clock.
+    pub primary: AdapterId,
+    /// The **alternates**: other timers at the start/finish, first choice first. A pass
+    /// the primary did not hear counts from the first alternate that heard it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternates: Vec<TimingSource>,
+    /// The **split gates** round the course, in the order a pilot meets them after the
+    /// start/finish. A pass at one is never a lap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SplitGate>,
+    /// The **speed traps**: two gates with a known distance between them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traps: Vec<SpeedTrap>,
+}
+
+impl RaceTiming {
+    /// Every timer named here beside the primary, each once.
+    pub fn other_timers(&self) -> Vec<&AdapterId> {
+        let mut out: Vec<&AdapterId> = Vec::new();
+        let sources = self
+            .alternates
+            .iter()
+            .chain(self.splits.iter().flat_map(|gate| gate.sources.iter()));
+        for source in sources {
+            if source.adapter != self.primary && !out.contains(&&source.adapter) {
+                out.push(&source.adapter);
+            }
+        }
+        out
+    }
+}
+
+/// One timer's part in timing a race: which of its own gates, and which of its seats is
+/// which seat of the lineup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct TimingSource {
+    pub adapter: AdapterId,
+    /// The timer's own gate the passes come from. The lap gate for a timer that is one
+    /// gate; a source that reports several gates itself (a sim) names one of them.
+    #[serde(default, skip_serializing_if = "GateIndex::is_lap_gate")]
+    pub gate: GateIndex,
+    /// Which seat of this timer is which seat of the lineup. A lineup seat that is not
+    /// here has no pass from this timer.
+    pub seats: Vec<SeatPair>,
+}
+
+impl TimingSource {
+    /// The lineup's seat that this timer's seat `theirs` stands for.
+    pub fn lineup_seat(&self, theirs: &SeatRef) -> Option<&SeatRef> {
+        self.seats
+            .iter()
+            .find(|pair| &pair.theirs == theirs)
+            .map(|pair| &pair.seat)
+    }
+}
+
+/// One seat of the lineup, and the seat on another timer that hears the same pilot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SeatPair {
+    /// The seat on the primary, as the lineup names it.
+    pub seat: SeatRef,
+    /// The seat on the other timer.
+    pub theirs: SeatRef,
+}
+
+/// A gate round the course that is not the start/finish, and the timers at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SplitGate {
+    /// The director's name for it ("Split 1", "Back straight").
+    pub name: String,
+    /// The timers at this gate, first choice first.
+    pub sources: Vec<TimingSource>,
+}
+
+/// Two gates a known distance apart. The speed through it is that distance over the time
+/// between the two passes: the average over the stretch, not a top speed.
+///
+/// A gate is named by its number: `0` is the start/finish, and `n` is the nth split gate
+/// (`RaceTiming::splits[n - 1]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SpeedTrap {
+    pub name: String,
+    /// The gate the stretch starts at.
+    pub from: u32,
+    /// The gate the stretch ends at.
+    pub to: u32,
+    /// The distance between the two, in millimetres.
+    pub distance_mm: u32,
 }
 
 /// Why a race was discarded. Optional, and one tap to pick (`docs/primitives.md` §5.1).
@@ -1395,6 +1502,7 @@ mod tests {
                 },
             ],
             owner: StartOwner::Grid,
+            timing: None,
         }
     }
 

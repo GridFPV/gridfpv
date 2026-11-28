@@ -75,6 +75,7 @@ impl Stint {
                 .copied()
                 .collect(),
             uncounted: Vec::new(),
+            alternates: Vec::new(),
         })
     }
 

@@ -484,6 +484,7 @@ mod tests {
                     })
                     .collect(),
                 owner: StartOwner::Grid,
+                timing: None,
             };
             self.command(RaceCommand::Start { setup });
         }

@@ -405,6 +405,7 @@ mod tests {
             heat: PhaseId(heat.into()),
             lineup: vec![entry("seat-0", Some("ana")), entry("seat-1", Some("ben"))],
             owner: StartOwner::Grid,
+            timing: None,
         }
     }
 

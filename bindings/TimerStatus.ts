@@ -83,4 +83,11 @@ timer_problems?: Array<string>,
  * The address of the timer's own page, where its network, wiring and firmware are
  * set. Absent until the timer has said, and on a timer with no such page.
  */
-manage_url?: string, };
+manage_url?: string, 
+/**
+ * Why this timer's channels could not be made the same as the primary's, in words.
+ * Only for a timer that is an alternate or at a split gate in the timing profile in
+ * use (`docs/primitives.md` §12.1). Absent when they are the same, when nothing has
+ * been tried, and on every other timer.
+ */
+follow_problem?: string, };

@@ -43,6 +43,7 @@ pub mod public;
 pub mod signup;
 pub mod spectate;
 pub mod timers;
+pub mod timing;
 pub mod video;
 pub mod view;
 

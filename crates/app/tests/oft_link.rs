@@ -454,8 +454,16 @@ async fn serve_stream(
 }
 
 async fn fake_timer() -> (Fake, SocketAddr) {
+    fake_timer_up_for(Duration::ZERO).await
+}
+
+/// A fake timer that says it booted `up_for` ago, so its clock reads that much already.
+/// Two fakes with different ages are two timers whose clocks are far apart.
+async fn fake_timer_up_for(up_for: Duration) -> (Fake, SocketAddr) {
     let fake = Fake {
-        booted: Instant::now(),
+        booted: Instant::now()
+            .checked_sub(up_for)
+            .expect("an earlier instant"),
         crossings: Arc::default(),
         subscriptions: Arc::default(),
         hang_up: Arc::default(),
@@ -1478,4 +1486,542 @@ fn futures_now<T>(future: impl std::future::Future<Output = T>) -> Option<T> {
     Some(tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(future)
     }))
+}
+
+// --- More than one timer (`docs/primitives.md` §12.1) -------------------------------
+
+use gridfpv_server::timing::{ProfileSplit, SpeedUnit, TimingProfileRequest};
+use gridfpv_server::view::{AlternateUseView, EventView, RaceSeatView};
+
+/// A fake timer in the directory, by name.
+async fn named_timer(
+    registry: &EventRegistry,
+    name: &str,
+    up_for: Duration,
+    control: bool,
+) -> (Fake, AdapterId) {
+    let (fake, addr) = fake_timer_up_for(up_for).await;
+    fake.control.lock().unwrap().enabled = control;
+    let id = registry
+        .timers()
+        .create(&CreateTimerRequest {
+            name: name.into(),
+            kind: TimerKind::Oft,
+            address: addr.to_string(),
+            own_id: None,
+        })
+        .unwrap()
+        .id;
+    (fake, id)
+}
+
+fn status_of(registry: &EventRegistry, timer: &AdapterId) -> TimerStatus {
+    registry.timers().status(timer)
+}
+
+/// Save a timing profile through the same check the route uses.
+fn save_profile(registry: &EventRegistry, profile: TimingProfileRequest) -> String {
+    let known: Vec<AdapterId> = registry
+        .timers()
+        .records()
+        .into_iter()
+        .map(|timer| timer.id)
+        .collect();
+    registry
+        .library()
+        .create_timing(profile.checked(&known).unwrap())
+        .unwrap()
+        .id
+}
+
+/// Wait until every timer is connected and its clock offset is in the event's log.
+async fn all_measured(registry: &EventRegistry, event: &EventId, timers: &[&AdapterId]) {
+    eventually("every timer to connect and be measured", || {
+        let logged = events(registry, event);
+        timers
+            .iter()
+            .all(|timer| {
+                status_of(registry, timer).connected
+                    && logged.iter().any(
+                        |e| matches!(e, Event::ClockOffset { adapter, .. } if &adapter == timer),
+                    )
+            })
+            .then_some(())
+    })
+    .await;
+}
+
+/// The moment "now" on each fake's own clock, read one after the other.
+fn clocks(fakes: &[&Fake]) -> Vec<u64> {
+    fakes
+        .iter()
+        .map(|fake| fake.booted.elapsed().as_micros() as u64)
+        .collect()
+}
+
+fn seat_view(registry: &EventRegistry, event: &EventId) -> RaceSeatView {
+    with_event(registry, event, |session| {
+        let view = EventView::build(session.state(), session.now);
+        Ok(view.races.into_iter().next().unwrap().seats.remove(0))
+    })
+    .unwrap()
+}
+
+/// Whether two times are the same to within what three clocks tied over loopback allow.
+fn near(got: i64, want: i64) -> bool {
+    (got - want).abs() < 30_000
+}
+
+#[tokio::test]
+async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_and_a_speed() {
+    let registry = EventRegistry::new(None).unwrap();
+    // Three clocks that are minutes apart: a time that was not converted is plainly wrong.
+    let (primary, primary_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (alternate, alternate_id) =
+        named_timer(&registry, "Backup", Duration::from_secs(300), false).await;
+    let (split, split_id) = named_timer(&registry, "Far end", Duration::from_secs(40), false).await;
+    save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(primary_id.clone()),
+            alternates: vec![alternate_id.clone()],
+            splits: vec![ProfileSplit {
+                name: "Far end".into(),
+                timers: vec![split_id.clone()],
+            }],
+            traps: vec![gridfpv_events::SpeedTrap {
+                name: "Front straight".into(),
+                from: 0,
+                to: 1,
+                distance_mm: 30_000,
+            }],
+            speed_unit: SpeedUnit::Mph,
+        },
+    );
+    let event = event_with_heat(&registry, &primary_id);
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    all_measured(&registry, &event, &[&primary_id, &alternate_id, &split_id]).await;
+
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::StartRace {
+            heat: PhaseId("heat".into()),
+        }])
+    })
+    .unwrap();
+    // The race was told its other timers as it started.
+    let started = events(&registry, &event)
+        .into_iter()
+        .find_map(|e| match e {
+            Event::RaceStarted { setup } => Some(setup),
+            _ => None,
+        })
+        .unwrap();
+    let timing = started.timing.expect("the race names its other timers");
+    assert_eq!(timing.primary, primary_id);
+    assert_eq!(timing.alternates[0].adapter, alternate_id);
+    assert_eq!(timing.splits[0].sources[0].adapter, split_id);
+    assert_eq!(timing.alternates[0].seats.len(), 1);
+
+    // One instant on all three clocks. Everything below is that instant plus an offset,
+    // so the passes line up in real time though each carries its own timer's time.
+    let now = clocks(&[&primary, &alternate, &split]);
+    let (p, a, s) = (now[0], now[1], now[2]);
+    const S: u64 = 1_000_000;
+    // The race is flown a few seconds from now, so the late pass at the end of this
+    // test (which has to be before the stop, so about now) is well clear of it.
+    // Hole shot: both timers at the gate hear it.
+    primary.crossings.lock().unwrap().push((1, 0, p + 5 * S));
+    alternate
+        .crossings
+        .lock()
+        .unwrap()
+        .push((1, 0, a + 5 * S + 15_000));
+    // Three seconds on, the far end.
+    split.crossings.lock().unwrap().push((1, 0, s + 8 * S));
+    // The end of lap 1: the primary misses it. Only the alternate hears it.
+    alternate.crossings.lock().unwrap().push((2, 0, a + 15 * S));
+    // Lap 2: the far end after four seconds, then the primary alone.
+    split.crossings.lock().unwrap().push((2, 0, s + 19 * S));
+    primary.crossings.lock().unwrap().push((2, 0, p + 25 * S));
+
+    let seat = eventually("both laps to be read", || {
+        let seat = seat_view(&registry, &event);
+        (seat.laps.len() == 2 && seat.splits.len() == 2).then_some(seat)
+    })
+    .await;
+    assert!(near(seat.laps[0].micros, 10_000_000), "{:?}", seat.laps);
+    assert!(near(seat.laps[1].micros, 10_000_000), "{:?}", seat.laps);
+    // The alternate's echo of the hole shot adds nothing; its lone pass stands in.
+    let uses: Vec<AlternateUseView> = seat.alternates.iter().map(|a| a.used).collect();
+    assert_eq!(
+        uses,
+        vec![AlternateUseView::Seconded, AlternateUseView::Counted]
+    );
+    assert_eq!(seat.alternates[1].adapter, alternate_id);
+    assert_eq!(seat.alternates[1].crossing, seat.laps[0].crossing);
+    assert!(seat.uncounted.is_empty());
+    // Split times, each from the start of its own lap.
+    assert_eq!(seat.splits[0].crossing, Some(seat.laps[0].crossing));
+    assert_eq!(seat.splits[1].crossing, Some(seat.laps[1].crossing));
+    assert!(near(seat.splits[0].splits[0].micros, 3_000_000));
+    assert!(near(seat.splits[1].splits[0].micros, 4_000_000));
+    assert_eq!(seat.splits[0].splits[0].gate, 1);
+    // 30 m in 3 s is 10 m/s; in 4 s, 7.5 m/s.
+    let speed = |lap: usize| i64::from(seat.splits[lap].speeds[0].mm_per_s);
+    assert!((speed(0) - 10_000).abs() < 150, "{}", speed(0));
+    assert!((speed(1) - 7_500).abs() < 100, "{}", speed(1));
+
+    // The race's view names the gate and the trap, and the alternate.
+    let race = with_event(&registry, &event, |session| {
+        Ok(EventView::build(session.state(), session.now)
+            .races
+            .remove(0))
+    })
+    .unwrap();
+    let view = race.timing.unwrap();
+    assert_eq!(view.splits, vec!["Far end".to_owned()]);
+    assert_eq!(view.traps[0].name, "Front straight");
+    assert_eq!(view.alternates, vec![alternate_id.clone()]);
+
+    // A pass that arrives just after the stop still belongs to the race, from any of
+    // its timers: the pilot crossed before the stop and the timer said so a moment late.
+    // (The race must be a little old first, or "just before the stop" is before the start.)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before_stop = clocks(&[&alternate])[0];
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::StopRace {
+            race: RaceId("heat#1".into()),
+        }])
+    })
+    .unwrap();
+    alternate
+        .crossings
+        .lock()
+        .unwrap()
+        .push((3, 0, before_stop - 50_000));
+    eventually("the late pass to count", || {
+        (seat_view(&registry, &event).laps.len() == 3).then_some(())
+    })
+    .await;
+    // One that happened after the stop does not.
+    let after_stop = clocks(&[&split])[0];
+    split.crossings.lock().unwrap().push((3, 0, after_stop));
+    eventually("the pass after the stop to be logged", || {
+        events(&registry, &event)
+            .iter()
+            .any(|e| {
+                matches!(e, Event::Pass(pass)
+                    if pass.adapter == split_id && pass.sequence == Some(3))
+            })
+            .then_some(())
+    })
+    .await;
+    let stamped = events(&registry, &event)
+        .into_iter()
+        .find_map(|e| match e {
+            Event::Pass(pass) if pass.adapter == split_id && pass.sequence == Some(3) => {
+                Some(pass.race)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(stamped, None);
+
+    links.abort();
+}
+
+#[tokio::test]
+async fn a_race_started_with_no_profile_in_use_is_timed_by_its_own_timer_alone() {
+    let registry = EventRegistry::new(None).unwrap();
+    let (primary, primary_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (other, other_id) = named_timer(&registry, "Backup", Duration::from_secs(60), false).await;
+    let saved = save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(primary_id.clone()),
+            alternates: vec![other_id.clone()],
+            ..Default::default()
+        },
+    );
+    // The first profile saved is in use. Put it away again.
+    assert_eq!(registry.library().timing().active, Some(saved));
+    registry.library().use_timing(None).unwrap();
+    let event = event_with_heat(&registry, &primary_id);
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    all_measured(&registry, &event, &[&primary_id, &other_id]).await;
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::StartRace {
+            heat: PhaseId("heat".into()),
+        }])
+    })
+    .unwrap();
+    let now = clocks(&[&primary, &other]);
+    primary
+        .crossings
+        .lock()
+        .unwrap()
+        .push((1, 0, now[0] + 1_000_000));
+    other
+        .crossings
+        .lock()
+        .unwrap()
+        .push((1, 0, now[1] + 6_000_000));
+    primary
+        .crossings
+        .lock()
+        .unwrap()
+        .push((2, 0, now[0] + 11_000_000));
+    let seat = eventually("the lap to be read", || {
+        let seat = seat_view(&registry, &event);
+        (seat.laps.len() == 1).then_some(seat)
+    })
+    .await;
+    eventually("the other timer's pass to be logged", || {
+        events(&registry, &event)
+            .iter()
+            .any(|e| matches!(e, Event::Pass(pass) if pass.adapter == other_id))
+            .then_some(())
+    })
+    .await;
+    let seat_after = seat_view(&registry, &event);
+    assert_eq!(seat_after.laps.len(), 1);
+    assert!(near(seat.laps[0].micros, 10_000_000));
+    assert!(seat_after.alternates.is_empty());
+    links.abort();
+}
+
+fn seat_mhz(fake: &Fake) -> Vec<(u64, bool)> {
+    fake.control.lock().unwrap().config["seats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|seat| {
+            (
+                seat["freq_mhz"].as_u64().unwrap(),
+                seat["enabled"].as_bool().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_primarys_channels_are_put_on_every_timer_that_follows_it() {
+    let registry = EventRegistry::new(None).unwrap();
+    let (primary, primary_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (alternate, alternate_id) = named_timer(&registry, "Backup", Duration::ZERO, false).await;
+    let (split, split_id) = named_timer(&registry, "Far end", Duration::ZERO, false).await;
+    let (bystander, bystander_id) = named_timer(&registry, "Spare", Duration::ZERO, false).await;
+    // The alternate was tuned where it stands: its own seat threshold and cooldown.
+    {
+        let mut control = alternate.control.lock().unwrap();
+        control.config["seats"][1]["threshold"] =
+            serde_json::json!({"mode": "manual", "enter": 700, "exit": 600});
+        control.config["min_lap_ms"] = 1500.into();
+        // And the split timer starts out on other channels, with a third seat.
+        let mut split_control = split.control.lock().unwrap();
+        split_control.config["seats"] = serde_json::json!([
+            {"seat": 0, "freq_mhz": 5705, "enabled": true},
+            {"seat": 1, "freq_mhz": 5745, "enabled": false},
+            {"seat": 2, "freq_mhz": 5945, "enabled": true},
+        ]);
+    }
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    eventually("every timer to connect", || {
+        [&primary_id, &alternate_id, &split_id, &bystander_id]
+            .iter()
+            .all(|timer| status_of(&registry, timer).connected)
+            .then_some(())
+    })
+    .await;
+    save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(primary_id.clone()),
+            alternates: vec![alternate_id.clone()],
+            splits: vec![ProfileSplit {
+                name: "Far end".into(),
+                timers: vec![split_id.clone()],
+            }],
+            ..Default::default()
+        },
+    );
+
+    // Putting the profile in use brings the followers into step.
+    gridfpv_server::timers::sync_channels(&registry).await;
+    assert_eq!(
+        seat_mhz(&split),
+        vec![(5800, true), (5658, true), (5945, false)]
+    );
+    assert_eq!(seat_mhz(&alternate), vec![(5800, true), (5658, true)]);
+
+    // The director moves seat 0 on the primary and switches seat 1 off.
+    let changed: TimerConfig = serde_json::from_value(serde_json::json!({
+        "seats": [
+            {"seat": "0", "freq_mhz": 5917, "enabled": true},
+            {"seat": "1", "freq_mhz": 5658, "enabled": false},
+        ],
+        "threshold": {"Auto": {"snr_enter": 150, "hysteresis": 50}},
+        "lap_cooldown_ms": 2000,
+        "exit_hold_ms": 30,
+    }))
+    .unwrap();
+    apply_config(&registry, &primary_id, &changed)
+        .await
+        .unwrap();
+    assert_eq!(seat_mhz(&primary), vec![(5917, true), (5658, false)]);
+    eventually("the followers to take the new channels", || {
+        (seat_mhz(&alternate) == vec![(5917, true), (5658, false)]
+            && seat_mhz(&split) == vec![(5917, true), (5658, false), (5945, false)])
+        .then_some(())
+    })
+    .await;
+    // What the alternate was tuned to is untouched.
+    let kept = alternate.control.lock().unwrap().config.clone();
+    assert_eq!(
+        kept["seats"][1]["threshold"],
+        serde_json::json!({"mode": "manual", "enter": 700, "exit": 600})
+    );
+    assert_eq!(kept["min_lap_ms"], 1500);
+    assert_eq!(kept["exit_hold_ms"], 30);
+    assert_eq!(kept["pass_window_ms"], 0);
+    // A timer with no part in the profile is left alone.
+    assert_eq!(seat_mhz(&bystander), vec![(5800, true), (5658, true)]);
+    assert_eq!(status_of(&registry, &alternate_id).follow_problem, None);
+    assert_eq!(status_of(&registry, &split_id).follow_problem, None);
+
+    // Changing a follower's own settings (its threshold) does not move the primary.
+    let own: TimerConfig = serde_json::from_value(serde_json::json!({
+        "seats": [
+            {"seat": "0", "freq_mhz": 5917, "enabled": true},
+            {"seat": "1", "freq_mhz": 5658, "enabled": false},
+        ],
+        "threshold": {"Auto": {"snr_enter": 200, "hysteresis": 50}},
+        "lap_cooldown_ms": 1500,
+        "exit_hold_ms": 30,
+    }))
+    .unwrap();
+    apply_config(&registry, &alternate_id, &own).await.unwrap();
+    gridfpv_server::timers::sync_channels(&registry).await;
+    assert_eq!(seat_mhz(&primary), vec![(5917, true), (5658, false)]);
+    assert_eq!(
+        alternate.control.lock().unwrap().config["threshold"]["snr_enter"],
+        200
+    );
+
+    links.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_another_program_controls_is_left_alone_and_says_so() {
+    let registry = EventRegistry::new(None).unwrap();
+    let (_primary, primary_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (alternate, alternate_id) = named_timer(&registry, "Backup", Duration::ZERO, true).await;
+    {
+        let mut control = alternate.control.lock().unwrap();
+        control.other_claims("RotorHazard");
+        control.config["seats"][0]["freq_mhz"] = 5705.into();
+    }
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    eventually("both timers to connect and control to be known", || {
+        (status_of(&registry, &primary_id).connected
+            && status_of(&registry, &alternate_id).control == Some(other("RotorHazard")))
+        .then_some(())
+    })
+    .await;
+    let profile = save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(primary_id.clone()),
+            alternates: vec![alternate_id.clone()],
+            ..Default::default()
+        },
+    );
+    gridfpv_server::timers::sync_channels(&registry).await;
+    // Nothing was written, and the reason names the program.
+    assert_eq!(seat_mhz(&alternate)[0], (5705, true));
+    let problem = status_of(&registry, &alternate_id)
+        .follow_problem
+        .expect("the alternate says why it is out of step");
+    assert!(problem.contains("RotorHazard"), "{problem}");
+
+    // Once the profile is no longer in use the timer follows nothing, so it has no
+    // such problem.
+    registry.library().use_timing(None).unwrap();
+    gridfpv_server::timers::sync_channels(&registry).await;
+    assert_eq!(status_of(&registry, &alternate_id).follow_problem, None);
+
+    // Back in use, and the other program lets go: the next look puts it right.
+    registry.library().use_timing(Some(&profile)).unwrap();
+    alternate.control.lock().unwrap().grant(None);
+    eventually("the alternate to be put on the primary's channels", || {
+        futures_now(gridfpv_server::timers::sync_channels(&registry));
+        (seat_mhz(&alternate)[0] == (5800, true)
+            && status_of(&registry, &alternate_id).follow_problem.is_none())
+        .then_some(())
+    })
+    .await;
+    links.abort();
+}
+
+#[tokio::test]
+async fn a_primary_that_is_off_does_not_switch_the_other_timers_seats_off() {
+    let registry = EventRegistry::new(None).unwrap();
+    // The primary is in the directory but nothing answers at its address.
+    let primary_id = registry
+        .timers()
+        .create(&CreateTimerRequest {
+            name: "Gate".into(),
+            kind: TimerKind::Oft,
+            address: "127.0.0.1:9".into(),
+            own_id: None,
+        })
+        .unwrap()
+        .id;
+    let (alternate, alternate_id) = named_timer(&registry, "Backup", Duration::ZERO, false).await;
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    eventually("the alternate to connect", || {
+        status_of(&registry, &alternate_id).connected.then_some(())
+    })
+    .await;
+    save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(primary_id),
+            alternates: vec![alternate_id.clone()],
+            ..Default::default()
+        },
+    );
+    gridfpv_server::timers::sync_channels(&registry).await;
+    assert_eq!(seat_mhz(&alternate), vec![(5800, true), (5658, true)]);
+    assert_eq!(status_of(&registry, &alternate_id).follow_problem, None);
+    links.abort();
+}
+
+#[tokio::test]
+async fn removing_a_timer_takes_it_out_of_every_timing_profile() {
+    let registry = EventRegistry::new(None).unwrap();
+    let (_p, primary_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (_a, alternate_id) = named_timer(&registry, "Backup", Duration::ZERO, false).await;
+    save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(primary_id.clone()),
+            alternates: vec![alternate_id.clone()],
+            ..Default::default()
+        },
+    );
+    // What the route does: the directory, then the library.
+    registry.timers().delete(&primary_id).unwrap();
+    registry.library().forget_timer(&primary_id).unwrap();
+    let left = registry.library().timing();
+    let profile = &left.in_use().unwrap().timing;
+    // The alternate stood at the same gate, so it steps up.
+    assert_eq!(profile.primary, Some(alternate_id));
+    assert!(profile.alternates.is_empty());
 }

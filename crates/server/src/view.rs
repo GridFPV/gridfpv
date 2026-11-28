@@ -8,14 +8,14 @@
 //! Ids here are wire handles. A console resolves them to names before showing them.
 
 use gridfpv_engine::heat::{RaceEntry, race_finish};
-use gridfpv_engine::laps::{LapKind, SeatLaps, Uncounted};
+use gridfpv_engine::laps::{AlternateUse, LapKind, SeatLaps, Uncounted};
 use gridfpv_engine::phase::{PhaseResult, SeatWho};
 use gridfpv_engine::race::{Race, RaceState};
 use gridfpv_engine::state::EventState;
 use gridfpv_events::{
     AdapterId, ClassId, DiscardReason, EndCondition, Format, LapRules, LogRef, PhaseDef, PhaseId,
     PilotId, ProtestId, ProtestOutcome, RaceId, RemovalReason, SeatRef, SignupRules, SourceTime,
-    StartOwner,
+    SpeedTrap, StartOwner,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -472,8 +472,94 @@ pub struct RaceView {
     pub discard_reason: Option<DiscardReason>,
     /// Whether a phase that contains the race is locked: its result is official.
     pub locked: bool,
+    /// The other timers that time the race, when there are any
+    /// (`docs/primitives.md` §12.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timing: Option<RaceTimingView>,
     /// Each seat of the lineup, in lineup order.
     pub seats: Vec<RaceSeatView>,
+}
+
+/// The other timers that time a race, as a console needs them: what to call each split
+/// gate and each speed trap, and which timers back the primary up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct RaceTimingView {
+    /// The alternates at the start/finish, first choice first.
+    pub alternates: Vec<AdapterId>,
+    /// The split gates' names, in course order. Gate `n` of a split is `splits[n - 1]`.
+    pub splits: Vec<String>,
+    /// The speed traps. A speed names its trap by its place here, counted from 0.
+    pub traps: Vec<SpeedTrap>,
+}
+
+/// A crossing an alternate timer gave, and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct AlternateCrossingView {
+    pub crossing: LogRef,
+    /// When, on the primary's clock.
+    pub at: SourceTime,
+    /// The alternate that heard it.
+    pub adapter: AdapterId,
+    pub used: AlternateUseView,
+}
+
+/// What became of an alternate's crossing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub enum AlternateUseView {
+    /// The primary did not hear this pass, so this crossing stands in for it: it is the
+    /// hole shot or the end of a lap.
+    Counted,
+    /// The primary (or an alternate before this one) heard the same pass.
+    Seconded,
+    /// It stood alone and does not count: it is in the seat's `uncounted`.
+    Uncounted,
+}
+
+/// The split times and speeds of one lap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct LapSplitsView {
+    /// The crossing that ended the lap: the lap's own handle. Absent for the lap being
+    /// flown now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub crossing: Option<LogRef>,
+    /// When the lap started, on the primary's clock.
+    pub started_at: SourceTime,
+    /// One per split gate that heard the pilot this lap, in course order.
+    pub splits: Vec<SplitView>,
+    /// One per speed trap both of whose gates heard the pilot this lap.
+    pub speeds: Vec<SpeedView>,
+}
+
+/// One pass at a split gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SplitView {
+    /// The gate's number: `1` is the first split gate after the start/finish.
+    pub gate: u32,
+    /// When, on the primary's clock.
+    pub at: SourceTime,
+    /// From the start of the lap to this pass.
+    #[ts(type = "number")]
+    pub micros: i64,
+}
+
+/// The speed through one trap on one lap: the average over the stretch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SpeedView {
+    /// Which trap: its place in the race's `timing.traps`, counted from 0.
+    pub trap: u32,
+    /// The time between the two gates.
+    #[ts(type = "number")]
+    pub micros: i64,
+    /// In millimetres a second. A console shows it in the unit the director chose.
+    pub mm_per_s: u32,
 }
 
 /// One seat's part in a race.
@@ -517,6 +603,12 @@ pub struct RaceSeatView {
     pub laps: Vec<LapView>,
     /// Crossings that do not count, kept so they can be restored.
     pub uncounted: Vec<UncountedView>,
+    /// Every crossing an alternate timer gave on this seat, in time order. Empty for a
+    /// race with no alternates.
+    pub alternates: Vec<AlternateCrossingView>,
+    /// Split times and speeds, lap by lap, for the laps that have any. The lap being
+    /// flown now comes last.
+    pub splits: Vec<LapSplitsView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub best_lap_micros: Option<i64>,
@@ -811,6 +903,15 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
         note: race.note.clone(),
         discard_reason: race.discard_reason,
         locked: state.rulings.race_is_locked(&state.tree, &state.races, id),
+        timing: race.setup.timing.as_ref().map(|timing| RaceTimingView {
+            alternates: timing
+                .alternates
+                .iter()
+                .map(|source| source.adapter.clone())
+                .collect(),
+            splits: timing.splits.iter().map(|gate| gate.name.clone()).collect(),
+            traps: timing.traps.clone(),
+        }),
         seats: race
             .setup
             .lineup
@@ -877,6 +978,52 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
                         }
                     })
                     .collect(),
+                alternates: laps
+                    .alternates
+                    .iter()
+                    .map(|alternate| AlternateCrossingView {
+                        crossing: alternate.crossing,
+                        at: alternate.at,
+                        adapter: alternate.adapter.clone(),
+                        used: match alternate.used {
+                            AlternateUse::Counted => AlternateUseView::Counted,
+                            AlternateUse::Seconded => AlternateUseView::Seconded,
+                            AlternateUse::Uncounted => AlternateUseView::Uncounted,
+                        },
+                    })
+                    .collect(),
+                // Splits belong to the primary's seats: the other timers are matched
+                // to those.
+                splits: match &race.setup.timing {
+                    Some(timing) if timing.primary == entry.adapter => state
+                        .laps
+                        .splits(id, &entry.seat, laps)
+                        .into_iter()
+                        .map(|lap| LapSplitsView {
+                            crossing: lap.lap_end,
+                            started_at: lap.started_at,
+                            splits: lap
+                                .splits
+                                .iter()
+                                .map(|split| SplitView {
+                                    gate: split.gate,
+                                    at: split.at,
+                                    micros: split.micros,
+                                })
+                                .collect(),
+                            speeds: lap
+                                .speeds
+                                .iter()
+                                .map(|speed| SpeedView {
+                                    trap: speed.trap,
+                                    micros: speed.micros,
+                                    mm_per_s: speed.mm_per_s,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                },
                 best_lap_micros: laps.best_lap_micros(),
                 total_micros: laps.total_micros(),
             })
