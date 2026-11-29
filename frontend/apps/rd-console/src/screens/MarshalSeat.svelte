@@ -20,14 +20,23 @@
    * is picked in the list.
    *
    * A lap or hole shot that only an alternate timer heard says "from ‹timer›", so the
-   * marshal can check it. In a race with split gates or traps a lap has its split times and
-   * speeds under its time.
+   * marshal can check it. With `heardBy`, the trace is that alternate timer's signal for
+   * the seat, under the same crossings. Split times and speeds are not marshalled, so
+   * they are not shown here.
    */
   import { Badge, Button, Input, formatMicros } from '@gridfpv/components';
-  import type { Command, LogRef, RaceSeatView, RaceView, SeatSignal } from '@gridfpv/types';
+  import type {
+    AdapterId,
+    Command,
+    LogRef,
+    RaceSeatView,
+    RaceView,
+    SeatSignal
+  } from '@gridfpv/types';
   import {
     countedLaps,
     formatOffset,
+    heardLine,
     lapRows,
     movePreview,
     parseOffset,
@@ -39,7 +48,6 @@
   } from '../lib/marshal.js';
   import { ordinal, type Names } from '../lib/names.js';
   import { isBench } from '../lib/seats.js';
-  import { lapTiming } from '../lib/timing.js';
   import RaceTrace from './RaceTrace.svelte';
   import StandInMark from './StandInMark.svelte';
 
@@ -49,7 +57,9 @@
     index,
     names,
     signal = undefined,
+    ownSignal = undefined,
     signalState,
+    heardBy = undefined,
     editable,
     busy,
     act,
@@ -63,8 +73,12 @@
     names: Names;
     /** The seat's logged signal, once it has been read. */
     signal?: SeatSignal | undefined;
+    /** The seat's own timer's signal, when `signal` is an alternate's. */
+    ownSignal?: SeatSignal | undefined;
     /** Where the read of the race's signal stands. */
     signalState: 'loading' | 'ready' | 'failed';
+    /** The alternate timer whose signal `signal` is. Left out for the seat's own timer. */
+    heardBy?: AdapterId | undefined;
     /** Whether rulings can be made on this race. */
     editable: boolean;
     busy: boolean;
@@ -82,9 +96,13 @@
       : names.pilot(seat.pilot)
   );
   const seatName = $derived(names.seat(seat.adapter, seat.seat, index));
-  const timer = $derived(names.timer(seat.adapter));
+  /** The seat's own timer, and the one whose signal is shown (the same unless `heardBy`). */
+  const ownTimer = $derived(names.timer(seat.adapter));
+  const timer = $derived(names.timer(heardBy ?? seat.adapter));
   const rows = $derived(lapRows(seat));
-  const base = $derived(timeBase(race, seat, signal));
+  // Times are read from the race's start on the seat's own timer, whichever timer's
+  // signal is shown: looking through an alternate must not change a lap's time.
+  const base = $derived(timeBase(race, seat, ownSignal ?? signal));
   const hasTrace = $derived((signal?.chunks.length ?? 0) > 0);
   const marks = $derived(traceMarks(seat, signal?.start_at));
 
@@ -210,7 +228,7 @@
 <li class="seat" aria-label="{seatName}, {who}">
   <div class="head">
     <span class="who">{who}</span>
-    <span class="where">{seatName} · {timer}</span>
+    <span class="where">{seatName} · {ownTimer}</span>
     {#if seat.finish !== undefined}
       <Badge tone="accent"><span data-stat="place">{ordinal(seat.finish)}</span></Badge>
     {/if}
@@ -251,6 +269,9 @@
     {/if}
   </div>
 
+  {#if heardBy}
+    <p class="muted" data-testid="heard-by">{timer}: {heardLine(seat, heardBy)}</p>
+  {/if}
   {#if hasTrace && signal && base}
     <RaceTrace
       {signal}
@@ -258,7 +279,9 @@
       base={base.at}
       {selected}
       pending={pickedAt}
-      label="Signal for {who} on {seatName} over the whole race, with the start, each crossing and the enter and exit levels. The lap list below says the same in words."
+      label="Signal for {who} on {seatName}{heardBy
+        ? ` as ${timer} heard it`
+        : ''} over the whole race, with the start, each crossing and the enter and exit levels. The lap list below says the same in words."
       onselect={pick}
       onpick={editable ? pickOnTrace : undefined}
       {cursor}
@@ -330,7 +353,7 @@
       </form>
     {:else}
       <p class="muted">
-        A lap cannot be added by time here: the race's start on {timer} is not known and the seat has
+        A lap cannot be added by time here: the race's start on {ownTimer} is not known and the seat has
         no crossing to count from.
       </p>
     {/if}
@@ -372,20 +395,6 @@
               {#if row.kind === 'lap'}
                 <span data-lap-time>{formatMicros(row.micros)}</span>
                 {#if row.best}<Badge tone="success">Best</Badge>{/if}
-                {@const timing = lapTiming(race, seat, row.crossing)}
-                {#if timing.splits.length > 0 || timing.speeds.length > 0}
-                  <span class="row-timing" data-row-timing>
-                    {#each timing.splits as cell (cell.gate)}
-                      <span data-timing="split" title="Sector {formatMicros(cell.sectorMicros)}">
-                        <span class="l">{cell.name}</span>
-                        {formatMicros(cell.micros)}
-                      </span>
-                    {/each}
-                    {#each timing.speeds as cell (cell.trap)}
-                      <span data-timing="speed" title={cell.name}>{cell.text}</span>
-                    {/each}
-                  </span>
-                {/if}
               {:else if row.kind === 'restart'}
                 <span class="muted">No lap time</span>
               {:else if row.kind === 'timerRestart'}
@@ -573,18 +582,6 @@
     letter-spacing: var(--gf-tracking-caps);
     color: var(--gf-text-muted);
     font-weight: var(--gf-font-weight-semibold);
-  }
-  /* A lap's splits and speeds: a quiet line under its time. */
-  .row-timing {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 var(--gf-space-3);
-    font-size: var(--gf-font-size-xs);
-    color: var(--gf-text-muted);
-  }
-  .row-timing .l {
-    text-transform: uppercase;
-    letter-spacing: var(--gf-tracking-caps);
   }
   .laps tr.selected,
   .uncounted li.selected {

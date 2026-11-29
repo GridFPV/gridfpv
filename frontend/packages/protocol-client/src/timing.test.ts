@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { TimingProfile, TimingProfileRequest, TimingProfiles } from '@gridfpv/types';
+import type {
+  EventTiming,
+  TimingProfile,
+  TimingProfileRequest,
+  TimingProfiles,
+  TimingView
+} from '@gridfpv/types';
 import type { FetchLike } from './client.js';
 
 // Timing profiles: which timer does what (docs/primitives.md §12.1). The routes are the
@@ -168,5 +174,97 @@ describe('timing profiles', () => {
     await expect(c.useTimingProfile(BASE, ODD_ID, 't', { fetch: bare })).rejects.toThrow(
       'The Director could not choose the timing profile (HTTP 500).'
     );
+  });
+});
+
+// An event's own timing (`PUT /events/{id}/timing`, handler in `crates/server/src/timing.rs`).
+describe("an event's own timing", () => {
+  const TIMING: EventTiming = {
+    primary: 'gate-1a2b',
+    alternates: ['backup-3c4d'],
+    splits: [{ name: 'Far end', timers: ['far-5e6f'] }],
+    traps: [{ name: 'Straight', from: 0, to: 1, distance_mm: 25_000 }],
+    speed_unit: 'Mph'
+  };
+
+  it('getTiming gives the open event’s timing beside the saved profiles', async () => {
+    const view: TimingView = { ...ALL, event: TIMING };
+    const { fetch } = recording(view);
+    const { getTiming } = await import('./client.js');
+    const read = await getTiming(BASE, { fetch });
+    expect(read.event).toEqual(TIMING);
+    expect(read.profiles).toEqual([PROFILE]);
+    expect(read.active).toBe(PROFILE.id);
+  });
+
+  it('setEventTiming PUTs the timing to /events/{id}/timing with the token', async () => {
+    const { fetch, seen } = recording({ cursor: 42 });
+    const { setEventTiming } = await import('./client.js');
+    expect(await setEventTiming(BASE, 'club-night-7q1x', TIMING, 'rd-tok', { fetch })).toEqual({
+      cursor: 42
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0].url).toBe(`${BASE}/events/club-night-7q1x/timing`);
+    expect(seen[0].init?.method).toBe('PUT');
+    expect(headersOf(seen[0].init).Authorization).toBe('Bearer rd-tok');
+    expect(headersOf(seen[0].init)['Content-Type']).toBe('application/json');
+    // The timing itself is the body: not wrapped, nothing added, nothing left out.
+    expect(sentBody(seen[0].init)).toStrictEqual(TIMING);
+  });
+
+  it('setEventTiming encodes the event id in the path', async () => {
+    const { fetch, seen } = recording({ cursor: 1 });
+    const { setEventTiming } = await import('./client.js');
+    await setEventTiming(BASE, ODD_ID, TIMING, 'rd-tok', { fetch });
+    expect(seen[0].url).toBe(`${BASE}/events/${ODD_ID_ENCODED}/timing`);
+  });
+
+  it('setEventTiming does not double the slash of a base URL that ends in one', async () => {
+    const { fetch, seen } = recording({ cursor: 1 });
+    const { setEventTiming } = await import('./client.js');
+    await setEventTiming(`${BASE}/`, 'evt', TIMING, 'rd-tok', { fetch });
+    expect(seen[0].url).toBe(`${BASE}/events/evt/timing`);
+  });
+
+  it('setEventTiming omits Authorization when no token is given', async () => {
+    const { fetch, seen } = recording({ cursor: 1 });
+    const { setEventTiming } = await import('./client.js');
+    await setEventTiming(BASE, 'evt', TIMING, undefined, { fetch });
+    expect(headersOf(seen[0].init).Authorization).toBeUndefined();
+    expect(sentBody(seen[0].init)).toStrictEqual(TIMING);
+  });
+
+  it('setEventTiming sends a timing with no primary as it is: that is "no timer"', async () => {
+    const none: EventTiming = { alternates: [], splits: [], traps: [], speed_unit: 'Kmh' };
+    const { fetch, seen } = recording({ cursor: 1 });
+    const { setEventTiming } = await import('./client.js');
+    await setEventTiming(BASE, 'evt', none, 'rd-tok', { fetch });
+    expect(sentBody(seen[0].init)).toStrictEqual(none);
+  });
+
+  it("setEventTiming rejects with the Director's sentence, status and code", async () => {
+    const SAID = 'Gate is in a race. Stop it first.';
+    const { setEventTiming, isRequestFailure } = await import('./client.js');
+    const err = await thrownBy(() =>
+      setEventTiming(BASE, 'evt', TIMING, 'rd-tok', { fetch: refusing(409, 'Refused', SAID) })
+    );
+    expect(isRequestFailure(err)).toBe(true);
+    if (!isRequestFailure(err)) return;
+    expect(err.message).toBe(SAID);
+    expect(err.status).toBe(409);
+    expect(err.code).toBe('Refused');
+  });
+
+  it('setEventTiming says which call failed when the failure has no body', async () => {
+    const { setEventTiming } = await import('./client.js');
+    await expect(setEventTiming(BASE, 'evt', TIMING, 't', { fetch: bare })).rejects.toThrow(
+      "The Director could not set the event's timing (HTTP 500)."
+    );
+  });
+
+  it('setEventTiming is exported from the package', async () => {
+    const index = await import('./index.js');
+    const client = await import('./client.js');
+    expect(index.setEventTiming).toBe(client.setEventTiming);
   });
 });

@@ -21,7 +21,9 @@ Grid uses a small set of words, and each one always means the same thing.
   not a lap.
 - **Speed trap**: two gates and the distance between them. It gives the average speed
   between the two.
-- **Timing profile**: a saved set of which timer has which part, kept under a name.
+- **Event timing**: which timer has which part at one event. The event keeps its own.
+- **Timing profile**: a saved set of which timer has which part, kept under a name. An
+  event can start from a copy of one.
 
 ## In the competition
 

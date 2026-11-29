@@ -2,7 +2,7 @@
 import type { AdapterId } from "./AdapterId";
 
 /**
- * One split gate in a profile.
+ * One split gate, as a director sets it up: its name and the timers at it.
  */
 export type ProfileSplit = { 
 /**

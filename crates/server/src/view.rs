@@ -34,6 +34,11 @@ pub struct EventView {
     /// The event's lap rules: the minimum lap, and how long after the start crossings are
     /// ignored.
     pub lap_rules: LapRules,
+    /// The event's own timing: which timer does what. Absent until it is set. A visitor
+    /// is given its primary only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timing: Option<gridfpv_events::EventTiming>,
     /// The classes in the event and their rosters.
     pub rosters: Vec<RosterView>,
     /// Every phase, in the order they were added (a parent before its children).
@@ -486,6 +491,8 @@ pub struct RaceView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "bindings/")]
 pub struct RaceTimingView {
+    /// The primary: the timer at the start/finish, whose clock the lap times are on.
+    pub primary: AdapterId,
     /// The alternates at the start/finish, first choice first.
     pub alternates: Vec<AdapterId>,
     /// The split gates' names, in course order. Gate `n` of a split is `splits[n - 1]`.
@@ -776,6 +783,7 @@ impl EventView {
             cursor: state.applied,
             now,
             lap_rules: state.lap_rules,
+            timing: state.timing.clone(),
             rosters: state
                 .rosters
                 .iter()
@@ -906,6 +914,7 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
         discard_reason: race.discard_reason,
         locked: state.rulings.race_is_locked(&state.tree, &state.races, id),
         timing: race.setup.timing.as_ref().map(|timing| RaceTimingView {
+            primary: timing.primary.clone(),
             alternates: timing
                 .alternates
                 .iter()

@@ -42,19 +42,13 @@
     TimerKind,
     TimerView,
     TimingProfileRequest,
-    TimingProfiles
+    TimingView
   } from '@gridfpv/types';
   import Page from '../Page.svelte';
   import ConfirmButton from '../lib/ConfirmButton.svelte';
+  import PartSelect from './PartSelect.svelte';
   import TimingCard from './TimingCard.svelte';
-  import {
-    emptyProfile,
-    followTrouble,
-    profileInUse,
-    roleOf,
-    roleValue,
-    setRole
-  } from '../lib/timing.js';
+  import { emptyProfile, followTrouble, profileInUse, setRole } from '../lib/timing.js';
   import type { Session } from '../lib/session.svelte.js';
   import {
     clockSentence,
@@ -108,7 +102,7 @@
 
   // ── Each timer's part ──────────────────────────────────────────────────────
   /** The timing profiles, or `undefined` before the first read lands. */
-  let timing = $state.raw<TimingProfiles | undefined>(undefined);
+  let timing = $state.raw<TimingView | undefined>(undefined);
   /** The profile in use: the one a timer's part is saved into. */
   const inUse = $derived(profileInUse(timing));
   /** Why the last change to the timing was refused, in the Director's words. */
@@ -341,7 +335,6 @@
               {@const status = view.status}
               {@const control = controlTrouble(view.timer, status)}
               {@const follow = followTrouble(view.timer.name, status)}
-              {@const part = roleValue(roleOf(inUse, view.timer.id))}
               <li class="timer" aria-label={view.timer.name}>
                 <div class="main">
                   <div class="headline">
@@ -403,33 +396,14 @@
                 </div>
                 <div class="actions">
                   {#if timing}
-                    <div
-                      class="part"
-                      title="Primary: the start/finish, and the default timer of a new heat. Alternate: backs the primary up at the same gate. Split: another gate on the course."
-                    >
-                      {#key timingTries}
-                        <Select
-                          value={part}
-                          aria-label="Part of {view.timer.name}"
-                          disabled={timingSaving}
-                          onchange={(e: Event) =>
-                            void choosePart(
-                              view.timer.id,
-                              (e.currentTarget as HTMLSelectElement).value
-                            )}
-                        >
-                          <option value="none">No part</option>
-                          <option value="primary">Primary</option>
-                          {#if inUse?.primary !== undefined && inUse.primary !== view.timer.id}
-                            <option value="alternate">Alternate</option>
-                            {#each inUse.splits as gate, index (gate.name)}
-                              <option value="split:{index}">{gate.name}</option>
-                            {/each}
-                            <option value="split:new">New split gate</option>
-                          {/if}
-                        </Select>
-                      {/key}
-                    </div>
+                    {#key timingTries}
+                      <PartSelect
+                        parts={inUse}
+                        timer={view}
+                        disabled={timingSaving}
+                        onchoose={(value) => void choosePart(view.timer.id, value)}
+                      />
+                    {/key}
                   {/if}
                   {#if ontune && view.timer.kind === 'Oft'}
                     <Button
@@ -663,9 +637,6 @@
     align-items: center;
     gap: var(--gf-space-2);
     flex-shrink: 0;
-  }
-  .part {
-    width: 10.5rem;
   }
   .form {
     display: flex;

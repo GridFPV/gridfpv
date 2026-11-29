@@ -203,18 +203,18 @@ impl Session<'_> {
     }
 
     /// A race that is being started is told which other timers time it: the alternates,
-    /// split gates and speed traps of the timing profile in use
+    /// split gates and speed traps of the event's timing, when the heat is timed by it
     /// (`docs/primitives.md` §12.1). The engine knows nothing of timers, so this is
     /// written into the fact here, once, as the race begins. The start at the tone
     /// carries it on from the countdown.
     fn with_timing(&self, fact: Event) -> Event {
         match fact {
             Event::RaceStarting { mut setup, tone_at } if setup.timing.is_none() => {
-                setup.timing = crate::timing::race_timing_now(self.registry, &setup.lineup);
+                setup.timing = crate::timing::race_timing_now(self.registry, self.state, &setup);
                 Event::RaceStarting { setup, tone_at }
             }
             Event::RaceStarted { mut setup } if setup.timing.is_none() => {
-                setup.timing = crate::timing::race_timing_now(self.registry, &setup.lineup);
+                setup.timing = crate::timing::race_timing_now(self.registry, self.state, &setup);
                 Event::RaceStarted { setup }
             }
             other => other,
@@ -299,9 +299,20 @@ pub async fn get_state(
     State(registry): State<EventRegistry>,
     Path(event_id): Path<EventId>,
 ) -> Result<Json<EventView>, ProtocolError> {
-    with_event(&registry, &event_id, |session| {
-        Ok(Json(EventView::build(session.state(), session.now)))
-    })
+    let mut view = with_event(&registry, &event_id, |session| {
+        Ok(EventView::build(session.state(), session.now))
+    })?;
+    // The log may still name a timer that has since been removed. Nobody is shown one.
+    let known: Vec<AdapterId> = registry
+        .timers()
+        .records()
+        .into_iter()
+        .map(|timer| timer.id)
+        .collect();
+    view.timing = view
+        .timing
+        .map(|timing| crate::timing::known_only(&timing, &known));
+    Ok(Json(view))
 }
 
 /// `POST /events/{event_id}/commands` — one [`Command`], RD-gated. Allowed: its facts are
@@ -618,6 +629,12 @@ pub struct SignalQuery {
 pub struct SeatSignal {
     pub adapter: AdapterId,
     pub seat: SeatRef,
+    /// For an **alternate** timer's signal: the lineup seat this one stands for (the
+    /// primary's seat with the same number). Its trace is given on the primary's clock,
+    /// so it lines up with the seat's crossings. Absent for a lineup seat's own signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub stands_for: Option<SeatRef>,
     /// The race's start on this timer's clock, where the timer's clock was measured. The
     /// trace, the crossings and this are all on that one clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -631,7 +648,8 @@ pub struct SeatSignal {
     pub thresholds: Vec<SignalThresholds>,
 }
 
-/// A race's logged signal (`GET /events/{id}/signal?race=…`). Seats are in lineup order. A
+/// A race's logged signal (`GET /events/{id}/signal?race=…`). Seats are in lineup order,
+/// then the same seats as each alternate timer heard them ([`SeatSignal::stands_for`]). A
 /// timer that reports no signal gives seats with no chunks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "bindings/")]
@@ -666,19 +684,55 @@ pub async fn get_signal(
                     .starts_on_timer
                     .get(&(query.race.clone(), entry.adapter.clone()))
                     .map(|(at, _)| *at),
+                stands_for: None,
                 chunks: Vec::new(),
                 thresholds: Vec::new(),
             })
             .collect();
+        // What each alternate heard on the same seats, moved onto the primary's clock:
+        // the marshal lays it under the same crossings. An alternate whose clock was not
+        // measured against the primary's for this race cannot be lined up, so it is left
+        // out.
+        let start_on = |timer: &AdapterId| {
+            state
+                .starts_on_timer
+                .get(&(query.race.clone(), timer.clone()))
+                .map(|(at, _)| *at)
+        };
+        let mut shift: std::collections::BTreeMap<AdapterId, i64> = Default::default();
+        if let Some(timing) = &race.setup.timing
+            && let Some(primary_start) = start_on(&timing.primary)
+        {
+            for source in &timing.alternates {
+                let Some(their_start) = start_on(&source.adapter) else {
+                    continue;
+                };
+                shift.insert(
+                    source.adapter.clone(),
+                    primary_start.micros - their_start.micros,
+                );
+                seats.extend(source.seats.iter().map(|pair| SeatSignal {
+                    adapter: source.adapter.clone(),
+                    seat: pair.theirs.clone(),
+                    stands_for: Some(pair.seat.clone()),
+                    start_at: Some(primary_start),
+                    chunks: Vec::new(),
+                    thresholds: Vec::new(),
+                }));
+            }
+        }
         for stored in session.log.read_range(from, to).map_err(internal)? {
             match stored.event {
-                Event::SignalChunk(chunk) => {
+                Event::SignalChunk(mut chunk) => {
                     let Some(seat) = seats
                         .iter_mut()
                         .find(|s| s.adapter == chunk.adapter && s.seat == chunk.seat)
                     else {
                         continue;
                     };
+                    if let Some(by) = shift.get(&chunk.adapter) {
+                        chunk.from.micros += by;
+                    }
                     seat.chunks.push(chunk);
                 }
                 Event::SignalThresholds(thresholds) => {

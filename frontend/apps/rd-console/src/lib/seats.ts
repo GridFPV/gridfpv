@@ -22,6 +22,15 @@ export const UNKNOWN_TIMER = 'Unknown timer';
 /** How many seats the bench has. */
 export const BENCH_SEAT_COUNT = 8;
 
+/**
+ * The handle a seat carries where a timer's id would be, when its heat is timed by the
+ * event's timing and not by one named timer. The Director swaps it for the event's
+ * primary whenever the heat is worked out. Never shown.
+ */
+export const EVENT_TIMING_ADAPTER: AdapterId = 'event-timing';
+/** The name people see for it. */
+export const EVENT_TIMING_NAME = 'Event timing';
+
 /** One seat: its wire handle and the name people see. */
 export interface Seat {
   adapter: AdapterId;
@@ -43,6 +52,8 @@ export interface SeatSource {
   seats: Seat[];
   /** Why it cannot be chosen, when it cannot: it has reported no seats. */
   unavailable?: string;
+  /** For the event's timing: the name of the event's primary timer, whose seats these are. */
+  primary?: string;
 }
 
 const BENCH_SEATS: readonly Seat[] = Array.from({ length: BENCH_SEAT_COUNT }, (_, index) => ({
@@ -59,6 +70,7 @@ export function isBench(adapter: AdapterId): boolean {
 /** The name of whatever times a seat: the timer's name, "Bench", or "Unknown timer". */
 export function timerName(timers: readonly TimerView[], adapter: AdapterId): string {
   if (isBench(adapter)) return BENCH_NAME;
+  if (adapter === EVENT_TIMING_ADAPTER) return EVENT_TIMING_NAME;
   return timers.find((view) => view.timer.id === adapter)?.timer.name ?? UNKNOWN_TIMER;
 }
 
@@ -80,6 +92,8 @@ function seatNumber(
     const index = BENCH_SEATS.findIndex((known) => known.seat === seat);
     return index < 0 ? undefined : index + 1;
   }
+  // A seat of the event's timing is a seat number counted from 0.
+  if (adapter === EVENT_TIMING_ADAPTER) return /^\d+$/.test(seat) ? Number(seat) + 1 : undefined;
   const view = timers.find((candidate) => candidate.timer.id === adapter);
   if (!view) return undefined;
   // A timer's seat handle is the seat's own number, counted from 0 (an OFT seat, a
@@ -118,11 +132,41 @@ export function benchSource(): SeatSource {
 }
 
 /**
- * Every seat source, in the order they are offered: each timer in the directory (connected
- * or not), then the bench. A timer that has reported no seats is listed with the reason it
- * cannot be chosen.
+ * The event's timing as a seat source: the seats of its primary, by number. A heat put on
+ * it follows the event, so when the event's primary changes the heat is flown on the new
+ * one. `undefined` when the event has no primary, or the primary is no longer a timer.
  */
-export function seatSources(timers: readonly TimerView[]): SeatSource[] {
+function eventSource(timers: readonly TimerView[], primary?: AdapterId): SeatSource | undefined {
+  const view = timers.find((candidate) => candidate.timer.id === primary);
+  if (!view) return undefined;
+  const seats = view.status.seats.map((seat, index) => {
+    const number = seatNumber(timers, view.timer.id, seat) ?? index + 1;
+    return {
+      adapter: EVENT_TIMING_ADAPTER,
+      seat: String(number - 1),
+      label: `Seat ${number}`
+    };
+  });
+  const source: SeatSource = {
+    id: EVENT_TIMING_ADAPTER,
+    name: EVENT_TIMING_NAME,
+    bench: false,
+    connected: view.status.connected,
+    seats,
+    primary: view.timer.name
+  };
+  if (seats.length === 0) {
+    source.unavailable = view.status.connected ? 'no seats reported yet' : 'not connected';
+  }
+  return source;
+}
+
+/**
+ * Every seat source, in the order they are offered: the event's timing when it has a
+ * primary (`primary`), each timer in the directory (connected or not), then the bench. A
+ * timer that has reported no seats is listed with the reason it cannot be chosen.
+ */
+export function seatSources(timers: readonly TimerView[], primary?: AdapterId): SeatSource[] {
   const fromTimers = timers.map(({ timer, status }): SeatSource => {
     const seats = status.seats.map((seat) => ({
       adapter: timer.id,
@@ -141,7 +185,8 @@ export function seatSources(timers: readonly TimerView[]): SeatSource[] {
     }
     return source;
   });
-  return [...fromTimers, benchSource()];
+  const event = eventSource(timers, primary);
+  return [...(event ? [event] : []), ...fromTimers, benchSource()];
 }
 
 /** Whether a heat can be put on this source. */
@@ -150,9 +195,9 @@ export function canChoose(source: SeatSource): boolean {
 }
 
 /**
- * The source a new heat starts on. The **default timer** when there is one and it can be
- * chosen: the primary of the timing profile in use (docs/primitives.md §12.1). Otherwise
- * the first connected timer with seats, else the bench.
+ * The source a new heat starts on. The **default** when there is one and it can be chosen:
+ * the event's timing (docs/primitives.md §12.1). Otherwise the first connected timer with
+ * seats, else the bench.
  */
 export function defaultSource(sources: readonly SeatSource[], preferred?: AdapterId): SeatSource {
   return (
@@ -181,7 +226,7 @@ export function sourceOptionLabel(source: SeatSource): string {
   if (source.unavailable) return `${source.name} (${source.unavailable})`;
   if (source.bench) return `${source.name} (no timer: crossings are logged by hand)`;
   const count = source.seats.length;
-  const seats = `${count} ${count === 1 ? 'seat' : 'seats'}`;
+  const seats = `${source.primary ? `${source.primary}, ` : ''}${count} ${count === 1 ? 'seat' : 'seats'}`;
   return source.connected
     ? `${source.name} (${seats})`
     : `${source.name} (${seats}, not connected)`;

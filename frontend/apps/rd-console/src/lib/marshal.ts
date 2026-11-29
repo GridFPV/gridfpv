@@ -383,12 +383,41 @@ export function parseOffset(text: string, base: SourceTime): SourceTime | undefi
   return base + Math.round(seconds * 1_000_000);
 }
 
-/** The signal for one seat of a race, matched by timer and seat. */
+/**
+ * The signal for one seat of a race. Its own timer's, matched by timer and seat; or, with
+ * `heardBy`, what that alternate timer heard on the same seat. The Director gives an
+ * alternate's signal on the primary's clock, so the seat's crossings line up on it.
+ */
 export function signalForSeat(
   signals: readonly SeatSignal[] | undefined,
-  seat: RaceSeatView
+  seat: RaceSeatView,
+  heardBy?: AdapterId
 ): SeatSignal | undefined {
-  return signals?.find((s) => s.adapter === seat.adapter && s.seat === seat.seat);
+  if (heardBy !== undefined && heardBy !== seat.adapter) {
+    return signals?.find((s) => s.adapter === heardBy && s.stands_for === seat.seat);
+  }
+  return signals?.find(
+    (s) => s.adapter === seat.adapter && s.seat === seat.seat && s.stands_for === undefined
+  );
+}
+
+/**
+ * The timers a marshal can look at a race through: the primary, then its alternates.
+ * Empty for a race timed by one timer, where there is nothing to pick. Split gates are
+ * not offered: a pass at one is never a lap, so there is nothing to marshal there.
+ */
+export function marshalTimers(race: Pick<RaceView, 'timing'> | undefined): AdapterId[] {
+  const timing = race?.timing;
+  if (!timing || timing.alternates.length === 0) return [];
+  return [timing.primary, ...timing.alternates];
+}
+
+/** What one alternate timer heard on a seat, in a few words: "6 heard, 1 counted on its own". */
+export function heardLine(seat: Pick<RaceSeatView, 'alternates'>, timer: AdapterId): string {
+  const theirs = seat.alternates.filter((crossing) => crossing.adapter === timer);
+  const counted = theirs.filter((crossing) => crossing.used === 'Counted').length;
+  const heard = `${theirs.length} heard`;
+  return counted === 0 ? heard : `${heard}, ${counted} counted on its own`;
 }
 
 /** A mark on a seat's trace: the start, or one crossing. */

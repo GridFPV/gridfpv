@@ -2,12 +2,12 @@
 import type { TimingProfile } from "./TimingProfile";
 
 /**
- * Every timing profile, and the one in use.
+ * Every timing profile, and the one new events start with.
  */
 export type TimingProfiles = { 
 /**
- * The profile in use. Absent when none is: every heat is then timed by its own
- * timer alone.
+ * The profile a new event starts with a copy of. Absent when none is: a new event
+ * then starts with no timing.
  */
 active?: string, 
 /**

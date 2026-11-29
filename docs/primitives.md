@@ -1543,7 +1543,7 @@ What that changed (built 2026-11-18):
   and a sheet of them to print, four or six to a page, with each pilot's callsign, QR code
   and code. The browser prints it, or saves it as a PDF.
 
-### 12.1 More than one timer (Built 2026-11-28: default, alternates, splits, speed. Direction is not built)
+### 12.1 More than one timer (Built 2026-11-28, the event owns its timing 2026-11-29. Direction is not built)
 
 A director with several timers gives each one a **part**. Four things were wanted. Three
 are built.
@@ -1566,16 +1566,14 @@ RotorHazard timer and a sim are the same to it. A source that reports several ga
 itself (a sim) gives splits with no second timer: its own gate number is named as the
 split gate's source.
 
-#### The timing profile
+#### The event's timing, and saved profiles
 
-A **timing profile** is the saved answer to "which timer does what". It is set on the
-**Timers page** and saved by name, like a seat profile. One profile is **in use**. A
-director with two courses keeps two profiles and switches between them.
+**An event owns its timing** (agreed 2026-11-29). The event's timing is the answer to
+"which timer does what" at this event. It is set on the event's **Details** page.
 
-A profile holds:
+It holds:
 
-- the **primary**. It is also the **default timer**: a new heat is put on it unless the
-  director picks another.
+- the **primary**, the timer at the start/finish.
 - the **alternates**, first choice first.
 - the **split gates**, in the order a pilot meets them after the start/finish. Each has a
   name and one or more timers.
@@ -1583,15 +1581,58 @@ A profile holds:
   be either end. The second gate must come after the first in the lap.
 - the **unit** speeds are shown in: km/h or mph.
 
-Picking a part on a timer's row saves it straight away. The first part ever picked makes
-a profile called "Default" and puts it in use, so one timer and one click is all a small
-setup needs. Removing a timer takes it out of every profile; an alternate moves up when
-the primary is removed.
+The event's timing is picked as one of two things:
 
-**A race keeps the timers it was flown on.** When a race starts, the profile in use is
-written into the race (`RaceTiming` on `RaceSetup`). Changing or switching the profile
-later changes no race that was already flown. A heat on another timer than the primary,
-or on the bench, is timed by that alone, as before.
+- **One timer.** That timer is the primary and there is nothing else.
+- **A saved profile.** The event gets a **copy**. Changing the copy does not change the
+  saved profile, and changing the saved profile does not change the event.
+
+After that it is changed in the event: a part for each timer, the gates, the traps.
+
+**A change holds from the next race started.** This is how a timer that breaks down
+mid-event is handled: the director changes the event's primary once, and every heat still
+to fly follows. Nothing has to be done heat by heat.
+
+A **saved profile** is a template. It is set on the **Timers** page in Setup and saved by
+name, like a seat profile. It times nothing by itself. One saved profile is marked as the
+one **new events start with**: a new event gets a copy of it. A director with two courses
+keeps two profiles. On the Timers page, the first part ever picked makes a profile called
+"Default" and marks it, so a small setup needs one click.
+
+**Save to Setup** on the event's Timing card keeps the event's timing as a saved profile:
+a **new** one, or **over** one that is there.
+
+There is no profile kept for each timer. Picking one timer for an event does the same job,
+and there is nothing to keep in step.
+
+Removing a timer takes it out of every saved profile and out of every event's timing. An
+alternate moves up when the primary is removed.
+
+#### What a heat is timed by
+
+Each heat has a **Timed by** choice (agreed 2026-11-29):
+
+- **Event timing** (the default). The heat's seats are the seats of the event's primary,
+  by number. The heat does not hold the timer's name. It is worked out each time, so a
+  heat made before the event's timing changed is flown on the timers the event has now.
+  Its races get the event's alternates, split gates and speed traps.
+- **One timer.** The heat is timed by that timer alone, whatever the event's timing says.
+  A practice heat on another gate, or a rerun on the backup.
+- **The Bench.** Crossings are logged by hand.
+
+A heat cannot carry a whole timing of its own. If the course changes, the event's timing
+changes.
+
+A heat timed by the event's timing cannot be started while the event has no primary.
+
+**A race keeps the timers it was flown on.** When a race starts, the timers that time it
+are written into the race (`RaceTiming` on `RaceSetup`). Changing the event's timing later
+changes no race that was already flown.
+
+In the code: the event's timing is `EventTiming`, set by the `TimingSet` fact in the
+event's own log. A heat seat timed by the event carries the stand-in timer handle
+`event-timing` and a seat number counted from 0; the engine swaps it for the primary when
+it works the heat out (`crates/engine/src/phase.rs`).
 
 #### Seats: seat 2 is seat 2 on every timer
 
@@ -1600,6 +1641,9 @@ A seat is matched across timers **by its number** (agreed 2026-11-28). The
 Grid writes the same channels, and which seats are on, to each alternate and each
 split-gate timer, and reads them back. Each timer keeps **its own levels**, because it
 stands in a different place.
+
+The timers follow the **open event's** timing. With no event open, no timer follows
+another.
 
 - On the Seats page a following timer's channel fields are locked, with "Set on
   ‹primary›" as the tooltip.
@@ -1638,9 +1682,19 @@ back, its passes are used again.
 - **No ranking rule uses splits or speeds.** They are shown, not scored.
 - A speed is worked out inside one lap. The start/finish as the first gate is the lap's
   start; as the second, the lap's end.
-- Shown on the **Run** page as they happen and on the **Marshal** page lap by lap. The
-  Run page names the fastest through each trap. Spectators get the same split times and
-  speeds; which timer heard a pass is the marshal's business only.
+- Shown on the **Run** page as they happen. The Run page names the fastest through each
+  trap. Spectators get the same split times and speeds; which timer heard a pass is the
+  marshal's business only.
+- **Splits are not marshalled** (agreed 2026-11-29). The Marshal page shows the primary
+  and the alternates only. It has no split times or speeds on it.
+
+#### The Marshal page: which timer to look at
+
+A race with alternates has a **timer picker** on the Marshal page (agreed 2026-11-29). It
+opens on the primary. Picking an alternate shows **that timer's signal** for the seat,
+under the same crossings, and how many passes it heard. The alternate's trace is moved
+onto the primary's clock so the two line up. The laps do not change with the picker: they
+are the race's laps, and an alternate only fills in what the primary missed.
 
 #### Two clocks
 
@@ -1670,9 +1724,13 @@ measures for each timer (`ClockOffset`, §8). Lap times stay on one clock, the p
   the Marshal page marks it **wrong way** or **direction missed**. Open: how a timer says
   the direction, how far apart the two peaks must be before their order is trusted, and
   what Grid does when one of the two timers drops.
-- **A split pass cannot be removed or moved** by the marshal yet. Rulings are about
-  lap crossings.
-- **The Marshal trace shows the primary's signal only**, not an alternate's.
+- **A split pass cannot be removed or moved** by the marshal. Splits are not marshalled
+  (see above). A false pass at a split gate leaves that lap with a wrong split time. No
+  ranking uses it.
+- An alternate whose clock was not measured for a race has no trace on the Marshal page
+  for that race.
+- A heat made before 2026-11-29 names its timer, so it is timed by that timer alone. Make
+  the heat again to put it on the event's timing.
 - **A trap that runs across the start/finish** (last split gate of one lap to the first
   of the next) gives nothing. Use the start/finish as one end.
 - **Results pages do not list speeds** yet. The Run page does.

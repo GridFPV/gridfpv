@@ -52,6 +52,7 @@ export {
   updateTimingProfile,
   deleteTimingProfile,
   useTimingProfile,
+  setEventTiming,
   getVideoSettings,
   putVideoSettings,
   getVideoStatus,

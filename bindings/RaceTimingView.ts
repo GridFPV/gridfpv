@@ -9,6 +9,10 @@ import type { SpeedUnit } from "./SpeedUnit";
  */
 export type RaceTimingView = { 
 /**
+ * The primary: the timer at the start/finish, whose clock the lap times are on.
+ */
+primary: AdapterId, 
+/**
  * The alternates at the start/finish, first choice first.
  */
 alternates: Array<AdapterId>, 

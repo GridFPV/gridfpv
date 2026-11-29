@@ -75,12 +75,9 @@ function expectNoRawIds() {
 const words = (element: Element | null | undefined): string =>
   (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-/** The splits and speeds of a line, each as its words, in the order shown. */
-const timingParts = (element: Element | null | undefined): string[] =>
-  [...(element?.querySelectorAll('[data-timing]') ?? [])].map(words);
-
 /** Two split gates and three traps. Nobody flies through "Back" in these tests. */
 const timing = (unit: SpeedUnit = 'Kmh', over: Partial<RaceTimingView> = {}): RaceTimingView => ({
+  primary: MAIN,
   alternates: [BACKUP, SPARE],
   splits: ['Far end', 'Tree'],
   traps: [
@@ -829,38 +826,46 @@ describe('MarshalSeat in a race on more than one timer', () => {
     expect(within(item).queryByRole('list', { name: /do not count/ })).toBeNull();
   });
 
-  it('shows a lap’s split times and speeds under its time, the sector time in the tooltip', () => {
-    const { rows } = seatOf(saved());
-    expect(cells(rows[0])).toBe('Hole shot from Backup | Starts lap 1 | 0.000 s');
-    expect(timingParts(rows[1])).toEqual(['Far end 3.000', 'Tree 7.000', '72.0 km/h', '36.0 km/h']);
-    expect(timingParts(rows[2])).toEqual(['Tree 6.500', '54.0 km/h']);
-    // The line is in the Time cell, after the time and the Best badge.
-    expect(rows[1].querySelector('td')?.firstElementChild).toHaveAttribute('data-lap-time');
-    expect(rows[2].querySelector('td [data-row-timing]')?.previousElementSibling).toHaveTextContent(
-      'Best'
-    );
-    expect(cells(rows[2])).toMatch(/^Lap 2 from Backup \| 8\.000 Best Tree 6\.500/);
-    const first = rows[1].querySelector('[data-row-timing]');
-    const splits = [...(first?.querySelectorAll('[data-timing="split"]') ?? [])];
-    expect(splits.map((split) => split.getAttribute('title'))).toEqual([
-      'Sector 3.000',
-      'Sector 4.000'
+  /** Nothing of a split or a speed is on the page: not in words, not in a tooltip. */
+  const expectNoSplitsOrSpeeds = () => {
+    expect(document.body.querySelector('[data-row-timing]')).toBeNull();
+    expect(document.body.querySelector('[data-timing]')).toBeNull();
+    const text = document.body.textContent ?? '';
+    const titles = [...document.body.querySelectorAll('[title]')]
+      .map((element) => element.getAttribute('title'))
+      .join(' ');
+    for (const word of ['Far end', 'Tree', 'Straight', 'Home', 'Sector', 'km/h', 'mph']) {
+      expect(text, word).not.toContain(word);
+      expect(titles, word).not.toContain(word);
+    }
+  };
+
+  it('shows no split time and no speed: splits are not marshalled', () => {
+    // The race has two split gates and three traps, and Ace's laps have splits and speeds.
+    const on = saved();
+    expect(on.timing?.splits).toEqual(['Far end', 'Tree']);
+    expect(on.seats[0].splits.length).toBeGreaterThan(0);
+    const { rows } = seatOf(on);
+    expect(rows.map(cells)).toEqual([
+      'Hole shot from Backup | Starts lap 1 | 0.000 s',
+      'Lap 1 | 10.000 | 10.000 s',
+      'Lap 2 from Backup | 8.000 Best | 18.000 s'
     ]);
-    const speeds = [...(first?.querySelectorAll('[data-timing="speed"]') ?? [])];
-    expect(speeds.map((speed) => speed.getAttribute('title'))).toEqual(['Straight', 'Home']);
-    // The hole shot has no splits to show.
-    expect(rows[0].querySelector('[data-row-timing]')).toBeNull();
-    // The lap time itself is untouched.
+    expectNoSplitsOrSpeeds();
+    // The Time cell holds the lap time, and the Best badge on the best lap, and no more.
+    expect(rows[1].querySelector('td')?.children).toHaveLength(1);
     expect(rows[1].querySelector('[data-lap-time]')).toHaveTextContent(/^10\.000$/);
+    expect(rows[2].querySelector('td')?.children).toHaveLength(2);
+    expect(rows[2].querySelector('td')?.lastElementChild).toHaveTextContent('Best');
   });
 
-  it('a lap whose first gate missed the pilot shows only the gate that heard them', () => {
-    const { rows } = seatOf(saved());
-    const second = rows[2].querySelector('[data-row-timing]');
-    expect(words(second)).toBe('Tree 6.500 54.0 km/h');
-    // With the Far end gate missed, the Tree sector is from the lap's start.
-    expect(second?.querySelector('[data-timing="split"]')).toHaveAttribute('title', 'Sector 6.500');
-    expect(second).not.toHaveTextContent('Far end');
+  it('shows no split or speed for the other seat either, whose lap has only a speed', () => {
+    const { rows } = seatOf(saved(), 1);
+    expect(rows.map(cells)).toEqual([
+      'Hole shot | Starts lap 1 | 0.000 s',
+      'Lap 1 | 9.000 Best | 9.000 s'
+    ]);
+    expectNoSplitsOrSpeeds();
   });
 
   it('never shows the lap in the air: a marshal rules on finished laps', () => {
@@ -869,14 +874,13 @@ describe('MarshalSeat in a race on more than one timer', () => {
     expect(item).not.toHaveTextContent('90.0');
   });
 
-  it('shows miles an hour when the race asks for them', () => {
-    const { rows, item } = seatOf(saved('Mph'));
-    expect(timingParts(rows[1])).toEqual(['Far end 3.000', 'Tree 7.000', '44.7 mph', '22.4 mph']);
-    expect(words(rows[2].querySelector('[data-row-timing]'))).toBe('Tree 6.500 33.6 mph');
-    expect(item).not.toHaveTextContent('km/h');
+  it('shows no speed in a race that asks for miles an hour', () => {
+    const { rows } = seatOf(saved('Mph'));
+    expect(cells(rows[1])).toBe('Lap 1 | 10.000 | 10.000 s');
+    expectNoSplitsOrSpeeds();
   });
 
-  it('a lap with no split and no speed has no line under its time', () => {
+  it('a seat no alternate stood in on has no mark', () => {
     const on = saved('Kmh', { seats: [ace(), bee({ splits: [] })] });
     const { rows } = seatOf(on, 1);
     expect(rows.map(cells)).toEqual([
@@ -916,11 +920,63 @@ describe('MarshalSeat in a race on more than one timer', () => {
     });
   });
 
-  it('shows the marks and splits read-only on a race that cannot be ruled on', () => {
+  it('shows the marks, and still no splits, read-only on a race that cannot be ruled on', () => {
     const { rows, item } = seatOf(saved(), 0, false);
+    expect(words(rows[0].querySelector('th'))).toBe('Hole shot from Backup');
     expect(words(rows[2].querySelector('th'))).toBe('Lap 2 from Backup');
-    expect(rows[2].querySelector('[data-row-timing]')).not.toBeNull();
+    expect(item.querySelectorAll('[data-standin]')).toHaveLength(2);
+    expectNoSplitsOrSpeeds();
     expect(within(item).queryByRole('button', { name: /^Remove/ })).toBeNull();
+  });
+
+  it('says nothing of who heard the seat when it is looked at through its own timer', () => {
+    seatOf(saved());
+    expect(screen.queryByTestId('heard-by')).toBeNull();
+  });
+
+  it('looked at through an alternate, says what that timer heard on the seat, by its name', () => {
+    const on = saved();
+    render(MarshalSeat, {
+      race: on,
+      seat: on.seats[0],
+      index: 0,
+      names,
+      signalState: 'ready',
+      heardBy: BACKUP,
+      editable: true,
+      busy: false,
+      act: vi.fn(async () => true)
+    });
+    // Backup heard crossings 10, 11 and 12; 10 and 12 counted on their own.
+    expect(screen.getByTestId('heard-by')).toHaveTextContent(
+      /^Backup: 3 heard, 2 counted on its own$/
+    );
+    // The laps are the same ones, with the same marks.
+    const rows = within(screen.getByRole('table', { name: 'Laps for Ace' }))
+      .getAllByRole('row')
+      .slice(1);
+    expect(rows.map(cells)).toEqual([
+      'Hole shot from Backup | Starts lap 1 | 0.000 s',
+      'Lap 1 | 10.000 | 10.000 s',
+      'Lap 2 from Backup | 8.000 Best | 18.000 s'
+    ]);
+    expectNoRawIds();
+  });
+
+  it('looked at through an alternate that counted nothing, says only how many it heard', () => {
+    const on = saved();
+    render(MarshalSeat, {
+      race: on,
+      seat: on.seats[0],
+      index: 0,
+      names,
+      signalState: 'ready',
+      heardBy: SPARE,
+      editable: true,
+      busy: false,
+      act: vi.fn(async () => true)
+    });
+    expect(screen.getByTestId('heard-by')).toHaveTextContent(/^Spare: 1 heard$/);
   });
 
   it('never shows a timer’s id', () => {
@@ -1051,7 +1107,7 @@ describe('the Marshal page with a race on more than one timer', () => {
   }
   const saved = (on: RaceView) => ({ ...on, state: 'Saved' as const, stopped_at: 30 * S });
 
-  it('marks the stood-in rows and shows the splits, by name only', async () => {
+  it('marks the stood-in rows and shows no split or speed, by name only', async () => {
     const on = saved(timedRace());
     await open(eventView({ phases: PHASES, races: [on] }), on.race);
     const item = await screen.findByRole('listitem', { name: 'Seat 1, Ace' });
@@ -1063,7 +1119,14 @@ describe('the Marshal page with a race on more than one timer', () => {
       'Lap 1',
       'Lap 2 from Backup'
     ]);
-    expect(timingParts(rows[1])).toEqual(['Far end 3.000', 'Tree 7.000', '72.0 km/h', '36.0 km/h']);
+    expect(item.querySelectorAll('[data-standin]')).toHaveLength(2);
+    // Split times and speeds are the Run page's; none is marshalled.
+    const review = item.closest('main') ?? document.body;
+    expect(review.querySelector('[data-row-timing]')).toBeNull();
+    expect(review.querySelector('[data-timing]')).toBeNull();
+    for (const word of ['Far end', 'Tree', 'km/h', 'mph']) {
+      expect(document.body.textContent, word).not.toContain(word);
+    }
     expectNoRawIds();
   });
 

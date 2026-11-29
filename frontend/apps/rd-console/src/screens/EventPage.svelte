@@ -9,6 +9,7 @@
    *   ignored. They are set once here and hold for every race of the event, the ones
    *   already flown included. Each saves when its field is left, and what is shown
    *   afterwards is what the Director has.
+   * - **Timing**: which timer does what at this event ({@link EventTimingCard}).
    * - **Classes**: each class at the event with its roster and standings.
    *
    * What is raced is on the Phases page; the saved results are on the Results page.
@@ -21,6 +22,7 @@
   import type { Session } from '../lib/session.svelte.js';
   import ClassRosterDialog from './ClassRosterDialog.svelte';
   import EventClasses from './EventClasses.svelte';
+  import EventTimingCard from './EventTimingCard.svelte';
 
   let {
     session,
@@ -276,6 +278,8 @@
         {/if}
       </p>
     </Card>
+
+    <EventTimingCard {session} {live} />
 
     <Card title="Classes" elevation="sm">
       {#snippet actions()}

@@ -57,6 +57,11 @@ pub trait Inputs {
     fn last_seat(&self, _pilot: &PilotId) -> Option<(AdapterId, SeatRef)> {
         None
     }
+    /// The timer and seat a seat timed by **the event's timing** is on now: the event's
+    /// primary, and its seat with that number. `None` while the event has no primary.
+    fn event_seat(&self, _seat: &SeatRef) -> Option<(AdapterId, SeatRef)> {
+        None
+    }
     /// The positions the director set by hand in a heat (1 for the top).
     fn positions_set(&self, _heat: &PhaseId) -> Vec<(PilotId, u32)> {
         Vec::new()
@@ -352,9 +357,17 @@ impl Eval<'_> {
                 SeatWho::Waiting { .. } => out.waiting = true,
                 _ => {}
             }
+            // A seat timed by the event's timing is on the event's primary, as it is now.
+            // With no primary it keeps the stand-in, and the heat cannot be started.
+            let (adapter, on) = seat
+                .adapter
+                .is_event_timing()
+                .then(|| self.inputs.event_seat(&seat.seat))
+                .flatten()
+                .unwrap_or_else(|| (seat.adapter.clone(), seat.seat.clone()));
             out.lineup.push(ResolvedSeat {
-                adapter: seat.adapter.clone(),
-                seat: seat.seat.clone(),
+                adapter,
+                seat: on,
                 who,
             });
         }

@@ -13,13 +13,13 @@
    * handed down. Timers are added and removed on the Timers page.
    */
   import { Banner, Card, Select, StatusPill } from '@gridfpv/components';
-  import type { AdapterId, TimerView, TimingProfiles } from '@gridfpv/types';
+  import type { AdapterId, TimerView, TimingView } from '@gridfpv/types';
   import Page from '../Page.svelte';
   import { formatHash } from '../lib/route.js';
   import type { Session } from '../lib/session.svelte.js';
   import { timerName } from '../lib/seats.js';
   import { TIMER_POLL_MS } from '../lib/timers.js';
-  import { profileInUse, roleLabel, roleOf } from '../lib/timing.js';
+  import { roleLabel, roleOf } from '../lib/timing.js';
   import TimerSeats from './TimerSeats.svelte';
 
   let {
@@ -46,8 +46,8 @@
     }
   }
 
-  /** The timing profiles: which timer is the primary and which follow it. */
-  let timing = $state.raw<TimingProfiles | undefined>(undefined);
+  /** The open event's timing: which timer is the primary and which follow it. */
+  let timing = $state.raw<TimingView | undefined>(undefined);
 
   async function loadTiming() {
     try {
@@ -71,7 +71,7 @@
   /** Timers whose seats Grid can set. A RotorHazard timer's are set on its own pages for now. */
   const tunable = $derived((timers ?? []).filter((view) => view.timer.kind === 'Oft'));
   /** The timer on the page: the one named, else the first connected one, else the first. */
-  const profile = $derived(profileInUse(timing));
+  const profile = $derived(timing?.event);
   const shown = $derived(
     named !== undefined
       ? (timers ?? []).find((view) => view.timer.id === named)
@@ -79,7 +79,7 @@
           tunable.find((view) => view.status.connected) ??
           tunable[0])
   );
-  /** The shown timer's part in the profile in use: "Primary", "Alternate", a gate's name. */
+  /** The shown timer's part in the open event's timing: "Primary", "Alternate", a gate's name. */
   const part = $derived(shown ? roleLabel(profile, shown.timer.id) : '');
   /** The primary's name, when the shown timer follows it. */
   const follows = $derived.by(() => {
@@ -140,7 +140,7 @@
           class="part"
           data-testid="timer-part"
           title={follows === undefined
-            ? 'The start/finish. Its channels are put on every other timer in the timing profile.'
+            ? "The start/finish. Its channels are put on every other timer in the open event's timing."
             : `Its channels are ${follows}'s, and are set there. Its levels are its own.`}
           >{part}</span
         >

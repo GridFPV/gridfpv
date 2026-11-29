@@ -44,6 +44,7 @@
     PROTEST_OUTCOMES,
     protestStateLabel,
     raceName,
+    marshalTimers,
     signalForSeat,
     todoList
   } from '../lib/marshal.js';
@@ -150,6 +151,19 @@
     if (seat.uncounted.length > 0) parts.push(`${seat.uncounted.length} not counted`);
     return parts.join(' · ');
   }
+  // ── Which timer's data ─────────────────────────────────────────────────────
+  // A race with alternates can be looked at through any of its start/finish timers. It
+  // opens on the primary, and goes back to it when another race is opened.
+  const timersToPick = $derived(marshalTimers(race));
+  let pickedTimer = $state<string | undefined>(undefined);
+  const shownTimer = $derived(
+    pickedTimer !== undefined && timersToPick.includes(pickedTimer) ? pickedTimer : undefined
+  );
+  $effect(() => {
+    void raceId;
+    pickedTimer = undefined;
+  });
+
   let pickedSeat = $state<string | undefined>(undefined);
   const shownSeat = $derived.by(() => {
     const seats = race?.seats ?? [];
@@ -335,6 +349,29 @@
 
           {#if race && race.seats.length > 0}
             <Card title="Seats" elevation="sm">
+              {#if timersToPick.length > 0}
+                <div
+                  class="timer-pick"
+                  title="Whose signal the trace shows. The laps are the same: an alternate fills in what the primary missed."
+                >
+                  <Select
+                    value={shownTimer ?? timersToPick[0]}
+                    aria-label="Timer to look at"
+                    onchange={(e: Event) =>
+                      (pickedTimer = (e.currentTarget as HTMLSelectElement).value)}
+                  >
+                    {#each timersToPick as timer, at (timer)}
+                      <option value={timer}
+                        >{names.timer(timer)} ({at === 0
+                          ? 'Primary'
+                          : at === 1
+                            ? 'Alternate'
+                            : `Alternate ${at}`})</option
+                      >
+                    {/each}
+                  </Select>
+                </div>
+              {/if}
               <ul class="seat-picks" aria-label="Seat to marshal">
                 {#each race.seats as seat, index (seatKey(seat))}
                   <li>
@@ -466,8 +503,12 @@
                   {seat}
                   {index}
                   {names}
-                  signal={signalForSeat(signal?.seats, seat)}
+                  signal={signalForSeat(signal?.seats, seat, shownTimer)}
+                  ownSignal={signalForSeat(signal?.seats, seat)}
                   {signalState}
+                  heardBy={shownTimer !== undefined && shownTimer !== seat.adapter
+                    ? shownTimer
+                    : undefined}
                   {editable}
                   {busy}
                   {act}
@@ -599,6 +640,9 @@
 </Page>
 
 <style>
+  .timer-pick {
+    padding: 0 var(--gf-space-2) var(--gf-space-2);
+  }
   .filter {
     display: grid;
     gap: var(--gf-space-2);

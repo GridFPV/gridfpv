@@ -1150,6 +1150,156 @@ describe('Timed by', () => {
   });
 });
 
+describe('Timed by, at an event with its own timing', () => {
+  const GATE = timerView('gate-x1y2', 'Gate', 2);
+  const SPARE = timerView('spare-e5f6', 'Spare', 4);
+  const timedBy = (form: HTMLElement) =>
+    within(form).getByLabelText('Timed by') as HTMLSelectElement;
+  /** The event's own timing with this primary and nothing else. */
+  const timedOn = (primary: string) => ({
+    primary,
+    alternates: [],
+    splits: [],
+    traps: [],
+    speed_unit: 'Kmh' as const
+  });
+
+  it('offers "Event timing" first and starts on it, though another timer is listed before the primary', async () => {
+    const { session } = await open(eventView({ phases: [RACES], timing: timedOn(GATE.timer.id) }), {
+      listTimers: vi.fn(async () => [SPARE, GATE])
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    const select = timedBy(form);
+    expect(optionTexts(select)).toEqual([
+      'Event timing (Gate, 2 seats)',
+      'Spare (4 seats)',
+      'Gate (2 seats)',
+      'Bench (no timer: crossings are logged by hand)'
+    ]);
+    expect(select.value).toBe('event-timing');
+    // By name only: neither a timer's id nor the event-timing handle is read by a person.
+    for (const raw of ['gate-x1y2', 'spare-e5f6', 'event-timing']) {
+      expect(form.textContent).not.toContain(raw);
+    }
+    // The seats are the primary's: two, so a third pilot cannot be added.
+    expect(within(form).getByText(/Up to 2\./)).toBeVisible();
+
+    await fireEvent.input(within(form).getByLabelText('Heat name'), { target: { value: 'H1' } });
+    await fireEvent.click(within(form).getByRole('button', { name: 'Bee' }));
+    await fireEvent.click(within(form).getByRole('button', { name: 'Ace' }));
+    expect(within(form).getByRole('button', { name: 'Cat' })).toBeDisabled();
+    const chosen = within(form).getByRole('list', { name: 'Chosen pilots' });
+    expect(chosen).toHaveTextContent('Seat 1');
+    expect(chosen).toHaveTextContent('Seat 2');
+    await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
+
+    // The heat follows the event: its seats carry the event-timing handle and a seat
+    // number, not the primary's id.
+    await waitFor(() => expect(session.sendCommand).toHaveBeenCalled());
+    expect(definedPhase(sent(session)[0], 'h1').kind).toEqual({
+      Heat: {
+        lineup: [
+          { adapter: 'event-timing', seat: '0', source: { Pilot: 'p-2b' } },
+          { adapter: 'event-timing', seat: '1', source: { Pilot: 'p-1a' } }
+        ]
+      }
+    });
+  });
+
+  it('lets the director put the heat on one named timer instead', async () => {
+    const { session } = await open(eventView({ phases: [RACES], timing: timedOn(GATE.timer.id) }), {
+      listTimers: vi.fn(async () => [SPARE, GATE])
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    await fireEvent.change(timedBy(form), { target: { value: 'spare-e5f6' } });
+    expect(within(form).getByText(/Up to 4\./)).toBeVisible();
+    await fireEvent.input(within(form).getByLabelText('Heat name'), { target: { value: 'H1' } });
+    await fireEvent.click(within(form).getByRole('button', { name: 'Ace' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
+    await waitFor(() => expect(session.sendCommand).toHaveBeenCalled());
+    expect(definedPhase(sent(session)[0], 'h1').kind).toEqual({
+      Heat: { lineup: [{ adapter: 'spare-e5f6', seat: '0', source: { Pilot: 'p-1a' } }] }
+    });
+  });
+
+  it('does not offer it when the event’s timing names no primary', async () => {
+    await open(
+      eventView({
+        phases: [RACES],
+        timing: { alternates: [], splits: [], traps: [], speed_unit: 'Kmh' }
+      }),
+      { listTimers: vi.fn(async () => [SPARE, GATE]) }
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    expect(optionTexts(timedBy(form))).toEqual([
+      'Spare (4 seats)',
+      'Gate (2 seats)',
+      'Bench (no timer: crossings are logged by hand)'
+    ]);
+    expect(timedBy(form).value).toBe('spare-e5f6');
+  });
+
+  it('does not offer it when the primary is no longer a timer, and starts on a connected one', async () => {
+    await open(eventView({ phases: [RACES], timing: timedOn('removed-0000') }), {
+      listTimers: vi.fn(async () => [GATE])
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    expect(optionTexts(timedBy(form))).toEqual([
+      'Gate (2 seats)',
+      'Bench (no timer: crossings are logged by hand)'
+    ]);
+    expect(timedBy(form).value).toBe('gate-x1y2');
+    expect(form.textContent).not.toContain('removed-0000');
+  });
+
+  it('lists it but starts elsewhere while the primary is not connected', async () => {
+    const off = timerView('gate-x1y2', 'Gate', 0, { connected: false });
+    await open(eventView({ phases: [RACES], timing: timedOn('gate-x1y2') }), {
+      listTimers: vi.fn(async () => [off, SPARE])
+    });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    const select = timedBy(form);
+    expect(optionTexts(select)).toEqual([
+      'Event timing (not connected)',
+      'Gate (not connected)',
+      'Spare (4 seats)',
+      'Bench (no timer: crossings are logged by hand)'
+    ]);
+    expect(select.options[0].disabled).toBe(true);
+    expect(select.value).toBe('spare-e5f6');
+  });
+
+  it("a bracket starts on it too, and its seats are the event's timing's", async () => {
+    const { session } = await open(eventView({ timing: timedOn('gate-x1y2') }), {
+      listTimers: vi.fn(async () => [SPARE, timerView('gate-x1y2', 'Gate', 3)])
+    });
+    const form = await addPhaseOf('bracket');
+    expect(timedBy(form).value).toBe('event-timing');
+    expect(optionTexts(timedBy(form))[0]).toBe('Event timing (Gate, 3 seats)');
+    const sizes = within(form).getByLabelText('Pilots in each heat') as HTMLSelectElement;
+    await waitFor(() => expect(sizes.value).toBe('3'));
+    await fireEvent.input(within(form).getByLabelText('Phase name'), {
+      target: { value: 'Finals' }
+    });
+    for (const callsign of ['Cat', 'Ace', 'Bee']) {
+      await fireEvent.click(within(form).getByRole('button', { name: callsign }));
+    }
+    await fireEvent.click(screen.getByRole('button', { name: 'Add phase' }));
+    await waitFor(() => expect(session.createBracket).toHaveBeenCalled());
+    const request = vi.mocked(session.createBracket).mock.calls[0][1] as BracketRequest;
+    expect(request.seats).toEqual([
+      { adapter: 'event-timing', seat: '0' },
+      { adapter: 'event-timing', seat: '1' },
+      { adapter: 'event-timing', seat: '2' }
+    ]);
+  });
+});
+
 describe('starting from a class', () => {
   const view = () =>
     eventView({

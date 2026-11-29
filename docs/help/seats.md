@@ -8,39 +8,46 @@ With more than one timer, a box at the top picks which timer's seats are shown.
 
 ## More than one timer
 
-With two or more timers, give each one a **part** on the Timers page. Pick it in the box
-on the timer's row. It is saved right away.
+With two or more timers, each one gets a **part**:
 
-- **Primary**: the timer at the start/finish. New heats are put on it. Lap times are on
-  its clock.
+- **Primary**: the timer at the start/finish. Lap times are on its clock.
 - **Alternate**: another timer at the start/finish. It backs the primary up. When the
   primary misses a pass, the alternate's pass counts, and the Marshal page marks that lap.
   If the primary stops, the alternate carries on. You do not switch anything.
 - **Split gate**: a timer at another gate on the course. A pass there is not a lap. It
   gives a split time.
 
-Seat 2 is seat 2 on every timer. Set the channels on the **primary**. Grid puts the same
-channels on the other timers. On their Seats pages the channel boxes are locked. Each
-timer still has its own levels, because it stands in a different place, so tune each one.
+**Each event has its own timing.** Set it on the event's **Details** page, on the
+**Timing** card. Pick one timer, or pick a saved profile to start from, then change it
+there. See the Details help page.
+
+Seat 2 is seat 2 on every timer. Set the channels on the **primary** of the open event.
+Grid puts the same channels on the other timers. On their Seats pages the channel boxes
+are locked. Each timer still has its own levels, because it stands in a different place,
+so tune each one.
+
+### Saved timing profiles
+
+A timing profile is a saved set of parts, gates and traps. Build one on the **Timers**
+page: pick each timer's part in the box on its row, then name the split gates and add
+speed traps on the **Timing** card. Save one for each course you set up.
+
+A saved profile times nothing by itself. A **new event starts with a copy** of the
+profile picked on the Timing card. Changing a saved profile later does not change any
+event.
 
 ### Split gates and speed
 
-The **Timing** card on the Timers page lists the split gates in the order pilots fly them.
-Name them, and move one up with the arrow.
+The Timing card lists the split gates in the order pilots fly them. Name them, and move
+one up with the arrow.
 
 A **speed trap** is two gates and the distance between them, in metres. Grid divides the
 distance by the time between the two passes. That is the average speed between the gates,
 not a top speed. A longer stretch gives a truer number. Pick **km/h** or **mph** on the
 same card. The start/finish can be either end of a trap.
 
-Split times and speeds show on the Run page as they happen, and on the Marshal page for
-each lap. They are never used to rank pilots.
-
-### Timing profiles
-
-A timing profile is a saved set of parts, gates and traps. Save one for each course you
-set up, and pick the one to use in the box on the Timing card. A race keeps the profile it
-was flown with, so changing a profile later does not change old races.
+Split times and speeds show on the Run page as they happen. They are never used to rank
+pilots, and they are not on the Marshal page.
 
 ## Changes are a draft
 

@@ -67,6 +67,8 @@ pub enum Refusal {
     HeatComplete(PhaseId),
     #[error("{0:?} has nobody to race")]
     NobodyToRace(PhaseId),
+    #[error("{0:?} is timed by the event's timing, and the event has no primary timer yet")]
+    NoEventTimer(PhaseId),
     #[error("{0:?} holds other phases; remove those first")]
     HasChildren(PhaseId),
     #[error("{0:?} has races; a heat that was raced cannot be removed")]
@@ -182,6 +184,8 @@ pub struct EventState {
     pub queue_order: Vec<PhaseId>,
     /// The event's lap rules, as last set.
     pub lap_rules: LapRules,
+    /// The event's timing, as last set: which timer does what. `None` until it is set.
+    pub timing: Option<gridfpv_events::EventTiming>,
     /// Each race's video recording.
     pub videos: BTreeMap<RaceId, RaceVideo>,
     /// Where in the log each race begins: the offset of its first fact. A race's signal is
@@ -226,6 +230,7 @@ impl EventState {
             }
             Event::QueueSet { heats } => self.queue_order = heats.clone(),
             Event::LapRulesSet { rules } => self.lap_rules = *rules,
+            Event::TimingSet { timing } => self.timing = Some(timing.clone()),
             Event::VideoRecorded {
                 race,
                 file,
@@ -701,15 +706,28 @@ impl EventState {
             let Some(started_at) = race.started_at else {
                 continue;
             };
-            for entry in &race.setup.lineup {
-                let Some(offset) = self.clock_offsets.get(&entry.adapter) else {
+            // The lineup's timers, and the race's other timers: an alternate's signal is
+            // laid beside the primary's by the two starts.
+            let others = race
+                .setup
+                .timing
+                .iter()
+                .flat_map(|timing| timing.other_timers());
+            for adapter in race
+                .setup
+                .lineup
+                .iter()
+                .map(|entry| &entry.adapter)
+                .chain(others)
+            {
+                let Some(offset) = self.clock_offsets.get(adapter) else {
                     continue;
                 };
                 self.starts_on_timer
-                    .entry((race.setup.race.clone(), entry.adapter.clone()))
+                    .entry((race.setup.race.clone(), adapter.clone()))
                     .or_insert((
                         SourceTime::from_micros(started_at + offset),
-                        self.laps.clock_run(&entry.adapter),
+                        self.laps.clock_run(adapter),
                     ));
             }
         }
@@ -1017,6 +1035,9 @@ impl EventState {
         if lineup.is_empty() {
             return Err(Refusal::NobodyToRace(heat));
         }
+        if lineup.iter().any(|entry| entry.adapter.is_event_timing()) {
+            return Err(Refusal::NoEventTimer(heat));
+        }
         // "‹heat›#N": the Nth race of this heat, discarded ones included.
         let number = self.races.of_heat(&heat).count() + 1;
         let staging = self
@@ -1084,6 +1105,8 @@ impl EventState {
                 Ok(())
             }
             Event::RosterSet { .. } | Event::RosterRemoved { .. } => Ok(()),
+            // The Director checks a timing against its timers before it records one.
+            Event::TimingSet { .. } => Ok(()),
             Event::LapRulesSet { rules } => {
                 let negative = |value: Option<i64>| value.is_some_and(|micros| micros < 0);
                 if negative(rules.min_lap_micros)
@@ -1440,6 +1463,13 @@ impl Inputs for EventState {
 
     fn director_done(&self, heat: &PhaseId) -> bool {
         self.rulings.director_done(heat)
+    }
+
+    fn event_seat(
+        &self,
+        seat: &gridfpv_events::SeatRef,
+    ) -> Option<(AdapterId, gridfpv_events::SeatRef)> {
+        self.timing.as_ref()?.primary_seat(seat)
     }
 
     fn last_seat(&self, pilot: &PilotId) -> Option<(AdapterId, gridfpv_events::SeatRef)> {
@@ -2044,6 +2074,125 @@ mod tests {
             })
             .unwrap();
         director
+    }
+
+    /// A heat timed by the event's timing: its one seat is seat 0 of whatever timer the
+    /// event's primary is.
+    fn event_timed_heat() -> Director {
+        let mut director = Director::default();
+        director
+            .record(Event::PhaseDefined {
+                def: PhaseDef {
+                    id: pid("heat"),
+                    label: "Heat".into(),
+                    parent: None,
+                    kind: PhaseKind::Heat {
+                        lineup: vec![HeatSeat {
+                            adapter: AdapterId::event_timing(),
+                            seat: SeatRef("0".into()),
+                            source: SeatSource::Pilot(pilot("ana")),
+                        }],
+                    },
+                    format: Some(format(EndCondition::Open, 0)),
+                    false_start_limit: None,
+                    display_hint: None,
+                    class: None,
+                },
+            })
+            .unwrap();
+        director
+    }
+
+    fn timing_on(primary: &str) -> Event {
+        Event::TimingSet {
+            timing: gridfpv_events::EventTiming {
+                primary: Some(AdapterId(primary.into())),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn a_heat_timed_by_the_event_cannot_start_until_the_event_has_a_primary() {
+        let mut director = event_timed_heat();
+        assert!(matches!(
+            director.send(Command::StartRace { heat: pid("heat") }),
+            Err(Refusal::NoEventTimer(heat)) if heat == pid("heat")
+        ));
+        // Until then its seat is on no timer: it carries the stand-in.
+        assert!(
+            director.state.results()[&pid("heat")].lineup[0]
+                .adapter
+                .is_event_timing()
+        );
+        director.record(timing_on("gate")).unwrap();
+        director
+            .send(Command::StartRace { heat: pid("heat") })
+            .unwrap();
+        let race = director.state.races.get(&rid("heat#1")).unwrap();
+        assert_eq!(race.setup.lineup[0].adapter, AdapterId("gate".into()));
+        assert_eq!(race.setup.lineup[0].seat, SeatRef("0".into()));
+    }
+
+    #[test]
+    fn a_heat_made_before_the_events_timing_changed_is_flown_on_the_new_primary() {
+        let mut director = event_timed_heat();
+        director.record(timing_on("gate")).unwrap();
+        let on = |director: &Director| {
+            director.state.results()[&pid("heat")].lineup[0]
+                .adapter
+                .clone()
+        };
+        assert_eq!(on(&director), AdapterId("gate".into()));
+        // One race is flown on the first primary, then thrown away to fly again.
+        director
+            .send(Command::StartRace { heat: pid("heat") })
+            .unwrap();
+        director
+            .send(Command::StopRace {
+                race: rid("heat#1"),
+            })
+            .unwrap();
+        director
+            .send(Command::DiscardRace {
+                race: rid("heat#1"),
+                reason: None,
+                note: None,
+            })
+            .unwrap();
+        // The primary breaks down and the event's timing is moved to the backup.
+        director.record(timing_on("backup")).unwrap();
+        assert_eq!(on(&director), AdapterId("backup".into()));
+        director
+            .send(Command::StartRace { heat: pid("heat") })
+            .unwrap();
+        let races = &director.state.races;
+        // The race already flown keeps the timer it was flown on.
+        assert_eq!(
+            races.get(&rid("heat#1")).unwrap().setup.lineup[0].adapter,
+            AdapterId("gate".into())
+        );
+        assert_eq!(
+            races.get(&rid("heat#2")).unwrap().setup.lineup[0].adapter,
+            AdapterId("backup".into())
+        );
+    }
+
+    #[test]
+    fn a_primary_that_names_its_seats_gives_an_event_timed_heat_its_own_seat_handle() {
+        let mut director = event_timed_heat();
+        director
+            .record(Event::TimingSet {
+                timing: gridfpv_events::EventTiming {
+                    primary: Some(AdapterId("sim".into())),
+                    seats: vec![SeatRef("red".into()), SeatRef("blue".into())],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let seat = &director.state.results()[&pid("heat")].lineup[0];
+        assert_eq!(seat.adapter, AdapterId("sim".into()));
+        assert_eq!(seat.seat, SeatRef("red".into()));
     }
 
     #[test]

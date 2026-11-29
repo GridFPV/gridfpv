@@ -161,6 +161,7 @@ pub fn for_visitors(view: EventView) -> EventView {
         cursor,
         now,
         lap_rules,
+        timing,
         rosters,
         phases,
         races,
@@ -174,6 +175,13 @@ pub fn for_visitors(view: EventView) -> EventView {
         cursor,
         now,
         lap_rules,
+        // Which timer is the primary, and nothing else: a seat timed by the event's timing
+        // is a seat of the primary, and a visitor is shown that seat's channel.
+        timing: timing.map(|timing| gridfpv_events::EventTiming {
+            primary: timing.primary,
+            seats: timing.seats,
+            ..Default::default()
+        }),
         rosters,
         phases,
         races: races.into_iter().map(race_for_visitors).collect(),

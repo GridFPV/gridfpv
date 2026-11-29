@@ -696,6 +696,13 @@ impl TimerDirectory {
                 asking: false,
             },
         );
+        // The settings list every seat the timer has. The list it gave when it connected
+        // goes stale when seats are added, and everything that asks "how many seats?"
+        // (a new heat's "Timed by", most of all) reads this one.
+        if !config.seats.is_empty() {
+            inner.status.entry(id.clone()).or_default().seats =
+                config.seats.iter().map(|seat| seat.seat.clone()).collect();
+        }
     }
 
     /// A timer's seat channels as last read. Empty when it has never answered.
@@ -1279,11 +1286,8 @@ pub async fn apply_config(
         .timers()
         .note_channels(timer_id, &written, Instant::now());
     // The primary's channels are every other timer's channels.
-    let leads = registry
-        .library()
-        .timing()
-        .in_use()
-        .is_some_and(|profile| profile.timing.primary.as_ref() == Some(timer_id));
+    let leads = crate::timing::open_events_timing(registry)
+        .is_some_and(|timing| timing.primary.as_ref() == Some(timer_id));
     if leads {
         spawn_channel_sync(registry);
     }
@@ -1331,7 +1335,7 @@ fn following(channels: &BTreeMap<u32, u32>, now: &OftConfig, most: Option<usize>
 }
 
 /// Put the primary's channels on every timer that follows it: the alternates and the
-/// split-gate timers of the timing profile in use (`docs/primitives.md` §12.1).
+/// split-gate timers of the open event's timing (`docs/primitives.md` §12.1).
 ///
 /// Seats line up by number: seat 2 is seat 2 on every timer. Each connected follower is
 /// read; where its channels differ it is written and read back, as every write to a
@@ -1340,8 +1344,9 @@ fn following(channels: &BTreeMap<u32, u32>, now: &OftConfig, most: Option<usize>
 /// must not switch every other timer's seats off.
 pub async fn sync_channels(registry: &EventRegistry) {
     let directory = registry.timers();
-    let profiles = registry.library().timing();
-    let profile = profiles.in_use().map(|profile| &profile.timing);
+    let profile = crate::timing::open_events_timing(registry)
+        .map(|timing| crate::timing::TimingProfileRequest::of("event", &timing));
+    let profile = profile.as_ref();
     let followers: Vec<AdapterId> = profile
         .map(|profile| profile.followers().into_iter().cloned().collect())
         .unwrap_or_default();
@@ -3431,6 +3436,90 @@ mod tests {
         assert_eq!(profile["primary"], serde_json::json!(gate));
         assert_eq!(profile["splits"], serde_json::json!([]));
         assert_eq!(profile["traps"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn an_event_owns_its_timing_and_a_new_event_starts_with_a_copy_of_the_saved_one() {
+        let (registry, gate, far) = two_timers();
+        // An event made before any profile is saved has no timing.
+        let (status, bare) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Bare"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{bare}");
+        let bare = bare["id"].as_str().unwrap().to_owned();
+        let (_, state) = call(&registry, "GET", &format!("/events/{bare}/state"), None).await;
+        assert!(state.get("timing").is_none(), "{state}");
+
+        let body = serde_json::json!({
+            "name": "Field", "primary": gate,
+            "splits": [{"name": "Far", "timers": [far]}],
+        });
+        let (_, saved) = call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        // Saving a profile changes no event.
+        let (_, state) = call(&registry, "GET", &format!("/events/{bare}/state"), None).await;
+        assert!(state.get("timing").is_none(), "{state}");
+
+        // A new event starts with a copy of it.
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let event = made["id"].as_str().unwrap().to_owned();
+        let path = format!("/events/{event}/timing");
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["timing"]["primary"], serde_json::json!(gate));
+        assert_eq!(state["timing"]["splits"][0]["name"], "Far");
+
+        // The event changes its own: the far timer becomes an alternate.
+        let own = serde_json::json!({"primary": gate, "alternates": [far], "speed_unit": "Mph"});
+        let (status, said) = call(&registry, "PUT", &path, Some(own)).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["timing"]["alternates"], serde_json::json!([far]));
+        assert_eq!(state["timing"]["splits"], serde_json::json!([]));
+        assert_eq!(state["timing"]["speed_unit"], "Mph");
+        // The saved profile is as it was.
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["profiles"][0]["id"], saved["id"]);
+        assert_eq!(listed["profiles"][0]["splits"][0]["name"], "Far");
+        assert_eq!(listed["profiles"][0]["alternates"], serde_json::json!([]));
+        // No event is open, so the timers follow nothing.
+        assert!(listed.get("event").is_none(), "{listed}");
+        registry
+            .set_active(&crate::events::EventId(event.clone()))
+            .unwrap();
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["event"]["alternates"], serde_json::json!([far]));
+
+        // A timing that does not hold together is refused in a sentence, and nothing changes.
+        let twice = serde_json::json!({"primary": gate, "alternates": [gate]});
+        let (status, said) = call(&registry, "PUT", &path, Some(twice)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(said["message"], "A timer can have one part only.");
+        let (status, _) = call(
+            &registry,
+            "PUT",
+            "/events/nope/timing",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A timer that is removed is no longer part of the open event's timing.
+        let (status, _) = call(&registry, "DELETE", &format!("/timers/{}", far.0), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["event"]["primary"], serde_json::json!(gate));
+        assert_eq!(listed["event"]["alternates"], serde_json::json!([]));
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["timing"]["alternates"], serde_json::json!([]));
     }
 
     #[test]

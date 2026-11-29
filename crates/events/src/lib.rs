@@ -507,6 +507,80 @@ pub struct SpeedTrap {
     pub distance_mm: u32,
 }
 
+/// The handle a heat's seat carries where a timer's id would be, when the heat is timed
+/// by **the event's timing** and not by one named timer (`docs/primitives.md` §12.1). It
+/// is swapped for the event's primary whenever the heat is worked out, so a heat made
+/// before the event's timing changed is flown on the timers the event has now. Never shown.
+pub const EVENT_TIMING_ADAPTER: &str = "event-timing";
+
+impl AdapterId {
+    /// The stand-in for "the event's timing" (see [`EVENT_TIMING_ADAPTER`]).
+    pub fn event_timing() -> Self {
+        AdapterId(EVENT_TIMING_ADAPTER.to_owned())
+    }
+
+    /// Whether this is the stand-in for the event's timing and not a timer.
+    pub fn is_event_timing(&self) -> bool {
+        self.0 == EVENT_TIMING_ADAPTER
+    }
+}
+
+/// One split gate, as a director sets it up: its name and the timers at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct ProfileSplit {
+    /// The director's name for it.
+    pub name: String,
+    /// The timers at it, first choice first. At least one.
+    pub timers: Vec<AdapterId>,
+}
+
+/// An event's **timing**: which timer does what at this event (`docs/primitives.md`
+/// §12.1). The event owns it. It may start as a copy of a saved profile, and is then
+/// changed in the event without touching that profile.
+///
+/// It names timers and nothing else: it does not care what kind a timer is.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct EventTiming {
+    /// The timer at the start/finish. Absent while none is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub primary: Option<AdapterId>,
+    /// Other timers at the start/finish, first choice first.
+    #[serde(default)]
+    pub alternates: Vec<AdapterId>,
+    /// The split gates, in the order a pilot meets them after the start/finish.
+    #[serde(default)]
+    pub splits: Vec<ProfileSplit>,
+    /// The speed traps. A gate is named by its number: `0` is the start/finish and `n`
+    /// is the nth split gate.
+    #[serde(default)]
+    pub traps: Vec<SpeedTrap>,
+    #[serde(default)]
+    pub speed_unit: SpeedUnit,
+    /// The primary's seats, by its own handles, in seat order. Only kept for a timer that
+    /// names its seats: a heat timed by the event's timing holds seat numbers, and this is
+    /// how seat 2 is found on such a timer. Empty for a timer that numbers its seats from
+    /// 0, as an OFT timer and a RotorHazard node do. Filled in by the Director.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<SeatRef>,
+}
+
+impl EventTiming {
+    /// The seat of the primary that a heat timed by the event's timing means by `seat`:
+    /// a seat number counted from 0. `None` while the event has no primary.
+    pub fn primary_seat(&self, seat: &SeatRef) -> Option<(AdapterId, SeatRef)> {
+        let primary = self.primary.clone()?;
+        let named = seat
+            .0
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| self.seats.get(index));
+        Some((primary, named.unwrap_or(seat).clone()))
+    }
+}
+
 /// Why a race was discarded. Optional, and one tap to pick (`docs/primitives.md` §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "bindings/")]
@@ -1106,6 +1180,10 @@ pub enum Event {
     /// one set wins. A format may carry a minimum lap of its own, which then wins for the
     /// heats under it.
     LapRulesSet { rules: LapRules },
+    /// The event set its timing: which timer does what (`docs/primitives.md` §12.1). The
+    /// last one set wins. It holds for races started from then on; a race already started
+    /// keeps the timers written into it ([`RaceSetup::timing`]).
+    TimingSet { timing: EventTiming },
     /// The director set the run queue: the order they mean to fly heats in. Heats not
     /// listed follow after, in the default order. A suggestion only: any ready heat can
     /// be started at any time.

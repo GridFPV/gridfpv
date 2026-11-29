@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  EventTiming,
   LapSplitsView,
   RaceSeatView,
   RaceTimingView,
@@ -7,7 +8,6 @@ import type {
   TimingProfiles
 } from '@gridfpv/types';
 import {
-  defaultTimer,
   emptyProfile,
   fastestThroughTraps,
   followTrouble,
@@ -16,16 +16,20 @@ import {
   gateName,
   gateOptions,
   hasSplitsOrTraps,
+  isEmpty,
   lapTiming,
   latestSpeed,
   latestSplit,
   newSplitName,
+  oneTimer,
   parseMetres,
+  partsOf,
   profileInUse,
   removeSplit,
   roleLabel,
   roleOf,
   roleValue,
+  sameAsSaved,
   seatBestSpeed,
   setRole,
   speedCells,
@@ -102,9 +106,10 @@ describe('the profile in use', () => {
     ]
   };
 
-  it('is the one named, and gives the default timer', () => {
+  it('is the one named', () => {
     expect(profileInUse(timing)?.name).toBe('Field');
-    expect(defaultTimer(timing)).toBe('nh');
+    expect(profileInUse(timing)?.id).toBe('p2');
+    expect(profileInUse({ active: 'p1', profiles: timing.profiles })?.name).toBe('Garage');
   });
 
   it('is nothing when none is chosen, the list is not read yet, or the one named is gone', () => {
@@ -114,12 +119,122 @@ describe('the profile in use', () => {
       { active: 'gone', profiles: [] }
     ]) {
       expect(profileInUse(none)).toBeUndefined();
-      expect(defaultTimer(none)).toBeUndefined();
     }
   });
+});
 
-  it('has no default timer when its primary is not chosen yet', () => {
-    expect(defaultTimer({ active: 'p1', profiles: timing.profiles })).toBeUndefined();
+describe('an event’s own timing', () => {
+  const saved: TimingProfiles = {
+    active: 'p1',
+    profiles: [
+      { id: 'p1', ...emptyProfile('Garage') },
+      { id: 'p2', ...FIELD }
+    ]
+  };
+
+  it('a profile’s parts are everything but its name', () => {
+    const parts = partsOf(FIELD);
+    expect(parts).toEqual({
+      primary: 'nh',
+      alternates: ['b1'],
+      splits: FIELD.splits,
+      traps: FIELD.traps,
+      speed_unit: 'Mph'
+    });
+    expect('name' in parts).toBe(false);
+  });
+
+  it('a profile’s parts are a copy: changing them leaves the profile alone', () => {
+    const before = structuredClone(FIELD);
+    const parts = partsOf(FIELD);
+    parts.alternates.push('x');
+    parts.splits[0].timers.push('x');
+    parts.splits[0].name = 'Moved';
+    parts.traps[0].distance_mm = 1;
+    expect(FIELD).toEqual(before);
+  });
+
+  it('a profile with no primary gives parts with no primary key at all', () => {
+    const parts = partsOf(emptyProfile('Garage'));
+    expect(parts).toEqual({ alternates: [], splits: [], traps: [], speed_unit: 'Kmh' });
+    expect('primary' in parts).toBe(false);
+  });
+
+  it('one timer is that timer as the primary and nothing else, in km/h', () => {
+    expect(oneTimer('nh')).toEqual({
+      primary: 'nh',
+      alternates: [],
+      splits: [],
+      traps: [],
+      speed_unit: 'Kmh'
+    });
+    // Each call gives its own lists.
+    expect(oneTimer('nh').alternates).not.toBe(oneTimer('nh').alternates);
+  });
+
+  it('is empty when it names no primary, or is not there', () => {
+    expect(isEmpty(undefined)).toBe(true);
+    expect(isEmpty(partsOf(emptyProfile('Garage')))).toBe(true);
+    expect(isEmpty(oneTimer('nh'))).toBe(false);
+    expect(isEmpty(partsOf(FIELD))).toBe(false);
+  });
+
+  it('is the same as the saved profile with the same parts', () => {
+    expect(sameAsSaved(partsOf(FIELD), saved)?.id).toBe('p2');
+    expect(sameAsSaved(partsOf(FIELD), saved)?.name).toBe('Field');
+    // The first one that matches, in the order they were saved.
+    const twice: TimingProfiles = {
+      profiles: [...saved.profiles, { id: 'p3', ...FIELD, name: 'Field again' }]
+    };
+    expect(sameAsSaved(partsOf(FIELD), twice)?.id).toBe('p2');
+  });
+
+  it('ignores the name, and the seats the Director keeps beside an event’s timing', () => {
+    const named = { ...partsOf(FIELD), name: 'Something else' };
+    expect(sameAsSaved(named, saved)?.id).toBe('p2');
+    const event: EventTiming = { ...partsOf(FIELD), seats: ['a', 'b'] };
+    expect(sameAsSaved(event, saved)?.id).toBe('p2');
+  });
+
+  it('an empty timing is the same as a saved profile with nothing in it', () => {
+    expect(sameAsSaved(partsOf(emptyProfile('x')), saved)?.id).toBe('p1');
+  });
+
+  it('is the same as none when any part differs', () => {
+    const parts = partsOf(FIELD);
+    const changed: (typeof parts)[] = [
+      { ...parts, primary: 'b1', alternates: ['nh'] },
+      { ...parts, alternates: [] },
+      { ...parts, alternates: ['b1', 'x'] },
+      { ...parts, splits: [...parts.splits].reverse() },
+      { ...parts, splits: [{ name: 'Far side', timers: ['b2'] }, parts.splits[1]] },
+      { ...parts, traps: parts.traps.slice(0, 2) },
+      { ...parts, traps: [{ ...parts.traps[0], distance_mm: 26_000 }, ...parts.traps.slice(1)] },
+      { ...parts, speed_unit: 'Kmh' },
+      oneTimer('nh')
+    ];
+    for (const other of changed)
+      expect(sameAsSaved(other, saved), JSON.stringify(other)).toBeUndefined();
+  });
+
+  it('is the same as none with nothing to compare', () => {
+    expect(sameAsSaved(undefined, saved)).toBeUndefined();
+    expect(sameAsSaved(partsOf(FIELD), undefined)).toBeUndefined();
+    expect(sameAsSaved(partsOf(FIELD), { profiles: [] })).toBeUndefined();
+  });
+
+  it('a timer’s part is read from an event’s timing as from a profile', () => {
+    const event: EventTiming = { ...partsOf(FIELD), seats: [] };
+    expect(roleOf(event, 'nh')).toEqual({ part: 'primary' });
+    expect(roleLabel(event, 'b1')).toBe('Alternate');
+    expect(roleLabel(event, 'b3')).toBe('Tree');
+    // Setting a part keeps the shape it was given: no name appears.
+    const next = setRole(partsOf(FIELD), 'b1', 'primary');
+    expect(next.primary).toBe('b1');
+    expect(next.alternates).toEqual(['nh']);
+    expect('name' in next).toBe(false);
+    expect(newSplitName(partsOf(FIELD))).toBe('Split 3');
+    expect(removeSplit(partsOf(FIELD), 0).splits.map((gate) => gate.name)).toEqual(['Tree']);
   });
 });
 
@@ -285,6 +400,7 @@ describe('traps', () => {
 
 const TIMING: RaceTimingView = {
   speed_unit: 'Mph',
+  primary: 'nh',
   alternates: ['b1'],
   splits: ['Far end', 'Tree'],
   traps: [

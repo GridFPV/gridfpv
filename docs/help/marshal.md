@@ -23,6 +23,18 @@ race.
 
 The video is the same for every seat. It is one recording of the whole race.
 
+### More than one timer
+
+A race timed by a primary and an alternate has a **timer** box above the seats. It starts
+on the primary. Pick the alternate to see **its** signal for the seat, under the same
+laps. A line under the pilot says how many passes that timer heard.
+
+The laps are the same whichever timer you look at. A lap that only the alternate heard
+says **from** and that timer's name. Check it on the alternate's trace, and remove it if
+it is not a real pass.
+
+Split times and speeds are not on this page. They are shown on the Run page.
+
 ## The trace
 
 The seat has a picture of its signal for the whole race. The solid line is the enter

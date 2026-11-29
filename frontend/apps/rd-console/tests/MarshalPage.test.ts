@@ -10,7 +10,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/svelte';
 import { fireEvent, waitFor } from '@testing-library/dom';
-import type { EventMeta, EventView, LapView, Pilot, RaceSignal, RaceView } from '@gridfpv/types';
+import type {
+  EventMeta,
+  EventView,
+  LapView,
+  Pilot,
+  RaceSignal,
+  RaceView,
+  SeatSignal
+} from '@gridfpv/types';
 import MarshalPage from '../src/screens/MarshalPage.svelte';
 import type { LiveSession } from '../src/lib/eventLive.svelte.js';
 import { traceMarks } from '../src/lib/marshal.js';
@@ -1405,5 +1413,218 @@ describe('MarshalPage trace', () => {
       )
     ).toBeVisible();
     expect(within(ace).getByRole('button', { name: 'Remove lap 1 of Ace' })).toBeEnabled();
+  });
+});
+
+describe('MarshalPage: which timer to look at', () => {
+  const GATE = 'gate-x1y2';
+  const BACKUP = 'backup-c3d4';
+  const SPARE = 'spare-e5f6';
+  const TIMERS = [
+    timerView(GATE, 'Gate', 2),
+    timerView(BACKUP, 'Backup', 2),
+    timerView(SPARE, 'Spare', 2)
+  ];
+  const levels = Array.from({ length: 300 }, (_, i) => (i % 80 === 10 ? -500 : -900));
+  /** A seat's logged signal: a trace when `traced`, and nothing but the start when not. */
+  const logged = (
+    adapter: string,
+    seat: string,
+    traced: boolean,
+    standsFor?: string
+  ): SeatSignal => ({
+    adapter,
+    seat,
+    ...(standsFor === undefined ? {} : { stands_for: standsFor }),
+    start_at: START,
+    chunks: traced
+      ? [{ adapter, seat, from: START, period_micros: 100_000, levels, unit: 'TenthsDbm' }]
+      : [],
+    thresholds: []
+  });
+
+  /**
+   * Race `number` of the heat, flown on Gate with the given alternates.
+   *
+   * - Ace, seat 1: Gate logged no trace; Backup did. Backup heard the hole shot (which
+   *   counted on its own) and lap 1 (which Gate heard too).
+   * - Bee, seat 2: Gate logged a trace; Backup logged nothing for the seat.
+   */
+  function flown(number: number, alternates: string[]): { race: RaceView; signal: RaceSignal } {
+    const on = savedRace({ race: `${HEAT}#${number}`, needs_marshal: false, note: undefined });
+    on.seats = on.seats.map((seat, index) => ({ ...seat, adapter: GATE, seat: String(index) }));
+    on.seats[0].alternates = [
+      { crossing: 10, at: START + 1 * S, adapter: BACKUP, used: 'Counted' },
+      { crossing: 11, at: START + 9 * S, adapter: BACKUP, used: 'Seconded' },
+      { crossing: 16, at: START + 9.1 * S, adapter: SPARE, used: 'Seconded' }
+    ];
+    if (alternates.length > 0) {
+      on.timing = { primary: GATE, alternates, splits: [], traps: [], speed_unit: 'Kmh' };
+    }
+    const signal: RaceSignal = {
+      race: on.race,
+      seats: [
+        // The alternate's are first, and Backup's own handles are the same as Gate's, so
+        // only `stands_for` tells them apart.
+        logged(BACKUP, '0', true, '0'),
+        logged(GATE, '0', false),
+        logged(GATE, '1', true)
+      ]
+    };
+    return { race: on, signal };
+  }
+
+  async function openOn(races: { race: RaceView; signal: RaceSignal }[], raceId: string) {
+    const view = eventView({ phases: tree(), races: races.map((entry) => entry.race) });
+    const getRaceSignal = vi.fn(
+      async (_event: string, id: string) => races.find((entry) => entry.race.race === id)!.signal
+    );
+    const { session, live } = await openLive(
+      view,
+      {
+        listPilots: vi.fn(async () => PILOTS),
+        listTimers: vi.fn(async () => TIMERS),
+        getRaceSignal
+      },
+      EVENT.id
+    );
+    const rendered = render(MarshalPage, { live, race: raceId, onopen: vi.fn(), onrun: vi.fn() });
+    await waitFor(() => expect(getRaceSignal).toHaveBeenCalledWith(EVENT.id, raceId));
+    return { session, ...rendered };
+  }
+
+  const picker = () => screen.getByLabelText('Timer to look at') as HTMLSelectElement;
+  const ace = () => screen.getByRole('listitem', { name: 'Seat 1, Ace' });
+  const noTimerIds = () => {
+    expectNoRawIds();
+    const text = document.body.textContent ?? '';
+    const said = [...document.body.querySelectorAll('[aria-label], [title]')]
+      .map((el) => `${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''}`)
+      .join(' ');
+    for (const raw of [GATE, BACKUP, SPARE]) {
+      expect(text).not.toContain(raw);
+      expect(said).not.toContain(raw);
+    }
+  };
+
+  it('has no timer to pick for a race on one timer', async () => {
+    const one = flown(1, []);
+    await openOn([one], one.race.race);
+    await within(ace()).findByTestId('no-signal');
+    expect(screen.queryByLabelText('Timer to look at')).toBeNull();
+    expect(screen.queryByTestId('heard-by')).toBeNull();
+    // The seats are still there to pick from.
+    expect(screen.getByRole('list', { name: 'Seat to marshal' })).toBeVisible();
+  });
+
+  it('has no timer to pick for a bench race', async () => {
+    await open(eventView({ phases: tree(), races: [savedRace()] }), `${HEAT}#1`);
+    expect(screen.queryByLabelText('Timer to look at')).toBeNull();
+  });
+
+  it('offers the primary and each alternate by name and part, and opens on the primary', async () => {
+    const two = flown(1, [BACKUP, SPARE]);
+    await openOn([two], two.race.race);
+    expect([...picker().options].map((option) => option.textContent?.trim())).toEqual([
+      'Gate (Primary)',
+      'Backup (Alternate)',
+      'Spare (Alternate 2)'
+    ]);
+    expect(picker()).toHaveValue(GATE);
+    // On the primary: nothing about who heard it, and the seat's own signal. Gate logged no
+    // trace for Ace, and did for Bee.
+    expect(screen.queryByTestId('heard-by')).toBeNull();
+    expect(await within(ace()).findByTestId('no-signal')).toHaveTextContent(
+      'Gate logged no signal for this seat, so there is no trace.'
+    );
+    await pickSeat('Bee');
+    const bee = screen.getByRole('listitem', { name: 'Seat 2, Bee' });
+    const picture = within(bee).getByRole('img');
+    expect(picture.getAttribute('aria-label')).toContain('Signal for Bee on Seat 2 over');
+    expect(picture.getAttribute('aria-label')).not.toContain('heard it');
+    noTimerIds();
+  });
+
+  it('choosing the alternate shows what it heard and its signal for the seat', async () => {
+    const two = flown(1, [BACKUP, SPARE]);
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    expect(picker()).toHaveValue(BACKUP);
+
+    expect(within(ace()).getByTestId('heard-by')).toHaveTextContent(
+      /^Backup: 2 heard, 1 counted on its own$/
+    );
+    // Backup's trace for the seat, where Gate had none.
+    const picture = await within(ace()).findByRole('img');
+    expect(picture.getAttribute('aria-label')).toContain(
+      'Signal for Ace on Seat 1 as Backup heard it over the whole race'
+    );
+    expect(within(ace()).queryByTestId('no-signal')).toBeNull();
+    // The laps are the same ones.
+    const rows = within(within(ace()).getByRole('table', { name: 'Laps for Ace' })).getAllByRole(
+      'row'
+    );
+    expect(rows.slice(1).map(cells)).toEqual([
+      expect.stringMatching(/^Hole shot from Backup Starts lap 1 1\.000 s/),
+      expect.stringMatching(/^Lap 1 8\.000 9\.000 s/),
+      expect.stringMatching(/^Lap 2 1\.500 Best 10\.500 s/),
+      expect.stringMatching(/^Lap 3 7\.500 18\.000 s/)
+    ]);
+
+    // Bee: Gate's trace is not shown as Backup's. Backup logged nothing for that seat.
+    await pickSeat('Bee');
+    const bee = screen.getByRole('listitem', { name: 'Seat 2, Bee' });
+    expect(within(bee).getByTestId('heard-by')).toHaveTextContent(/^Backup: 0 heard$/);
+    expect(within(bee).queryByRole('img')).toBeNull();
+    expect(within(bee).getByTestId('no-signal')).toHaveTextContent(
+      'Backup logged no signal for this seat, so there is no trace.'
+    );
+    noTimerIds();
+  });
+
+  it('going back to the primary shows the seat’s own signal again', async () => {
+    const two = flown(1, [BACKUP]);
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await within(ace()).findByRole('img');
+    await fireEvent.change(picker(), { target: { value: GATE } });
+    expect(screen.queryByTestId('heard-by')).toBeNull();
+    expect(within(ace()).queryByRole('img')).toBeNull();
+    expect(within(ace()).getByTestId('no-signal')).toHaveTextContent('Gate logged no signal');
+  });
+
+  it('goes back to the primary when another race is opened', async () => {
+    const first = flown(1, [BACKUP]);
+    const second = flown(2, [BACKUP]);
+    const { rerender } = await openOn([first, second], first.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    expect(within(ace()).getByTestId('heard-by')).toBeVisible();
+
+    await rerender({ race: second.race.race });
+    await waitFor(() =>
+      expect(screen.getByTestId('review-title')).toHaveTextContent('Qualifying Heat 1 · race 2')
+    );
+    await waitFor(() => expect(picker()).toHaveValue(GATE));
+    expect(screen.queryByTestId('heard-by')).toBeNull();
+    expect(await within(ace()).findByTestId('no-signal')).toHaveTextContent(
+      'Gate logged no signal'
+    );
+  });
+
+  it('drops the picker, and the alternate, on opening a race flown on one timer', async () => {
+    const first = flown(1, [BACKUP]);
+    const second = flown(2, []);
+    const { rerender } = await openOn([first, second], first.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await rerender({ race: second.race.race });
+    await waitFor(() => expect(screen.queryByLabelText('Timer to look at')).toBeNull());
+    expect(screen.queryByTestId('heard-by')).toBeNull();
+    expect(await within(ace()).findByTestId('no-signal')).toHaveTextContent(
+      'Gate logged no signal'
+    );
   });
 });

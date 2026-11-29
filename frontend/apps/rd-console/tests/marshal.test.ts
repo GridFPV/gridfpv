@@ -1,15 +1,23 @@
 /** The Marshal page's pure helpers: the to-do list, race names, lap rows and times. */
 import { describe, expect, it } from 'vitest';
-import type { LapView, ProtestView, RaceSeatView } from '@gridfpv/types';
+import type {
+  AlternateCrossingView,
+  LapView,
+  ProtestView,
+  RaceSeatView,
+  SeatSignal
+} from '@gridfpv/types';
 import {
   canRule,
   countedLaps,
   defaultRace,
   formatOffset,
+  heardLine,
   lapRows,
   movePreview,
   lockedBy,
   marshalCount,
+  marshalTimers,
   otherRaces,
   parseOffset,
   protestStateLabel,
@@ -421,5 +429,127 @@ describe('times', () => {
     expect(parseOffset('', 0)).toBeUndefined();
     expect(parseOffset('-1', 0)).toBeUndefined();
     expect(parseOffset('abc', 0)).toBeUndefined();
+  });
+});
+
+describe('a race on more than one start/finish timer', () => {
+  const MAIN = 'main-a1b2';
+  const BACKUP = 'backup-c3d4';
+  const SPARE = 'spare-e5f6';
+  const timing = (alternates: string[], splits: string[] = []) => ({
+    primary: MAIN,
+    alternates,
+    splits,
+    traps: [],
+    speed_unit: 'Kmh' as const
+  });
+  const onTimers = (alternates: string[], splits: string[] = []) =>
+    race('q-1', 1, 'Saved', { timing: timing(alternates, splits) });
+
+  it('offers the primary, then its alternates in their order', () => {
+    expect(marshalTimers(onTimers([BACKUP]))).toEqual([MAIN, BACKUP]);
+    expect(marshalTimers(onTimers([SPARE, BACKUP]))).toEqual([MAIN, SPARE, BACKUP]);
+  });
+
+  it('offers nothing to pick for a race on one timer, or none, or no race', () => {
+    expect(marshalTimers(undefined)).toEqual([]);
+    expect(marshalTimers(race('q-1', 1, 'Saved'))).toEqual([]);
+    expect(marshalTimers(onTimers([]))).toEqual([]);
+  });
+
+  it('offers nothing for split gates alone: a pass at one is never a lap', () => {
+    expect(marshalTimers(onTimers([], ['Far end', 'Tree']))).toEqual([]);
+    // With an alternate, the split gates still add nothing.
+    expect(marshalTimers(onTimers([BACKUP], ['Far end']))).toEqual([MAIN, BACKUP]);
+  });
+
+  const heard = (
+    crossing: number,
+    used: AlternateCrossingView['used'],
+    adapter = BACKUP
+  ): AlternateCrossingView => ({ crossing, at: crossing * S, adapter, used });
+
+  it('says how many crossings an alternate heard on a seat, and how many counted on their own', () => {
+    const seat = raceSeat(0, 'p-1a', {
+      alternates: [
+        heard(10, 'Counted'),
+        heard(11, 'Seconded'),
+        heard(12, 'Counted'),
+        heard(13, 'Uncounted'),
+        heard(14, 'Counted', SPARE),
+        heard(15, 'Seconded', SPARE)
+      ]
+    });
+    expect(heardLine(seat, BACKUP)).toBe('4 heard, 2 counted on its own');
+    expect(heardLine(seat, SPARE)).toBe('2 heard, 1 counted on its own');
+  });
+
+  it('says only how many it heard when none counted on its own, and 0 for a timer that heard none', () => {
+    const seat = raceSeat(0, 'p-1a', {
+      alternates: [heard(11, 'Seconded'), heard(13, 'Uncounted')]
+    });
+    expect(heardLine(seat, BACKUP)).toBe('2 heard');
+    expect(heardLine(seat, SPARE)).toBe('0 heard');
+    expect(heardLine(raceSeat(0, 'p-1a'), BACKUP)).toBe('0 heard');
+  });
+
+  describe('the signal for a seat', () => {
+    const trace = (over: Partial<SeatSignal>): SeatSignal => ({
+      adapter: MAIN,
+      seat: '0',
+      chunks: [],
+      thresholds: [],
+      ...over
+    });
+    // Two seats on the primary, and what each alternate heard on the same two seats. The
+    // alternates' own handles differ from the primary's, to show which one is matched on.
+    const own0 = trace({ adapter: MAIN, seat: '0', start_at: 100 * S });
+    const own1 = trace({ adapter: MAIN, seat: '1', start_at: 100 * S });
+    const backup0 = trace({ adapter: BACKUP, seat: 'a', stands_for: '0', start_at: 100 * S });
+    const backup1 = trace({ adapter: BACKUP, seat: 'b', stands_for: '1', start_at: 100 * S });
+    const spare1 = trace({ adapter: SPARE, seat: '0', stands_for: '1' });
+    // Alternates first, so a match by place in the list cannot pass.
+    const signals = [spare1, backup1, backup0, own1, own0];
+    const seat0: RaceSeatView = raceSeat(0, 'p-1a', { adapter: MAIN, seat: '0' });
+    const seat1: RaceSeatView = raceSeat(1, 'p-2b', { adapter: MAIN, seat: '1' });
+
+    it('is its own timer’s when no other timer is asked for', () => {
+      expect(signalForSeat(signals, seat0)).toBe(own0);
+      expect(signalForSeat(signals, seat1)).toBe(own1);
+      expect(signalForSeat(signals, seat0, undefined)).toBe(own0);
+    });
+
+    it('is still its own when the timer asked for is the seat’s own, the primary', () => {
+      expect(signalForSeat(signals, seat0, MAIN)).toBe(own0);
+      expect(signalForSeat(signals, seat1, MAIN)).toBe(own1);
+    });
+
+    it('is the alternate’s for the seat it stands for, found by the primary’s seat', () => {
+      expect(signalForSeat(signals, seat0, BACKUP)).toBe(backup0);
+      expect(signalForSeat(signals, seat1, BACKUP)).toBe(backup1);
+      expect(signalForSeat(signals, seat1, SPARE)).toBe(spare1);
+    });
+
+    it('is nothing when the alternate logged no signal for that seat: never another timer’s', () => {
+      // Spare has a seat with the handle "0", but it stands for seat "1".
+      expect(signalForSeat(signals, seat0, SPARE)).toBeUndefined();
+      expect(signalForSeat(signals, seat0, 'gone-0000')).toBeUndefined();
+      expect(signalForSeat([own0, own1], seat0, BACKUP)).toBeUndefined();
+    });
+
+    it('never takes a stand-in signal for the seat’s own', () => {
+      // A second start/finish timer of the same kind can carry the same seat handles. Only
+      // the signal that stands for nothing is the seat's own.
+      const sameHandles = trace({ adapter: MAIN, seat: '0', stands_for: '0' });
+      expect(signalForSeat([sameHandles, own0], seat0)).toBe(own0);
+      expect(signalForSeat([sameHandles], seat0)).toBeUndefined();
+      expect(signalForSeat([backup0, backup1], seat0)).toBeUndefined();
+    });
+
+    it('is nothing before the signal is read', () => {
+      expect(signalForSeat(undefined, seat0)).toBeUndefined();
+      expect(signalForSeat(undefined, seat0, BACKUP)).toBeUndefined();
+      expect(signalForSeat([], seat0, BACKUP)).toBeUndefined();
+    });
   });
 });

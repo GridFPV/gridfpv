@@ -528,6 +528,8 @@ fn event_with_heat(registry: &EventRegistry, timer: &AdapterId) -> EventId {
         .unwrap()
         .id;
     registry.set_active(&event).unwrap();
+    // What the route does for a new event: it starts with a copy of the saved timing.
+    gridfpv_server::timing::start_with_default(&registry.clone(), &event);
     let heat = PhaseDef {
         id: PhaseId("heat".into()),
         label: "Heat".into(),
@@ -1527,11 +1529,26 @@ fn save_profile(registry: &EventRegistry, profile: TimingProfileRequest) -> Stri
         .into_iter()
         .map(|timer| timer.id)
         .collect();
-    registry
+    let saved = registry
         .library()
         .create_timing(profile.checked(&known).unwrap())
-        .unwrap()
-        .id
+        .unwrap();
+    // A saved profile times nothing. The open event's own copy does.
+    if registry.active().is_none() {
+        let event = registry
+            .create(&CreateEventRequest::named("Field"))
+            .unwrap()
+            .id;
+        registry.set_active(&event).unwrap();
+    }
+    set_timing(registry, &saved.timing.parts());
+    saved.id
+}
+
+/// Set the open event's own timing.
+fn set_timing(registry: &EventRegistry, timing: &gridfpv_events::EventTiming) {
+    let event = registry.active().expect("an event is open").id;
+    gridfpv_server::timing::set_event_timing(registry, &event, timing).unwrap();
 }
 
 /// Wait until every timer is connected and its clock offset is in the event's log.
@@ -1599,7 +1616,7 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
             speed_unit: SpeedUnit::Mph,
         },
     );
-    let event = event_with_heat(&registry, &primary_id);
+    let event = event_with_heat(&registry, &AdapterId::event_timing());
     let links = gridfpv_app::oft::spawn(registry.clone());
     all_measured(&registry, &event, &[&primary_id, &alternate_id, &split_id]).await;
 
@@ -1685,6 +1702,51 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
     assert_eq!(view.alternates, vec![alternate_id.clone()]);
     assert_eq!(view.speed_unit, SpeedUnit::Mph);
 
+    // The marshal can look at what the alternate heard. Its signal comes back for the
+    // lineup's seat, moved onto the primary's clock: the two clocks are five minutes
+    // apart, and one moment must read the same on both traces.
+    with_event(&registry, &event, |session| {
+        for (adapter, from) in [(&primary_id, p + 6 * S), (&alternate_id, a + 6 * S)] {
+            session.observe(Event::SignalChunk(gridfpv_events::SignalChunk {
+                adapter: adapter.clone(),
+                seat: SeatRef("0".into()),
+                from: gridfpv_events::SourceTime::from_micros(from as i64),
+                period_micros: 1000,
+                levels: vec![-700; 10],
+                unit: gridfpv_events::SignalUnit::TenthsDb,
+                noise_floor: None,
+            }))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let signal = gridfpv_server::control::get_signal(
+        State(registry.clone()),
+        axum::extract::Path(event.clone()),
+        axum::extract::Query(gridfpv_server::control::SignalQuery {
+            race: RaceId("heat#1".into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(
+        signal.seats.len(),
+        2,
+        "the lineup's seat, then the alternate's"
+    );
+    let (own, theirs) = (&signal.seats[0], &signal.seats[1]);
+    assert_eq!((&own.adapter, &own.stands_for), (&primary_id, &None));
+    assert_eq!(theirs.adapter, alternate_id);
+    assert_eq!(theirs.stands_for, Some(SeatRef("0".into())));
+    assert_eq!(theirs.start_at, own.start_at);
+    let apart = theirs.chunks[0].from.micros - own.chunks[0].from.micros;
+    // The fakes' clocks are read a moment apart, so "the same" is within a few ms.
+    assert!(
+        apart.abs() < 20_000,
+        "{apart} µs apart on the primary's clock"
+    );
+
     // A pass that arrives just after the stop still belongs to the race, from any of
     // its timers: the pilot crossed before the stop and the timer said so a moment late.
     // (The race must be a little old first, or "just before the stop" is before the start.)
@@ -1733,7 +1795,7 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
 }
 
 #[tokio::test]
-async fn a_race_started_with_no_profile_in_use_is_timed_by_its_own_timer_alone() {
+async fn a_heat_on_one_named_timer_is_timed_by_that_timer_alone() {
     let registry = EventRegistry::new(None).unwrap();
     let (primary, primary_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
     let (other, other_id) = named_timer(&registry, "Backup", Duration::from_secs(60), false).await;
@@ -1746,10 +1808,18 @@ async fn a_race_started_with_no_profile_in_use_is_timed_by_its_own_timer_alone()
             ..Default::default()
         },
     );
-    // The first profile saved is in use. Put it away again.
+    // The first profile saved is the one a new event starts with, and this event has it.
     assert_eq!(registry.library().timing().active, Some(saved));
-    registry.library().use_timing(None).unwrap();
+    // The heat names the primary itself, not the event's timing.
     let event = event_with_heat(&registry, &primary_id);
+    assert!(
+        with_event(&registry, &event, |session| Ok(session
+            .state()
+            .timing
+            .clone()))
+        .unwrap()
+        .is_some_and(|timing| timing.alternates == vec![other_id.clone()])
+    );
     let links = gridfpv_app::oft::spawn(registry.clone());
     all_measured(&registry, &event, &[&primary_id, &other_id]).await;
     with_event(&registry, &event, |session| {
@@ -1949,14 +2019,17 @@ async fn a_follower_another_program_controls_is_left_alone_and_says_so() {
         .expect("the alternate says why it is out of step");
     assert!(problem.contains("RotorHazard"), "{problem}");
 
-    // Once the profile is no longer in use the timer follows nothing, so it has no
+    // Once the event's timing names no timer the timer follows nothing, so it has no
     // such problem.
-    registry.library().use_timing(None).unwrap();
+    set_timing(&registry, &gridfpv_events::EventTiming::default());
     gridfpv_server::timers::sync_channels(&registry).await;
     assert_eq!(status_of(&registry, &alternate_id).follow_problem, None);
 
-    // Back in use, and the other program lets go: the next look puts it right.
-    registry.library().use_timing(Some(&profile)).unwrap();
+    // Back in the event's timing, and the other program lets go: the next look puts it
+    // right.
+    let saved = registry.library().timing();
+    let saved = saved.profiles.iter().find(|p| p.id == profile).unwrap();
+    set_timing(&registry, &saved.timing.parts());
     alternate.control.lock().unwrap().grant(None);
     eventually("the alternate to be put on the primary's channels", || {
         futures_now(gridfpv_server::timers::sync_channels(&registry));

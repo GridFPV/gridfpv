@@ -18,6 +18,12 @@ import type {
   TimingProfiles
 } from '@gridfpv/types';
 
+/**
+ * Which timer does what, without a name: what a saved profile and an event's own timing
+ * both hold.
+ */
+export type TimingParts = Omit<TimingProfileRequest, 'name'>;
+
 /** What the start/finish gate is called wherever a gate is named. */
 export const START_FINISH = 'Start/finish';
 
@@ -61,7 +67,7 @@ export function parseMetres(text: string): number | undefined {
   return mm > 0 ? mm : undefined;
 }
 
-/** The profile in use, or `undefined` when none is. */
+/** The profile new events start with, or `undefined` when none is. */
 export function profileInUse(
   timing: TimingProfiles | undefined
 ): (TimingProfileRequest & { id: string }) | undefined {
@@ -69,12 +75,34 @@ export function profileInUse(
   return timing.profiles.find((profile) => profile.id === timing.active);
 }
 
+/** A saved profile's parts as an event's own timing: a copy, without the name. */
+export function partsOf(profile: TimingProfileRequest): TimingParts {
+  const { name: _name, ...parts } = copy(profile);
+  return parts;
+}
+
+/** An event's timing with one timer as its primary and nothing else. */
+export function oneTimer(timer: AdapterId): TimingParts {
+  return { primary: timer, alternates: [], splits: [], traps: [], speed_unit: 'Kmh' };
+}
+
+/** Whether a timing names no timer at all. */
+export function isEmpty(parts: TimingParts | undefined): boolean {
+  return parts?.primary === undefined;
+}
+
 /**
- * The default timer: the primary of the profile in use. A new heat is put on it unless
- * the director picks another.
+ * The saved profile an event's timing is the same as, if any: how the event's card says
+ * where its timing came from, and whether there is anything to save back.
  */
-export function defaultTimer(timing: TimingProfiles | undefined): AdapterId | undefined {
-  return profileInUse(timing)?.primary;
+export function sameAsSaved(
+  parts: TimingParts | undefined,
+  saved: TimingProfiles | undefined
+): (TimingProfileRequest & { id: string }) | undefined {
+  if (!parts) return undefined;
+  const key = (of: TimingParts): string =>
+    JSON.stringify([of.primary ?? null, of.alternates, of.splits, of.traps, of.speed_unit]);
+  return saved?.profiles.find((profile) => key(profile) === key(parts));
 }
 
 /**
@@ -93,7 +121,7 @@ export type TimerRole =
   | { part: 'split'; split: number };
 
 /** What part a timer has in a profile. */
-export function roleOf(profile: TimingProfileRequest | undefined, timer: AdapterId): TimerRole {
+export function roleOf(profile: TimingParts | undefined, timer: AdapterId): TimerRole {
   if (!profile) return { part: 'none' };
   if (profile.primary === timer) return { part: 'primary' };
   const rank = profile.alternates.indexOf(timer);
@@ -107,7 +135,7 @@ export function roleOf(profile: TimingProfileRequest | undefined, timer: Adapter
  * A timer's part in words, for a tag beside its name: "Primary", "Alternate", "Alternate 2",
  * or the split gate's name. Empty for a timer with no part.
  */
-export function roleLabel(profile: TimingProfileRequest | undefined, timer: AdapterId): string {
+export function roleLabel(profile: TimingParts | undefined, timer: AdapterId): string {
   const role = roleOf(profile, timer);
   switch (role.part) {
     case 'primary':
@@ -131,7 +159,7 @@ export function emptyProfile(name: string): TimingProfileRequest {
   return { name, alternates: [], splits: [], traps: [], speed_unit: 'Kmh' };
 }
 
-function copy(profile: TimingProfileRequest): TimingProfileRequest {
+function copy<T extends TimingParts>(profile: T): T {
   return {
     ...profile,
     alternates: [...profile.alternates],
@@ -144,7 +172,7 @@ function copy(profile: TimingProfileRequest): TimingProfileRequest {
  * Take a split gate out, by its place counted from 0. Any trap that used it goes too, and
  * the traps after it are renumbered: a trap names a gate by its number, and those move up.
  */
-export function removeSplit(profile: TimingProfileRequest, split: number): TimingProfileRequest {
+export function removeSplit<T extends TimingParts>(profile: T, split: number): T {
   const next = copy(profile);
   if (split < 0 || split >= next.splits.length) return next;
   next.splits.splice(split, 1);
@@ -160,7 +188,7 @@ export function removeSplit(profile: TimingProfileRequest, split: number): Timin
 }
 
 /** Take a timer out of every part. A split gate left with no timer goes with it. */
-function withoutTimer(profile: TimingProfileRequest, timer: AdapterId): TimingProfileRequest {
+function withoutTimer<T extends TimingParts>(profile: T, timer: AdapterId): T {
   let next = copy(profile);
   if (next.primary === timer) delete next.primary;
   next.alternates = next.alternates.filter((id) => id !== timer);
@@ -181,11 +209,7 @@ function withoutTimer(profile: TimingProfileRequest, timer: AdapterId): TimingPr
  *   the start/finish, so the split gates and traps measured from it go too.
  * - `split:new` adds a split gate after the others, named by its number.
  */
-export function setRole(
-  profile: TimingProfileRequest,
-  timer: AdapterId,
-  value: string
-): TimingProfileRequest {
+export function setRole<T extends TimingParts>(profile: T, timer: AdapterId, value: string): T {
   const was = roleOf(profile, timer);
   if (roleValue(was) === value) return copy(profile);
   // The gate the timer is going to, by name: taking the timer out can remove a gate
@@ -218,7 +242,7 @@ export function setRole(
 }
 
 /** A name for a new split gate that no gate has yet: "Split 1", "Split 2", … */
-export function newSplitName(profile: TimingProfileRequest): string {
+export function newSplitName(profile: TimingParts): string {
   const taken = new Set(profile.splits.map((gate) => gate.name.trim().toLowerCase()));
   for (let number = profile.splits.length + 1; ; number += 1) {
     const name = `Split ${number}`;

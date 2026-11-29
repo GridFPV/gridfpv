@@ -9,36 +9,43 @@
 //! - the **split gates** round the course, in order, each with the timers at it.
 //! - the **speed traps**: two gates and the distance between them.
 //!
-//! Profiles are saved like seat profiles and formats are, and one of them is in use. A
-//! profile names timers and nothing else: it does not care what kind a timer is.
+//! Profiles are saved like seat profiles and formats are. A profile names timers and
+//! nothing else: it does not care what kind a timer is.
 //!
-//! A race is not read through the profile. When a race starts, the profile in use is
-//! written into the race ([`gridfpv_events::RaceTiming`]), so a race is always read with
-//! the timers it was flown on, whatever the profile says later.
+//! **An event owns its timing** ([`gridfpv_events::EventTiming`], in the event's own log).
+//! It is a copy: loaded from a saved profile or made from one timer, then changed in the
+//! event without touching the profile. A new event starts with a copy of the profile
+//! marked as the one for new events. The saved profiles are templates and time nothing.
+//!
+//! A heat is timed by the event's timing, or by one timer alone. A race is not read
+//! through either: when a race starts, the timers that time it are written into the race
+//! ([`gridfpv_events::RaceTiming`]), so a race is always read with the timers it was
+//! flown on, whatever the event's timing says later.
 //!
 //! | route | what |
 //! |-------|------|
 //! | `GET /timing` | every profile, and which is in use |
 //! | `POST /timing/profiles` | save a new one |
 //! | `PUT /timing/profiles/{id}`, `DELETE …` | change or remove one |
-//! | `PUT /timing/active` | choose the one in use, or none |
+//! | `PUT /timing/active` | choose the one new events start with, or none |
+//! | `PUT /events/{id}/timing` | set the event's own timing |
 
 use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-pub use gridfpv_events::SpeedUnit;
 use gridfpv_events::{
-    AdapterId, GateIndex, LineupEntry, RaceTiming, SeatPair, SeatRef, SpeedTrap, SplitGate,
-    TimingSource,
+    AdapterId, Command, Event, EventTiming, GateIndex, LineupEntry, PhaseKind, RaceSetup,
+    RaceTiming, SeatPair, SeatRef, SpeedTrap, SplitGate, TimingSource,
 };
+pub use gridfpv_events::{ProfileSplit, SpeedUnit};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::auth::ControlAuth;
 use crate::error::ProtocolError;
-use crate::events::EventRegistry;
+use crate::events::{EventId, EventRegistry};
 use crate::library::LibraryError;
 use crate::timers::TimerView;
 
@@ -47,16 +54,6 @@ pub const TIMING_FILE: &str = "timing.json";
 
 /// The longest stretch a speed trap may have: ten kilometres, in millimetres.
 pub const MAX_TRAP_MM: u32 = 10_000_000;
-
-/// One split gate in a profile.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "bindings/")]
-pub struct ProfileSplit {
-    /// The director's name for it.
-    pub name: String,
-    /// The timers at it, first choice first. At least one.
-    pub timers: Vec<AdapterId>,
-}
 
 /// What a profile holds: its name and every timer's part.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
@@ -91,12 +88,12 @@ pub struct TimingProfile {
     pub timing: TimingProfileRequest,
 }
 
-/// Every timing profile, and the one in use.
+/// Every timing profile, and the one new events start with.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "bindings/")]
 pub struct TimingProfiles {
-    /// The profile in use. Absent when none is: every heat is then timed by its own
-    /// timer alone.
+    /// The profile a new event starts with a copy of. Absent when none is: a new event
+    /// then starts with no timing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub active: Option<String>,
@@ -106,7 +103,7 @@ pub struct TimingProfiles {
 }
 
 impl TimingProfiles {
-    /// The profile in use, if there is one.
+    /// The profile new events start with, if there is one.
     pub fn in_use(&self) -> Option<&TimingProfile> {
         let active = self.active.as_ref()?;
         self.profiles.iter().find(|profile| &profile.id == active)
@@ -124,6 +121,30 @@ pub struct ActiveTimingRequest {
 }
 
 impl TimingProfileRequest {
+    /// The profile's parts as an event's timing: a copy for the event to own.
+    pub fn parts(&self) -> EventTiming {
+        EventTiming {
+            primary: self.primary.clone(),
+            alternates: self.alternates.clone(),
+            splits: self.splits.clone(),
+            traps: self.traps.clone(),
+            speed_unit: self.speed_unit,
+            seats: Vec::new(),
+        }
+    }
+
+    /// An event's timing as a profile's parts, under a name.
+    pub fn of(name: &str, timing: &EventTiming) -> Self {
+        Self {
+            name: name.to_owned(),
+            primary: timing.primary.clone(),
+            alternates: timing.alternates.clone(),
+            splits: timing.splits.clone(),
+            traps: timing.traps.clone(),
+            speed_unit: timing.speed_unit,
+        }
+    }
+
     /// Every timer the profile names, the primary first.
     pub fn timers(&self) -> Vec<&AdapterId> {
         self.primary
@@ -338,11 +359,69 @@ pub fn race_timing(
     })
 }
 
-/// The race's other timers, from the Director's profile in use right now.
-pub fn race_timing_now(registry: &EventRegistry, lineup: &[LineupEntry]) -> Option<RaceTiming> {
-    let profiles = registry.library().timing();
-    let profile = profiles.in_use()?;
-    race_timing(&profile.timing, lineup, &registry.timers().list())
+/// An event's timing with every timer that is no longer on the Timers page taken out.
+/// The event's log still names a removed timer; nothing reads it as one.
+pub fn known_only(timing: &EventTiming, known: &[AdapterId]) -> EventTiming {
+    let mut parts = TimingProfileRequest::of("event", timing);
+    let gone: Vec<AdapterId> = parts
+        .timers()
+        .into_iter()
+        .filter(|timer| !known.contains(timer))
+        .cloned()
+        .collect();
+    for timer in &gone {
+        parts.forget(timer);
+    }
+    EventTiming {
+        seats: if parts.primary == timing.primary {
+            timing.seats.clone()
+        } else {
+            Vec::new()
+        },
+        ..parts.parts()
+    }
+}
+
+/// The open event's timing, with only the timers that are still there. `None` when no
+/// event is open or it has set none.
+pub fn open_events_timing(registry: &EventRegistry) -> Option<EventTiming> {
+    let event = registry.active()?;
+    let timing = crate::control::with_event(registry, &event.id, |session| {
+        Ok(session.state().timing.clone())
+    })
+    .ok()
+    .flatten()?;
+    Some(known_only(&timing, &known_timers(registry)))
+}
+
+/// Whether a heat is timed by the event's timing: one of its seats says so. A heat on a
+/// named timer is timed by that timer alone.
+fn timed_by_event(state: &gridfpv_engine::state::EventState, setup: &RaceSetup) -> bool {
+    state
+        .tree
+        .get(&setup.heat)
+        .is_some_and(|def| match &def.kind {
+            PhaseKind::Heat { lineup } => lineup.iter().any(|seat| seat.adapter.is_event_timing()),
+            PhaseKind::Group { .. } => false,
+        })
+}
+
+/// The other timers of a race that is starting now: the event's alternates, split gates
+/// and speed traps, when the heat is timed by the event's timing.
+pub fn race_timing_now(
+    registry: &EventRegistry,
+    state: &gridfpv_engine::state::EventState,
+    setup: &RaceSetup,
+) -> Option<RaceTiming> {
+    if !timed_by_event(state, setup) {
+        return None;
+    }
+    let timing = known_only(state.timing.as_ref()?, &known_timers(registry));
+    race_timing(
+        &TimingProfileRequest::of("event", &timing),
+        &setup.lineup,
+        &registry.timers().list(),
+    )
 }
 
 fn known_timers(registry: &EventRegistry) -> Vec<AdapterId> {
@@ -354,12 +433,34 @@ fn known_timers(registry: &EventRegistry) -> Vec<AdapterId> {
         .collect()
 }
 
-/// `GET /timing` — every timing profile and which is in use. An open read.
-pub async fn get_timing(State(registry): State<EventRegistry>) -> Json<TimingProfiles> {
-    Json(registry.library().timing())
+/// What `GET /timing` answers: the saved profiles, and the open event's timing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct TimingView {
+    #[serde(flatten)]
+    pub profiles: TimingProfiles,
+    /// The timing of the event that is open: the one the timers follow now. Absent when
+    /// no event is open, or it has set none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub event: Option<EventTiming>,
 }
 
-/// `POST /timing/profiles` — save a new profile. The first one saved is put in use.
+fn timing_view(registry: &EventRegistry, profiles: TimingProfiles) -> TimingView {
+    TimingView {
+        profiles,
+        event: open_events_timing(registry),
+    }
+}
+
+/// `GET /timing` — every timing profile, which one new events start with, and the open
+/// event's own timing. An open read.
+pub async fn get_timing(State(registry): State<EventRegistry>) -> Json<TimingView> {
+    Json(timing_view(&registry, registry.library().timing()))
+}
+
+/// `POST /timing/profiles` — save a new profile. The first one saved is the one new
+/// events start with.
 pub async fn create_timing_profile(
     _auth: ControlAuth,
     State(registry): State<EventRegistry>,
@@ -367,11 +468,10 @@ pub async fn create_timing_profile(
 ) -> Result<(StatusCode, Json<TimingProfile>), ProtocolError> {
     let body = body.checked(&known_timers(&registry))?;
     let saved = registry.library().create_timing(body)?;
-    crate::timers::spawn_channel_sync(&registry);
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
-/// `PUT /timing/profiles/{id}` — change a profile.
+/// `PUT /timing/profiles/{id}` — change a profile. No event's timing changes with it.
 pub async fn update_timing_profile(
     _auth: ControlAuth,
     State(registry): State<EventRegistry>,
@@ -380,30 +480,97 @@ pub async fn update_timing_profile(
 ) -> Result<Json<TimingProfile>, ProtocolError> {
     let body = body.checked(&known_timers(&registry))?;
     let saved = registry.library().update_timing(&id, body)?;
-    crate::timers::spawn_channel_sync(&registry);
     Ok(Json(saved))
 }
 
-/// `DELETE /timing/profiles/{id}` — remove a profile. If it was in use, none is.
+/// `DELETE /timing/profiles/{id}` — remove a profile.
 pub async fn delete_timing_profile(
     _auth: ControlAuth,
     State(registry): State<EventRegistry>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ProtocolError> {
     registry.library().delete_timing(&id)?;
-    crate::timers::spawn_channel_sync(&registry);
     Ok(StatusCode::OK)
 }
 
-/// `PUT /timing/active` — choose the profile in use, or none.
+/// `PUT /timing/active` — choose the profile new events start with, or none.
 pub async fn put_active_timing(
     _auth: ControlAuth,
     State(registry): State<EventRegistry>,
     Json(body): Json<ActiveTimingRequest>,
-) -> Result<Json<TimingProfiles>, ProtocolError> {
+) -> Result<Json<TimingView>, ProtocolError> {
     let now = registry.library().use_timing(body.profile.as_deref())?;
-    crate::timers::spawn_channel_sync(&registry);
-    Ok(Json(now))
+    Ok(Json(timing_view(&registry, now)))
+}
+
+/// Check a timing against the timers there are, and note the primary's seats where the
+/// timer names them (see [`EventTiming::seats`]).
+fn checked_for_event(
+    registry: &EventRegistry,
+    timing: &EventTiming,
+) -> Result<EventTiming, LibraryError> {
+    let parts = TimingProfileRequest::of("event", timing).checked(&known_timers(registry))?;
+    let seats = parts
+        .primary
+        .as_ref()
+        .map(|primary| registry.timers().status(primary).seats)
+        .filter(|seats| !seats.iter().all(numbered))
+        .unwrap_or_default();
+    Ok(EventTiming {
+        seats,
+        ..parts.parts()
+    })
+}
+
+/// Record an event's timing, already checked, and bring the timers into step if the
+/// event is the open one.
+fn record_timing(
+    registry: &EventRegistry,
+    event_id: &EventId,
+    timing: EventTiming,
+) -> Result<crate::control::CommandOutcome, ProtocolError> {
+    let outcome = crate::control::with_event(registry, event_id, |session| {
+        session.commands(vec![Command::Record(Box::new(Event::TimingSet { timing }))])?;
+        Ok(session.outcome())
+    })?;
+    if registry.active().is_some_and(|open| &open.id == event_id) {
+        crate::timers::spawn_channel_sync(registry);
+    }
+    Ok(outcome)
+}
+
+/// Set an event's own timing: check it against the timers there are, record it in the
+/// event's log, and bring the timers into step if the event is the open one.
+pub fn set_event_timing(
+    registry: &EventRegistry,
+    event_id: &EventId,
+    timing: &EventTiming,
+) -> Result<crate::control::CommandOutcome, ProtocolError> {
+    let timing = checked_for_event(registry, timing)?;
+    record_timing(registry, event_id, timing)
+}
+
+/// `PUT /events/{event_id}/timing` — set the event's own timing: which timer does what
+/// at this event. RD-gated. It holds from the next race started; races already flown
+/// keep theirs.
+pub async fn put_event_timing(
+    _auth: ControlAuth,
+    State(registry): State<EventRegistry>,
+    Path(event_id): Path<EventId>,
+    Json(body): Json<EventTiming>,
+) -> Result<Json<crate::control::CommandOutcome>, ProtocolError> {
+    Ok(Json(set_event_timing(&registry, &event_id, &body)?))
+}
+
+/// Give a new event a copy of the profile new events start with, if there is one.
+pub fn start_with_default(registry: &EventRegistry, event_id: &EventId) {
+    let profiles = registry.library().timing();
+    let Some(profile) = profiles.in_use() else {
+        return;
+    };
+    // A profile that no longer checks out (it should not happen: a removed timer is
+    // taken out of every profile) leaves the event with no timing, which a person can set.
+    let _ = set_event_timing(registry, event_id, &profile.timing.parts());
 }
 
 #[cfg(test)]

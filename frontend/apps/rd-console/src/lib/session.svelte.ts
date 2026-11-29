@@ -64,6 +64,7 @@ import {
   updateTimingProfile,
   deleteTimingProfile,
   useTimingProfile,
+  setEventTiming,
   getVideoSettings,
   putVideoSettings,
   getVideoStatus,
@@ -161,7 +162,8 @@ import type {
   VideoStatus,
   TimingProfile,
   TimingProfileRequest,
-  TimingProfiles
+  TimingView,
+  EventTiming
 } from '@gridfpv/types';
 
 const TOKEN_STORAGE_KEY = 'gridfpv.rd.token';
@@ -261,6 +263,7 @@ const realApi = {
   updateTimingProfile,
   deleteTimingProfile,
   useTimingProfile,
+  setEventTiming,
   getVideoSettings,
   putVideoSettings,
   getVideoStatus,
@@ -900,7 +903,7 @@ export class Session {
    * Every timing profile and which is in use: which timer is the primary, its alternates,
    * the split gates and the speed traps (docs/primitives.md §12.1). An open read.
    */
-  getTiming(): Promise<TimingProfiles> {
+  getTiming(): Promise<TimingView> {
     return this.#api.getTiming(this.baseUrl, { token: this.#token });
   }
 
@@ -929,10 +932,17 @@ export class Session {
     });
   }
 
-  /** Choose the timing profile in use, or none. */
-  useTimingProfile(profile: string | undefined): Promise<TimingProfiles | undefined> {
+  /** Choose the timing profile new events start with, or none. */
+  useTimingProfile(profile: string | undefined): Promise<TimingView | undefined> {
     return this.#privilegedWrite((token) =>
       this.#api.useTimingProfile(this.baseUrl, profile, token)
+    );
+  }
+
+  /** Set an event's own timing: which timer does what at this event. */
+  setEventTiming(event: EventMeta['id'], timing: EventTiming): Promise<CommandOutcome | undefined> {
+    return this.#privilegedWrite((token) =>
+      this.#api.setEventTiming(this.baseUrl, event, timing, token)
     );
   }
 
