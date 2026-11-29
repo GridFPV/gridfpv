@@ -272,9 +272,13 @@ heat is worked out. A heat on a named timer is timed by that timer alone.
 When a race starts, the timers that time it are written into the race's
 `RaceSetup.timing`, so a later change to the event's timing changes no race already
 flown. In the event snapshot each race then has `timing` (the primary, the alternates,
-the split gates' names, the speed traps, the unit) and each seat has `alternates` (every
-crossing an alternate gave and what became of it) and `splits` (split times and speeds,
-lap by lap). A speed is in millimetres a second. `GET /events/{id}/signal` also gives
+the split gates' names, the speed traps, the unit, `lap_timer`: the one timer the laps
+are counted from, and `heard`: how many passes each start/finish timer heard). Each seat
+has `missed` (passes another start/finish timer heard that the counted timer did not),
+`other_timers` (the seat as each timer that is not counted heard it) and `splits` (split
+times and speeds, lap by lap). While a race with split gates is running a seat also has
+`track_position`: its place on the track, for display. A race is switched to another of
+its start/finish timers by recording `LapTimerSet {race, timer}`. A speed is in millimetres a second. `GET /events/{id}/signal` also gives
 each alternate's signal for a seat (`stands_for`), on the primary's clock.
 
 Saving the primary's settings, or changing the open event's timing, also writes the

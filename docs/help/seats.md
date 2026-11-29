@@ -11,11 +11,16 @@ With more than one timer, a box at the top picks which timer's seats are shown.
 With two or more timers, each one gets a **part**:
 
 - **Primary**: the timer at the start/finish. Lap times are on its clock.
-- **Alternate**: another timer at the start/finish. It backs the primary up. When the
-  primary misses a pass, the alternate's pass counts, and the Marshal page marks that lap.
-  If the primary stops, the alternate carries on. You do not switch anything.
+- **Alternate**: another timer at the start/finish. It is the backup. It listens to every
+  race, but its passes do not count while the primary is working. If the primary drops
+  out during a race, Grid counts that whole race from the alternate. You can also switch a
+  race to the alternate yourself on the Marshal page.
 - **Split gate**: a timer at another gate on the course. A pass there is not a lap. It
   gives a split time.
+
+A **⚠** next to a timer means its clock is not tied closely to Grid's yet. Its own lap
+times are still right. Split times and speeds that use it with another timer may be off.
+Hover the mark to see by how much.
 
 **Each event has its own timing.** Set it on the event's **Details** page, on the
 **Timing** card. Pick one timer, or pick a saved profile to start from, then change it

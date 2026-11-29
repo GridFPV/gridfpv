@@ -26,7 +26,6 @@ import type { Names } from './names.js';
 import { racesOfHeat } from './phases.js';
 import { raceStateLabel } from './run.js';
 import { isBench } from './seats.js';
-import { standInFor } from './timing.js';
 
 /** A race's number in its heat, counted from 1, discarded races included. 0 if not found. */
 export function raceNumber(view: EventView, race: RaceView): number {
@@ -217,12 +216,6 @@ export interface LapRow {
   micros?: number;
   /** Whether this is the seat's best lap. */
   best: boolean;
-  /**
-   * The alternate timer whose crossing this is: the primary missed the pass, so the
-   * alternate's stands in. A handle; show it through `names.timer`. Left out for a pass
-   * the primary heard.
-   */
-  standIn?: AdapterId;
 }
 
 /**
@@ -231,18 +224,12 @@ export interface LapRow {
  */
 export function lapRows(seat: RaceSeatView): LapRow[] {
   const rows: LapRow[] = [];
-  /** The alternate that stood in for a crossing, as a key to spread in only when there is one. */
-  const heardBy = (crossing: LogRef): Pick<LapRow, 'standIn'> => {
-    const standIn = standInFor(seat, crossing);
-    return standIn === undefined ? {} : { standIn };
-  };
   if (seat.hole_shot) {
     rows.push({
       kind: 'holeshot',
       crossing: seat.hole_shot.crossing,
       at: seat.hole_shot.at,
-      best: false,
-      ...heardBy(seat.hole_shot.crossing)
+      best: false
     });
   }
   let number = 0;
@@ -253,8 +240,7 @@ export function lapRows(seat: RaceSeatView): LapRow[] {
         kind: lap.restart ? 'restart' : 'timerRestart',
         crossing: lap.crossing,
         at: lap.ended_at,
-        best: false,
-        ...heardBy(lap.crossing)
+        best: false
       });
       continue;
     }
@@ -267,8 +253,7 @@ export function lapRows(seat: RaceSeatView): LapRow[] {
       at: lap.ended_at,
       number,
       micros: lap.micros,
-      best,
-      ...heardBy(lap.crossing)
+      best
     });
   }
   return rows;
@@ -385,8 +370,8 @@ export function parseOffset(text: string, base: SourceTime): SourceTime | undefi
 
 /**
  * The signal for one seat of a race. Its own timer's, matched by timer and seat; or, with
- * `heardBy`, what that alternate timer heard on the same seat. The Director gives an
- * alternate's signal on the primary's clock, so the seat's crossings line up on it.
+ * `heardBy`, what that other start/finish timer heard on the same seat. The Director gives
+ * an alternate's signal on the primary's clock, so the seat's crossings line up on it.
  */
 export function signalForSeat(
   signals: readonly SeatSignal[] | undefined,
@@ -412,12 +397,65 @@ export function marshalTimers(race: Pick<RaceView, 'timing'> | undefined): Adapt
   return [timing.primary, ...timing.alternates];
 }
 
-/** What one alternate timer heard on a seat, in a few words: "6 heard, 1 counted on its own". */
-export function heardLine(seat: Pick<RaceSeatView, 'alternates'>, timer: AdapterId): string {
-  const theirs = seat.alternates.filter((crossing) => crossing.adapter === timer);
-  const counted = theirs.filter((crossing) => crossing.used === 'Counted').length;
-  const heard = `${theirs.length} heard`;
-  return counted === 0 ? heard : `${heard}, ${counted} counted on its own`;
+/**
+ * The timer a race's laps are counted from: the primary, unless the race was switched to
+ * an alternate. `undefined` for a race timed by one timer, which says nothing about it.
+ */
+export function countedTimer(race: Pick<RaceView, 'timing'> | undefined): AdapterId | undefined {
+  return race?.timing?.lap_timer;
+}
+
+/**
+ * A timer's line in the Marshal page's picker: its name, its part, and a mark on the one
+ * the laps are counted from. "Gate (Primary) · counted", "Backup (Alternate)".
+ */
+export function marshalTimerLabel(
+  race: Pick<RaceView, 'timing'>,
+  names: Pick<Names, 'timer'>,
+  timer: AdapterId
+): string {
+  const rank = race.timing?.alternates.indexOf(timer) ?? -1;
+  const part =
+    timer === race.timing?.primary ? 'Primary' : rank <= 0 ? 'Alternate' : `Alternate ${rank + 1}`;
+  const counted = timer === countedTimer(race) ? ' · counted' : '';
+  return `${names.timer(timer)} (${part})${counted}`;
+}
+
+/**
+ * How many of the race's passes each start/finish timer heard, in one line, the primary
+ * first: "Gate 58/60 · Backup 60/60". Empty when the Director gives none.
+ */
+export function hitRateLine(race: Pick<RaceView, 'timing'>, names: Pick<Names, 'timer'>): string {
+  return (race.timing?.heard ?? [])
+    .map((hits) => `${names.timer(hits.timer)} ${hits.heard}/${hits.passes}`)
+    .join(' · ');
+}
+
+/**
+ * A seat as another start/finish timer heard it, for the marshal to look at: that timer's
+ * hole shot, laps and crossings that do not count, in place of the counted timer's. None
+ * of it counts, so it carries no place, no total and no missed pass. A timer that heard
+ * nothing on the seat gives a seat with no laps.
+ */
+export function seatAsHeardBy(seat: RaceSeatView, timer: AdapterId): RaceSeatView {
+  const { finish: _finish, total_micros: _total, hole_shot: _shot, ...rest } = seat;
+  const heard = seat.other_timers.find((other) => other.timer === timer);
+  const times = (heard?.laps ?? [])
+    .filter((lap) => !lap.restart && !lap.timer_restarted)
+    .map((lap) => lap.micros);
+  return {
+    ...rest,
+    ...(heard?.hole_shot === undefined ? {} : { hole_shot: heard.hole_shot }),
+    laps: heard?.laps ?? [],
+    uncounted: heard?.uncounted ?? [],
+    missed: [],
+    best_lap_micros: times.length > 0 ? Math.min(...times) : undefined
+  };
+}
+
+/** A seat's missed passes, earliest first. */
+export function missedPasses(seat: Pick<RaceSeatView, 'missed'>): RaceSeatView['missed'] {
+  return [...seat.missed].sort((a, b) => a.at - b.at);
 }
 
 /** A mark on a seat's trace: the start, or one crossing. */

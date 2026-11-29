@@ -66,6 +66,7 @@
   } from '../lib/shortcuts.js';
   import {
     finishOrder,
+    lapTimerNotice,
     lineupSeatRows,
     raceSeatRows,
     trapBestRows,
@@ -194,6 +195,8 @@
       ? races.filter((r) => r.state === 'Saved').at(-1)
       : undefined
   );
+  /** Set when the race on the timer is not counted from its primary. */
+  const lapTimer = $derived(lapTimerNotice(race, names));
   const rows: SeatRow[] = $derived(
     race
       ? raceSeatRows(race, names)
@@ -514,6 +517,11 @@
     {#each timerTrouble as t (t.key)}
       <Banner tone="warn" title={t.trouble}>{t.detail}</Banner>
     {/each}
+    {#if lapTimer}
+      <div data-testid="lap-timer-notice" title="Change it in Marshal.">
+        <Banner tone="warn">{lapTimer}</Banner>
+      </div>
+    {/if}
     {#if video.kind === 'warning'}
       <div data-testid="video-warning">
         <Banner tone="warn" title={video.title}>{video.detail}</Banner>

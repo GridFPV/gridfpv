@@ -17,7 +17,8 @@
   import { Button, Card, Dialog, Field, Input, Select } from '@gridfpv/components';
   import type { SpeedUnit, TimerView, TimingProfileRequest, TimingProfiles } from '@gridfpv/types';
   import ConfirmButton from '../lib/ConfirmButton.svelte';
-  import { profileInUse, SPEED_UNITS } from '../lib/timing.js';
+  import { clockTroubleIn, profileInUse, SPEED_UNITS, timersIn } from '../lib/timing.js';
+  import ClockMark from './ClockMark.svelte';
   import TimingGates from './TimingGates.svelte';
 
   let {
@@ -49,6 +50,12 @@
     const { id: _id, ...rest } = inUse;
     return rest;
   });
+  /** The timers of the profile in use whose clock there is a warning about. Often none. */
+  const clockWarned = $derived(
+    timersIn(profile)
+      .flatMap((id) => timers.filter((view) => view.timer.id === id))
+      .filter((view) => clockTroubleIn(profile, view.timer.id, view.status) !== undefined)
+  );
   const valueOf = (e: Event): string => (e.currentTarget as HTMLInputElement).value;
 
   // ── Profiles ───────────────────────────────────────────────────────────────
@@ -117,6 +124,17 @@
       {/if}
     </div>
 
+    {#if profile && clockWarned.length > 0}
+      <ul class="parts" aria-label="Clock warnings">
+        {#each clockWarned as view (view.timer.id)}
+          <li>
+            {view.timer.name}
+            <ClockMark parts={profile} timer={view.timer.id} status={view.status} />
+          </li>
+        {/each}
+      </ul>
+    {/if}
+
     {#if profile}
       <TimingGates
         parts={profile}
@@ -168,6 +186,16 @@
   }
   .pick {
     width: 14rem;
+  }
+  .parts {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--gf-space-1) var(--gf-space-4);
+    font-size: var(--gf-font-size-sm);
+    color: var(--gf-text-secondary);
   }
   .unit {
     width: 6rem;

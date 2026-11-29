@@ -8,7 +8,7 @@
 //! Ids here are wire handles. A console resolves them to names before showing them.
 
 use gridfpv_engine::heat::{RaceEntry, race_finish};
-use gridfpv_engine::laps::{AlternateUse, LapKind, SeatLaps, Uncounted};
+use gridfpv_engine::laps::{LapKind, SeatLaps, Uncounted, UncountedCrossing};
 use gridfpv_engine::phase::{PhaseResult, SeatWho};
 use gridfpv_engine::race::{Race, RaceState};
 use gridfpv_engine::state::EventState;
@@ -501,31 +501,54 @@ pub struct RaceTimingView {
     pub traps: Vec<SpeedTrap>,
     /// The unit to show this race's speeds in.
     pub speed_unit: SpeedUnit,
+    /// The timer this race's laps are counted from: the primary, or an alternate the race
+    /// was switched to.
+    pub lap_timer: AdapterId,
+    /// Grid itself switched the race to `lap_timer`, because the primary went away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lap_timer_auto: bool,
+    /// How many of the race's passes each timer at the start/finish heard, the primary
+    /// first. Empty for a race with no alternates.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heard: Vec<TimerHitsView>,
 }
 
-/// A crossing an alternate timer gave, and what became of it.
+/// A pass another timer at the start/finish heard and the counted timer has no crossing
+/// for. It is not a lap. A marshal may put it in as one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "bindings/")]
-pub struct AlternateCrossingView {
+pub struct MissedPassView {
+    /// The other timer's crossing.
     pub crossing: LogRef,
     /// When, on the primary's clock.
     pub at: SourceTime,
-    /// The alternate that heard it.
-    pub adapter: AdapterId,
-    pub used: AlternateUseView,
+    /// The timer that heard it.
+    pub timer: AdapterId,
 }
 
-/// What became of an alternate's crossing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// One seat as a timer at the start/finish that is **not** the counted one heard it. For
+/// the marshal to look at: none of it counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export, export_to = "bindings/")]
-pub enum AlternateUseView {
-    /// The primary did not hear this pass, so this crossing stands in for it: it is the
-    /// hole shot or the end of a lap.
-    Counted,
-    /// The primary (or an alternate before this one) heard the same pass.
-    Seconded,
-    /// It stood alone and does not count: it is in the seat's `uncounted`.
-    Uncounted,
+pub struct TimerSeatView {
+    pub timer: AdapterId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub hole_shot: Option<CrossingView>,
+    pub laps: Vec<LapView>,
+    pub uncounted: Vec<UncountedView>,
+}
+
+/// How many of a race's passes one timer at the start/finish heard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct TimerHitsView {
+    pub timer: AdapterId,
+    /// The passes this timer heard.
+    pub heard: u32,
+    /// Every pass any timer can vouch for, over the seats this timer could be compared
+    /// on.
+    pub passes: u32,
 }
 
 /// The split times and speeds of one lap.
@@ -611,6 +634,14 @@ pub struct RaceSeatView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub finish: Option<u32>,
+    /// Where the pilot is **on the track** right now, 1 in front: who has passed the most
+    /// gates (the start/finish and the split gates), and among those level, who got there
+    /// first. Only while the race is running, on a race with split gates, for a named
+    /// pilot. It is for showing who leads between laps: nothing is scored on it, and
+    /// `finish` is still the place in the race.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub track_position: Option<u32>,
     /// The crossing that started lap 1, when lap 1 starts at the hole shot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -619,9 +650,12 @@ pub struct RaceSeatView {
     pub laps: Vec<LapView>,
     /// Crossings that do not count, kept so they can be restored.
     pub uncounted: Vec<UncountedView>,
-    /// Every crossing an alternate timer gave on this seat, in time order. Empty for a
-    /// race with no alternates.
-    pub alternates: Vec<AlternateCrossingView>,
+    /// Passes another timer at the start/finish heard that the counted timer has no
+    /// crossing for, in time order. Empty for a race with no alternates.
+    pub missed: Vec<MissedPassView>,
+    /// The seat as each other timer at the start/finish heard it: every one but the
+    /// counted timer. Empty for a race with no alternates.
+    pub other_timers: Vec<TimerSeatView>,
     /// Split times and speeds, lap by lap, for the laps that have any. The lap being
     /// flown now comes last.
     pub splits: Vec<LapSplitsView>,
@@ -849,6 +883,72 @@ impl EventView {
     }
 }
 
+/// The named pilots of a running race in the order they are on the track, the leader
+/// first (see [`RaceSeatView::track_position`]). Empty unless the race is running and has
+/// split gates: without them this is just the lap count, which `finish` already gives.
+///
+/// A pilot's progress is every crossing that counted, then the furthest split gate heard
+/// on the lap they are flying. Level on that, whoever made their last pass first leads.
+/// A pilot nobody has heard yet is behind everyone who was, in lineup order.
+fn track_positions(state: &EventState, race: &Race, laps: &[SeatLaps]) -> Vec<PilotId> {
+    let Some(timing) = race.setup.timing.as_ref().filter(|t| !t.splits.is_empty()) else {
+        return Vec::new();
+    };
+    if race.state != RaceState::Running {
+        return Vec::new();
+    }
+    /// Most gates passed first, then the earliest last pass, then lineup order.
+    type Progress = (std::cmp::Reverse<(usize, u32)>, i64, usize, PilotId);
+    let mut order: Vec<Progress> = race
+        .setup
+        .lineup
+        .iter()
+        .zip(laps)
+        .enumerate()
+        .filter(|(_, (entry, _))| entry.adapter == timing.primary)
+        .filter_map(|(index, (entry, laps))| {
+            let pilot = entry.pilot.clone()?;
+            let crossings = usize::from(laps.hole_shot.is_some()) + laps.intervals.len();
+            let last_crossing = laps
+                .intervals
+                .last()
+                .map(|lap| lap.ended_at)
+                .or(laps.hole_shot.map(|(_, at)| at));
+            // The lap in the air: the furthest gate heard on it.
+            let in_air = state
+                .laps
+                .splits(&race.setup.race, &entry.seat, laps)
+                .into_iter()
+                .find(|lap| lap.lap_end.is_none())
+                .and_then(|lap| lap.splits.into_iter().max_by_key(|split| split.gate));
+            let gate = in_air.as_ref().map_or(0, |split| split.gate);
+            let last = in_air.map(|split| split.at).or(last_crossing);
+            Some((
+                std::cmp::Reverse((crossings, gate)),
+                last.map_or(i64::MAX, |at| at.micros),
+                index,
+                pilot,
+            ))
+        })
+        .collect();
+    order.sort();
+    order.into_iter().map(|(_, _, _, pilot)| pilot).collect()
+}
+
+fn uncounted_view(uncounted: &UncountedCrossing) -> UncountedView {
+    let (why, reason) = match uncounted.why {
+        Uncounted::Removed(reason) => (UncountedWhy::Removed, reason),
+        Uncounted::UnderMinLap => (UncountedWhy::UnderMinLap, None),
+        Uncounted::BeforeStart => (UncountedWhy::BeforeStart, None),
+    };
+    UncountedView {
+        crossing: uncounted.crossing,
+        at: uncounted.at,
+        why,
+        reason,
+    }
+}
+
 fn race_view(state: &EventState, race: &Race) -> RaceView {
     let id = &race.setup.race;
     let end = state
@@ -863,6 +963,57 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
             state.laps.seat(id, &entry.adapter, &entry.seat, filters)
         })
         .collect();
+    // The timers at the start/finish, the one the laps are counted from, and how each
+    // seat's passes compare between them.
+    let lap_timers: Vec<AdapterId> = race
+        .setup
+        .timing
+        .iter()
+        .filter(|timing| !timing.alternates.is_empty())
+        .flat_map(|timing| {
+            std::iter::once(&timing.primary).chain(timing.alternates.iter().map(|a| &a.adapter))
+        })
+        .cloned()
+        .collect();
+    let counted: Option<AdapterId> = race
+        .setup
+        .timing
+        .as_ref()
+        .map(|timing| state.laps.lap_timer(id).unwrap_or(&timing.primary).clone());
+    let is_primary = |entry: &gridfpv_events::LineupEntry| {
+        race.setup
+            .timing
+            .as_ref()
+            .is_some_and(|timing| timing.primary == entry.adapter)
+    };
+    let compared: Vec<Option<gridfpv_engine::laps::Compared>> = race
+        .setup
+        .lineup
+        .iter()
+        .map(|entry| {
+            let filters = state.filters_for(race, &entry.adapter);
+            state.laps.compare(id, &entry.adapter, &entry.seat, filters)
+        })
+        .collect();
+    let heard: Vec<TimerHitsView> = lap_timers
+        .iter()
+        .filter_map(|timer| {
+            let (mut heard, mut passes, mut any) = (0, 0, false);
+            for seat in compared.iter().flatten() {
+                if let Some(hits) = seat.heard.iter().find(|hits| &hits.timer == timer) {
+                    heard += hits.heard;
+                    passes += seat.passes;
+                    any = true;
+                }
+            }
+            any.then(|| TimerHitsView {
+                timer: timer.clone(),
+                heard,
+                passes,
+            })
+        })
+        .collect();
+    let track = track_positions(state, race, &laps);
     // The order so far, among named pilots, with lineup order as the last tie-break.
     let entries: Vec<RaceEntry> = race
         .setup
@@ -930,13 +1081,17 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
             splits: timing.splits.iter().map(|gate| gate.name.clone()).collect(),
             traps: timing.traps.clone(),
             speed_unit: timing.speed_unit,
+            lap_timer: counted.clone().unwrap_or_else(|| timing.primary.clone()),
+            lap_timer_auto: state.laps.lap_timer_is_auto(id),
+            heard: heard.clone(),
         }),
         seats: race
             .setup
             .lineup
             .iter()
             .zip(&laps)
-            .map(|(entry, laps)| RaceSeatView {
+            .zip(&compared)
+            .map(|((entry, laps), compared)| RaceSeatView {
                 adapter: entry.adapter.clone(),
                 seat: entry.seat.clone(),
                 pilot: entry.pilot.clone(),
@@ -976,39 +1131,45 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
                         .find(|line| &line.pilot == pilot)
                         .map(|line| line.position)
                 }),
+                track_position: entry
+                    .pilot
+                    .as_ref()
+                    .and_then(|pilot| track.iter().position(|ahead| ahead == pilot))
+                    .map(|index| index as u32 + 1),
                 hole_shot: laps
                     .hole_shot
                     .map(|(crossing, at)| CrossingView { crossing, at }),
                 laps: laps.intervals.iter().map(lap_view).collect(),
-                uncounted: laps
-                    .uncounted
+                uncounted: laps.uncounted.iter().map(uncounted_view).collect(),
+                missed: compared
                     .iter()
-                    .map(|uncounted| {
-                        let (why, reason) = match uncounted.why {
-                            Uncounted::Removed(reason) => (UncountedWhy::Removed, reason),
-                            Uncounted::UnderMinLap => (UncountedWhy::UnderMinLap, None),
-                            Uncounted::BeforeStart => (UncountedWhy::BeforeStart, None),
-                        };
-                        UncountedView {
-                            crossing: uncounted.crossing,
-                            at: uncounted.at,
-                            why,
-                            reason,
-                        }
+                    .flat_map(|compared| &compared.missed)
+                    .map(|missed| MissedPassView {
+                        crossing: missed.crossing,
+                        at: missed.at,
+                        timer: missed.timer.clone(),
                     })
                     .collect(),
-                alternates: laps
-                    .alternates
+                other_timers: lap_timers
                     .iter()
-                    .map(|alternate| AlternateCrossingView {
-                        crossing: alternate.crossing,
-                        at: alternate.at,
-                        adapter: alternate.adapter.clone(),
-                        used: match alternate.used {
-                            AlternateUse::Counted => AlternateUseView::Counted,
-                            AlternateUse::Seconded => AlternateUseView::Seconded,
-                            AlternateUse::Uncounted => AlternateUseView::Uncounted,
-                        },
+                    .filter(|timer| is_primary(entry) && Some(*timer) != counted.as_ref())
+                    .map(|timer| {
+                        let filters = state.filters_for(race, &entry.adapter);
+                        let heard = state.laps.seat_heard_by(
+                            id,
+                            &entry.adapter,
+                            &entry.seat,
+                            filters,
+                            timer,
+                        );
+                        TimerSeatView {
+                            timer: timer.clone(),
+                            hole_shot: heard
+                                .hole_shot
+                                .map(|(crossing, at)| CrossingView { crossing, at }),
+                            laps: heard.intervals.iter().map(lap_view).collect(),
+                            uncounted: heard.uncounted.iter().map(uncounted_view).collect(),
+                        }
                     })
                     .collect(),
                 // Splits belong to the primary's seats: the other timers are matched
@@ -1079,5 +1240,182 @@ fn lap_view(lap: &gridfpv_engine::laps::Lap) -> LapView {
         micros: lap.micros(),
         restart: lap.kind == LapKind::Restart,
         timer_restarted: lap.kind == LapKind::TimerRestarted,
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+    use gridfpv_events::{
+        Event, GateIndex, LineupEntry, Pass, RaceId, RaceSetup, RaceTiming, SeatPair, SplitGate,
+        StartOwner, TimingSource,
+    };
+
+    const S: i64 = 1_000_000;
+
+    fn id(name: &str) -> AdapterId {
+        AdapterId(name.into())
+    }
+
+    fn race() -> RaceId {
+        RaceId("heat#1".into())
+    }
+
+    /// Three pilots on the gate's seats 0 to 2, with two split gates on the course. All
+    /// three clocks are the Director's, so a time below is a moment of the race.
+    struct Track {
+        state: EventState,
+        next: u64,
+    }
+
+    impl Track {
+        fn new(splits: usize) -> Self {
+            let source = |timer: &str| TimingSource {
+                adapter: id(timer),
+                gate: GateIndex::LAP,
+                seats: (0..3)
+                    .map(|seat| SeatPair {
+                        seat: SeatRef(seat.to_string()),
+                        theirs: SeatRef(seat.to_string()),
+                    })
+                    .collect(),
+            };
+            let mut track = Self {
+                state: EventState::new(),
+                next: 0,
+            };
+            for timer in ["gate", "far", "back"] {
+                track.log(Event::ClockOffset {
+                    adapter: id(timer),
+                    offset_micros: 0,
+                    error_micros: 100,
+                });
+            }
+            track.log(Event::RaceStarted {
+                setup: RaceSetup {
+                    race: race(),
+                    heat: PhaseId("heat".into()),
+                    lineup: ["ana", "bo", "cy"]
+                        .iter()
+                        .enumerate()
+                        .map(|(seat, pilot)| LineupEntry {
+                            adapter: id("gate"),
+                            seat: SeatRef(seat.to_string()),
+                            pilot: Some(PilotId((*pilot).into())),
+                        })
+                        .collect(),
+                    owner: StartOwner::Grid,
+                    timing: Some(RaceTiming {
+                        primary: id("gate"),
+                        alternates: Vec::new(),
+                        splits: ["far", "back"][..splits]
+                            .iter()
+                            .map(|timer| SplitGate {
+                                name: (*timer).into(),
+                                sources: vec![source(timer)],
+                            })
+                            .collect(),
+                        traps: Vec::new(),
+                        speed_unit: Default::default(),
+                    }),
+                },
+            });
+            track
+        }
+
+        fn log(&mut self, event: Event) {
+            self.state.apply(self.next, Some(0), &event);
+            self.next += 1;
+        }
+
+        fn pass(&mut self, timer: &str, seat: u32, at: i64) {
+            self.log(Event::Pass(Pass {
+                adapter: id(timer),
+                seat: SeatRef(seat.to_string()),
+                at: SourceTime::from_micros(at),
+                sequence: None,
+                gate: GateIndex::LAP,
+                signal: None,
+                race: Some(race()),
+            }));
+        }
+
+        /// Each pilot's track position, in lineup order.
+        fn positions(&self) -> Vec<Option<u32>> {
+            EventView::build(&self.state, 0).races[0]
+                .seats
+                .iter()
+                .map(|seat| seat.track_position)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn before_anyone_is_heard_the_order_is_the_lineup() {
+        assert_eq!(Track::new(2).positions(), vec![Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn a_pass_at_a_split_gate_puts_a_pilot_ahead_before_the_lap_ends() {
+        let mut track = Track::new(2);
+        // All three through the start/finish, cy first.
+        track.pass("gate", 2, 10 * S);
+        track.pass("gate", 0, 11 * S);
+        track.pass("gate", 1, 12 * S);
+        assert_eq!(track.positions(), vec![Some(2), Some(3), Some(1)]);
+        // Bo is first to the far end: bo leads, though nobody has finished a lap.
+        track.pass("far", 1, 15 * S);
+        assert_eq!(track.positions(), vec![Some(3), Some(1), Some(2)]);
+        // Ana gets there too, later than bo. Cy is still behind both.
+        track.pass("far", 0, 16 * S);
+        assert_eq!(track.positions(), vec![Some(2), Some(1), Some(3)]);
+        // Ana is first to the second gate.
+        track.pass("back", 0, 18 * S);
+        assert_eq!(track.positions(), vec![Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn a_finished_lap_beats_any_split_on_the_lap_before() {
+        let mut track = Track::new(2);
+        for seat in 0..3 {
+            track.pass("gate", seat, 10 * S + i64::from(seat));
+        }
+        track.pass("far", 0, 14 * S);
+        track.pass("back", 0, 17 * S);
+        // Cy was not heard at either split gate, and still finishes the lap first.
+        track.pass("gate", 2, 20 * S);
+        assert_eq!(track.positions(), vec![Some(2), Some(3), Some(1)]);
+        // Ana finishes the lap after cy: level on gates, cy got there first.
+        track.pass("gate", 0, 21 * S);
+        assert_eq!(track.positions(), vec![Some(2), Some(3), Some(1)]);
+        // Ana reaches the far end on lap 2 and leads again.
+        track.pass("far", 0, 24 * S);
+        assert_eq!(track.positions(), vec![Some(1), Some(3), Some(2)]);
+    }
+
+    #[test]
+    fn there_is_no_track_position_without_split_gates_or_once_the_race_stops() {
+        let mut plain = Track::new(0);
+        plain.pass("gate", 0, 10 * S);
+        assert_eq!(plain.positions(), vec![None, None, None]);
+
+        let mut track = Track::new(1);
+        track.pass("gate", 0, 10 * S);
+        assert_eq!(track.positions(), vec![Some(1), Some(2), Some(3)]);
+        track.log(Event::RaceStopped { race: race() });
+        assert_eq!(track.positions(), vec![None, None, None]);
+    }
+
+    #[test]
+    fn a_visitor_is_given_the_track_position() {
+        let mut track = Track::new(1);
+        track.pass("gate", 1, 10 * S);
+        let shown = crate::spectate::for_visitors(EventView::build(&track.state, 0));
+        let positions: Vec<Option<u32>> = shown.races[0]
+            .seats
+            .iter()
+            .map(|seat| seat.track_position)
+            .collect();
+        assert_eq!(positions, vec![Some(2), Some(1), Some(3)]);
     }
 }

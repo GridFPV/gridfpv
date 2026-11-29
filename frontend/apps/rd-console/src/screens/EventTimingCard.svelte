@@ -27,6 +27,7 @@
     SPEED_UNITS,
     type TimingParts
   } from '../lib/timing.js';
+  import ClockMark from './ClockMark.svelte';
   import PartSelect from './PartSelect.svelte';
   import TimingGates from './TimingGates.svelte';
 
@@ -223,7 +224,10 @@
       <ul class="timers" aria-label="Timer parts">
         {#each live.timers as view (view.timer.id)}
           <li aria-label={view.timer.name}>
-            <span class="name">{view.timer.name}</span>
+            <span class="name">
+              {view.timer.name}
+              <ClockMark {parts} timer={view.timer.id} status={view.status} />
+            </span>
             {#key tries}
               <PartSelect
                 {parts}

@@ -400,8 +400,9 @@ pub struct RaceSetup {
 pub struct RaceTiming {
     /// The **primary**: the timer the lineup's seats are on. Lap times are on its clock.
     pub primary: AdapterId,
-    /// The **alternates**: other timers at the start/finish, first choice first. A pass
-    /// the primary did not hear counts from the first alternate that heard it.
+    /// The **alternates**: other timers at the start/finish, first choice first. They
+    /// listen to the whole race. Their crossings count only when the race's laps are
+    /// switched to one of them ([`Event::LapTimerSet`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alternates: Vec<TimingSource>,
     /// The **split gates** round the course, in the order a pilot meets them after the
@@ -1046,6 +1047,18 @@ pub enum Event {
     RestartMarked { race: RaceId, crossing: LogRef },
     /// Undo a restart mark.
     RestartUnmarked { race: RaceId, crossing: LogRef },
+    /// Count a race's laps from this timer: the race's primary, or one of its alternates
+    /// (`docs/primitives.md` §12.1). A race's laps come from one timer at the
+    /// start/finish, the primary until this says otherwise. Every timer's crossings are
+    /// kept either way, so this can be changed back.
+    LapTimerSet {
+        race: RaceId,
+        timer: AdapterId,
+        /// Grid did this itself, because the primary went away mid-race. Absent for a
+        /// person's call.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto: bool,
+    },
 
     // --- the phase tree and its rulings (docs/primitives.md §5.2, §5.7, §5.8) ---
     /// A phase was added to the event's tree, or changed.

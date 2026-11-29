@@ -1,18 +1,16 @@
 /** The Marshal page's pure helpers: the to-do list, race names, lap rows and times. */
 import { describe, expect, it } from 'vitest';
-import type {
-  AlternateCrossingView,
-  LapView,
-  ProtestView,
-  RaceSeatView,
-  SeatSignal
-} from '@gridfpv/types';
+import type { LapView, ProtestView, RaceSeatView, SeatSignal } from '@gridfpv/types';
 import {
   canRule,
   countedLaps,
   defaultRace,
   formatOffset,
-  heardLine,
+  hitRateLine,
+  countedTimer,
+  marshalTimerLabel,
+  missedPasses,
+  seatAsHeardBy,
   lapRows,
   movePreview,
   lockedBy,
@@ -441,7 +439,8 @@ describe('a race on more than one start/finish timer', () => {
     alternates,
     splits,
     traps: [],
-    speed_unit: 'Kmh' as const
+    speed_unit: 'Kmh' as const,
+    lap_timer: MAIN
   });
   const onTimers = (alternates: string[], splits: string[] = []) =>
     race('q-1', 1, 'Saved', { timing: timing(alternates, splits) });
@@ -463,34 +462,125 @@ describe('a race on more than one start/finish timer', () => {
     expect(marshalTimers(onTimers([BACKUP], ['Far end']))).toEqual([MAIN, BACKUP]);
   });
 
-  const heard = (
-    crossing: number,
-    used: AlternateCrossingView['used'],
-    adapter = BACKUP
-  ): AlternateCrossingView => ({ crossing, at: crossing * S, adapter, used });
-
-  it('says how many crossings an alternate heard on a seat, and how many counted on their own', () => {
-    const seat = raceSeat(0, 'p-1a', {
-      alternates: [
-        heard(10, 'Counted'),
-        heard(11, 'Seconded'),
-        heard(12, 'Counted'),
-        heard(13, 'Uncounted'),
-        heard(14, 'Counted', SPARE),
-        heard(15, 'Seconded', SPARE)
-      ]
+  const timerNames = {
+    timer: (id: string) =>
+      ({ [MAIN]: 'Gate', [BACKUP]: 'Gate backup', [SPARE]: 'Spare' })[id] ?? '?'
+  };
+  const switched = (to: string, over: object = {}) =>
+    race('q-1', 1, 'Saved', {
+      timing: { ...timing([BACKUP, SPARE]), lap_timer: to, ...over }
     });
-    expect(heardLine(seat, BACKUP)).toBe('4 heard, 2 counted on its own');
-    expect(heardLine(seat, SPARE)).toBe('2 heard, 1 counted on its own');
+
+  it('says which timer the laps are counted from, and nothing for a race on one timer', () => {
+    expect(countedTimer(onTimers([BACKUP]))).toBe(MAIN);
+    expect(countedTimer(switched(BACKUP))).toBe(BACKUP);
+    expect(countedTimer(race('q-1', 1, 'Saved'))).toBeUndefined();
+    expect(countedTimer(undefined)).toBeUndefined();
   });
 
-  it('says only how many it heard when none counted on its own, and 0 for a timer that heard none', () => {
-    const seat = raceSeat(0, 'p-1a', {
-      alternates: [heard(11, 'Seconded'), heard(13, 'Uncounted')]
+  it('labels each timer in the picker by name and part, and marks the counted one', () => {
+    const on = onTimers([BACKUP, SPARE]);
+    expect([MAIN, BACKUP, SPARE].map((id) => marshalTimerLabel(on, timerNames, id))).toEqual([
+      'Gate (Primary) · counted',
+      'Gate backup (Alternate)',
+      'Spare (Alternate 2)'
+    ]);
+    const moved = switched(SPARE);
+    expect([MAIN, BACKUP, SPARE].map((id) => marshalTimerLabel(moved, timerNames, id))).toEqual([
+      'Gate (Primary)',
+      'Gate backup (Alternate)',
+      'Spare (Alternate 2) · counted'
+    ]);
+  });
+
+  it('puts the hit rate of each timer in one line, in the order given, by name', () => {
+    const on = switched(MAIN, {
+      heard: [
+        { timer: MAIN, heard: 58, passes: 60 },
+        { timer: BACKUP, heard: 60, passes: 60 }
+      ]
     });
-    expect(heardLine(seat, BACKUP)).toBe('2 heard');
-    expect(heardLine(seat, SPARE)).toBe('0 heard');
-    expect(heardLine(raceSeat(0, 'p-1a'), BACKUP)).toBe('0 heard');
+    expect(hitRateLine(on, timerNames)).toBe('Gate 58/60 · Gate backup 60/60');
+  });
+
+  it('has no hit rate line when the Director gives none', () => {
+    expect(hitRateLine(onTimers([BACKUP]), timerNames)).toBe('');
+    expect(hitRateLine(switched(MAIN, { heard: [] }), timerNames)).toBe('');
+    expect(hitRateLine(race('q-1', 1, 'Saved'), timerNames)).toBe('');
+  });
+
+  it('lists a seat’s missed passes earliest first, without changing the seat', () => {
+    const missed = [
+      { crossing: 31, at: 27 * S, timer: SPARE },
+      { crossing: 30, at: 25 * S, timer: BACKUP }
+    ];
+    const seat = raceSeat(0, 'p-1a', { missed });
+    expect(missedPasses(seat).map((pass) => pass.crossing)).toEqual([30, 31]);
+    expect(seat.missed.map((pass) => pass.crossing)).toEqual([31, 30]);
+    expect(missedPasses(raceSeat(0, 'p-1a'))).toEqual([]);
+  });
+
+  describe('a seat as another timer heard it', () => {
+    const counted = raceSeat(0, 'p-1a', {
+      adapter: MAIN,
+      seat: '0',
+      finish: 1,
+      hole_shot: { crossing: 10, at: 1 * S },
+      laps: [lap(11, 1 * S, 11 * S), lap(12, 11 * S, 19 * S)],
+      uncounted: [{ crossing: 14, at: 30 * S, why: 'Removed' }],
+      best_lap_micros: 8 * S,
+      total_micros: 18 * S,
+      missed: [{ crossing: 43, at: 25 * S, timer: BACKUP }],
+      other_timers: [
+        {
+          timer: BACKUP,
+          hole_shot: { crossing: 40, at: 1 * S },
+          laps: [
+            lap(41, 1 * S, 11 * S),
+            lap(42, 11 * S, 18 * S),
+            lap(43, 18 * S, 19 * S, true),
+            lap(44, 19 * S, 31 * S)
+          ],
+          uncounted: [{ crossing: 45, at: 31 * S, why: 'UnderMinLap' }]
+        },
+        { timer: SPARE, laps: [], uncounted: [] }
+      ]
+    });
+
+    it('carries that timer’s hole shot, laps and uncounted crossings in place of the seat’s', () => {
+      const seen = seatAsHeardBy(counted, BACKUP);
+      expect(seen.hole_shot).toEqual({ crossing: 40, at: 1 * S });
+      expect(seen.laps.map((l) => l.crossing)).toEqual([41, 42, 43, 44]);
+      expect(seen.uncounted.map((c) => c.crossing)).toEqual([45]);
+      // Still the same seat and pilot.
+      expect(seen).toMatchObject({ adapter: MAIN, seat: '0', pilot: 'p-1a' });
+    });
+
+    it('has its own best lap, a restart left out, and no place, total or missed pass', () => {
+      const seen = seatAsHeardBy(counted, BACKUP);
+      expect(seen.best_lap_micros).toBe(7 * S);
+      expect(seen).not.toHaveProperty('finish');
+      expect(seen).not.toHaveProperty('total_micros');
+      expect(seen.missed).toEqual([]);
+      expect(countedLaps(seen)).toBe(3);
+    });
+
+    it('is a seat with no laps for a timer that heard nothing, or is not one of the race’s', () => {
+      for (const timer of [SPARE, 'gone-0000']) {
+        const seen = seatAsHeardBy(counted, timer);
+        expect(seen).not.toHaveProperty('hole_shot');
+        expect(seen.laps).toEqual([]);
+        expect(seen.uncounted).toEqual([]);
+        expect(seen.best_lap_micros).toBeUndefined();
+        expect(lapRows(seen)).toEqual([]);
+      }
+    });
+
+    it('leaves the counted seat as it was', () => {
+      const before = JSON.stringify(counted);
+      seatAsHeardBy(counted, BACKUP);
+      expect(JSON.stringify(counted)).toBe(before);
+    });
   });
 
   describe('the signal for a seat', () => {

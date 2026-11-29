@@ -10,6 +10,7 @@ import type { EventView, PhaseId, PilotId, RaceView } from '@gridfpv/types';
 import type { Names } from './names.js';
 import { raceNumber } from './marshal.js';
 import { currentRace } from './phases.js';
+import { livePlace } from './run.js';
 import { upcomingHeats } from './spectator.js';
 import { topSpeeds, type SpeedCell } from './timing.js';
 
@@ -161,7 +162,7 @@ export function myRaces(view: EventView | undefined, names: Names, pilot: PilotI
     mine.push({
       key: race.race,
       name: `${names.phase(race.heat)} · race ${raceNumber(view, race)}`,
-      place: seat.finish ?? undefined,
+      place: livePlace(race, seat),
       laps,
       bestLapMicros: best,
       bestLapIndex: bestLapIndex >= 0 ? bestLapIndex : undefined,

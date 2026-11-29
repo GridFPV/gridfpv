@@ -15,8 +15,8 @@ Grid uses a small set of words, and each one always means the same thing.
 - **Profile**: a saved set of a timer's seat settings, kept under a name.
 - **Primary**: the timer at the start/finish when there is more than one timer. Lap times
   are on its clock.
-- **Alternate**: another timer at the start/finish. Its pass counts when the primary
-  missed it.
+- **Alternate**: another timer at the start/finish, kept as a backup. A race can be
+  counted from it when the primary fails.
 - **Split gate**: a timer at another gate on the course. A pass there gives a split time,
   not a lap.
 - **Speed trap**: two gates and the distance between them. It gives the average speed

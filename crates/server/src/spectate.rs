@@ -79,10 +79,12 @@ fn seat_for_visitors(seat: RaceSeatView) -> RaceSeatView {
         holder,
         stints,
         finish,
+        track_position,
         hole_shot,
         laps,
         uncounted: _,
-        alternates: _,
+        missed: _,
+        other_timers: _,
         splits,
         best_lap_micros,
         total_micros,
@@ -97,12 +99,15 @@ fn seat_for_visitors(seat: RaceSeatView) -> RaceSeatView {
         holder,
         stints,
         finish,
+        // Who leads on the track is plain to see at the track.
+        track_position,
         hole_shot,
         laps,
         // What the marshal set aside is the marshal's business.
         uncounted: Vec::new(),
         // Which timer heard a pass is the marshal's business too.
-        alternates: Vec::new(),
+        missed: Vec::new(),
+        other_timers: Vec::new(),
         // Split times and speeds are part of the race, like lap times.
         splits,
         best_lap_micros,
@@ -149,6 +154,10 @@ fn race_for_visitors(race: RaceView) -> RaceView {
         // a visitor's business.
         timing: timing.map(|timing| crate::view::RaceTimingView {
             alternates: Vec::new(),
+            // Nor which timer the laps were counted from, or how the timers compare.
+            lap_timer: timing.primary.clone(),
+            lap_timer_auto: false,
+            heard: Vec::new(),
             ..timing
         }),
         seats: seats.into_iter().map(seat_for_visitors).collect(),

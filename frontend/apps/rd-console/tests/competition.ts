@@ -121,7 +121,8 @@ export function raceSeat(
     stints: [],
     laps: [],
     uncounted: [],
-    alternates: [],
+    missed: [],
+    other_timers: [],
     splits: [],
     ...over
   };

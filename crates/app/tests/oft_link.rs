@@ -33,6 +33,8 @@ struct Fake {
     subscriptions: Arc<Mutex<Vec<Option<u64>>>>,
     /// Set to make the fake drop the connection once, to force a reconnect.
     hang_up: Arc<Mutex<bool>>,
+    /// Set to switch the fake off: it drops its connection and refuses new ones.
+    off: Arc<Mutex<bool>>,
     /// The receivers the timer lists, in its `hello` and at `/info`. Empty: none yet.
     nodes: Arc<Mutex<serde_json::Value>>,
     /// The receiver its `status` says serves every seat. `None`: it sends no `status`
@@ -252,6 +254,11 @@ async fn info(State(fake): State<Fake>) -> axum::Json<serde_json::Value> {
 }
 
 async fn stream(State(fake): State<Fake>, upgrade: WebSocketUpgrade) -> Response {
+    if *fake.off.lock().unwrap() {
+        return axum::response::IntoResponse::into_response(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        );
+    }
     upgrade.on_upgrade(move |socket| serve(fake, socket))
 }
 
@@ -320,6 +327,9 @@ async fn serve_stream(
             _ = tick.tick() => {
                 // Hang up once when asked, to force a reconnect.
                 if std::mem::take(&mut *fake.hang_up.lock().unwrap()) {
+                    return;
+                }
+                if *fake.off.lock().unwrap() {
                     return;
                 }
                 if let Some(said) = control_said {
@@ -467,6 +477,7 @@ async fn fake_timer_up_for(up_for: Duration) -> (Fake, SocketAddr) {
         crossings: Arc::default(),
         subscriptions: Arc::default(),
         hang_up: Arc::default(),
+        off: Arc::default(),
         nodes: Arc::new(Mutex::new(serde_json::json!([]))),
         status_node: Arc::default(),
         boot: Arc::new(Mutex::new("b001".into())),
@@ -1498,7 +1509,7 @@ fn futures_now<T>(future: impl std::future::Future<Output = T>) -> Option<T> {
 // --- More than one timer (`docs/primitives.md` §12.1) -------------------------------
 
 use gridfpv_server::timing::{ProfileSplit, SpeedUnit, TimingProfileRequest};
-use gridfpv_server::view::{AlternateUseView, EventView, RaceSeatView};
+use gridfpv_server::view::{EventView, RaceSeatView};
 
 /// A fake timer in the directory, by name.
 async fn named_timer(
@@ -1667,6 +1678,78 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
     split.crossings.lock().unwrap().push((2, 0, s + 19 * S));
     primary.crossings.lock().unwrap().push((2, 0, p + 25 * S));
 
+    // The primary heard two passes, so that is one lap of twenty seconds. The pass only
+    // the alternate heard is not a lap: it is shown to the marshal as one the primary
+    // missed.
+    let seat = eventually("the primary's lap and the missed pass to be read", || {
+        let seat = seat_view(&registry, &event);
+        (seat.laps.len() == 1 && seat.missed.len() == 1 && seat.other_timers.len() == 1)
+            .then_some(seat)
+    })
+    .await;
+    assert!(near(seat.laps[0].micros, 20_000_000), "{:?}", seat.laps);
+    assert_eq!(seat.missed[0].timer, alternate_id);
+    // The alternate's own reading is there to look at, and counts for nothing.
+    assert_eq!(seat.other_timers[0].timer, alternate_id);
+    assert_eq!(seat.other_timers[0].laps.len(), 1);
+    assert!(near(seat.other_timers[0].laps[0].micros, 9_985_000));
+    let race_view = || {
+        with_event(&registry, &event, |session| {
+            Ok(EventView::build(session.state(), session.now)
+                .races
+                .remove(0))
+        })
+        .unwrap()
+    };
+    // Three passes in all. Each timer heard two of them.
+    let timing_view = race_view().timing.unwrap();
+    assert_eq!(timing_view.lap_timer, primary_id);
+    assert!(!timing_view.lap_timer_auto);
+    let heard: Vec<(AdapterId, u32, u32)> = timing_view
+        .heard
+        .iter()
+        .map(|hits| (hits.timer.clone(), hits.heard, hits.passes))
+        .collect();
+    assert_eq!(
+        heard,
+        vec![(primary_id.clone(), 2, 3), (alternate_id.clone(), 2, 3)]
+    );
+
+    // Counted from the alternate, the whole race is the alternate's: its two passes,
+    // one lap, on its own clock. The primary's reading is the one to look at now.
+    let count_from = |timer: &AdapterId| {
+        with_event(&registry, &event, |session| {
+            session.commands(vec![Command::Record(Box::new(Event::LapTimerSet {
+                race: RaceId("heat#1".into()),
+                timer: timer.clone(),
+                auto: false,
+            }))])
+        })
+    };
+    count_from(&alternate_id).unwrap();
+    let switched = seat_view(&registry, &event);
+    assert_eq!(switched.laps.len(), 1);
+    assert!(near(switched.laps[0].micros, 9_985_000));
+    assert_eq!(switched.other_timers[0].timer, primary_id);
+    assert_eq!(switched.missed[0].timer, primary_id);
+    assert_eq!(race_view().timing.unwrap().lap_timer, alternate_id);
+    // Asking for the timer it is on already is refused, and so is a split gate's timer.
+    assert!(count_from(&alternate_id).is_err());
+    assert!(count_from(&split_id).is_err());
+    count_from(&primary_id).unwrap();
+    assert_eq!(seat_view(&registry, &event), seat);
+
+    // The marshal puts the missed pass in as a lap. Now there are two laps of ten
+    // seconds, nothing is missed, and the primary still only heard two of three.
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::Record(Box::new(Event::LapInserted {
+            race: RaceId("heat#1".into()),
+            adapter: primary_id.clone(),
+            seat: SeatRef("0".into()),
+            at: seat.missed[0].at,
+        }))])
+    })
+    .unwrap();
     let seat = eventually("both laps to be read", || {
         let seat = seat_view(&registry, &event);
         (seat.laps.len() == 2 && seat.splits.len() == 2).then_some(seat)
@@ -1674,14 +1757,8 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
     .await;
     assert!(near(seat.laps[0].micros, 10_000_000), "{:?}", seat.laps);
     assert!(near(seat.laps[1].micros, 10_000_000), "{:?}", seat.laps);
-    // The alternate's echo of the hole shot adds nothing; its lone pass stands in.
-    let uses: Vec<AlternateUseView> = seat.alternates.iter().map(|a| a.used).collect();
-    assert_eq!(
-        uses,
-        vec![AlternateUseView::Seconded, AlternateUseView::Counted]
-    );
-    assert_eq!(seat.alternates[1].adapter, alternate_id);
-    assert_eq!(seat.alternates[1].crossing, seat.laps[0].crossing);
+    assert!(seat.missed.is_empty());
+    assert_eq!(race_view().timing.unwrap().heard[0].heard, 2);
     assert!(seat.uncounted.is_empty());
     // Split times, each from the start of its own lap.
     assert_eq!(seat.splits[0].crossing, Some(seat.laps[0].crossing));
@@ -1714,17 +1791,21 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
         Ok(EventView::build(session.state(), session.now))
     })
     .unwrap();
-    assert!(!whole.races[0].seats[0].alternates.is_empty());
+    assert!(!whole.races[0].seats[0].other_timers.is_empty());
+    assert!(!whole.races[0].timing.as_ref().unwrap().heard.is_empty());
     let shown = gridfpv_server::spectate::for_visitors(whole.clone());
     let theirs = &shown.races[0];
     assert_eq!(theirs.seats[0].splits, whole.races[0].seats[0].splits);
     assert_eq!(theirs.seats[0].laps, whole.races[0].seats[0].laps);
-    assert!(theirs.seats[0].alternates.is_empty());
+    assert!(theirs.seats[0].other_timers.is_empty());
+    assert!(theirs.seats[0].missed.is_empty());
     let named = theirs.timing.as_ref().unwrap();
     assert_eq!(named.splits, vec!["Far end".to_owned()]);
     assert_eq!(named.traps, whole.races[0].timing.as_ref().unwrap().traps);
     assert_eq!(named.speed_unit, SpeedUnit::Mph);
     assert!(named.alternates.is_empty());
+    assert!(named.heard.is_empty());
+    assert_eq!(named.lap_timer, primary_id);
     let events_own = shown
         .timing
         .expect("the event's primary, for seat channels");
@@ -1783,14 +1864,14 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
     // its timers: the pilot crossed before the stop and the timer said so a moment late.
     // (The race must be a little old first, or "just before the stop" is before the start.)
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let before_stop = clocks(&[&alternate])[0];
+    let before_stop = clocks(&[&primary])[0];
     with_event(&registry, &event, |session| {
         session.commands(vec![Command::StopRace {
             race: RaceId("heat#1".into()),
         }])
     })
     .unwrap();
-    alternate
+    primary
         .crossings
         .lock()
         .unwrap()
@@ -1942,7 +2023,8 @@ async fn the_events_primary_is_swapped_mid_event_and_the_same_heat_flies_on_the_
     assert_eq!(seats[1].adapter, backup_id);
     assert_eq!(seats[1].laps.len(), 1, "the gate's pass is not a lap here");
     assert_eq!(seats[1].laps[0].micros, 7 * S as i64);
-    assert!(seats[1].alternates.is_empty());
+    assert!(seats[1].missed.is_empty());
+    assert!(seats[1].other_timers.is_empty());
 
     links.abort();
 }
@@ -2084,7 +2166,179 @@ async fn a_heat_on_one_named_timer_is_timed_by_that_timer_alone() {
     let seat_after = seat_view(&registry, &event);
     assert_eq!(seat_after.laps.len(), 1);
     assert!(near(seat.laps[0].micros, 10_000_000));
-    assert!(seat_after.alternates.is_empty());
+    assert!(seat_after.missed.is_empty());
+    links.abort();
+}
+
+/// A gate and a backup at the start/finish, an event timed by them, and a race started.
+async fn race_on_a_gate_and_a_backup() -> (
+    EventRegistry,
+    EventId,
+    (Fake, AdapterId),
+    (Fake, AdapterId),
+    tokio::task::JoinHandle<()>,
+) {
+    let registry = EventRegistry::new(None).unwrap();
+    let (gate, gate_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (backup, backup_id) =
+        named_timer(&registry, "Backup", Duration::from_secs(300), false).await;
+    save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(gate_id.clone()),
+            alternates: vec![backup_id.clone()],
+            ..Default::default()
+        },
+    );
+    let event = event_with_heat(&registry, &AdapterId::event_timing());
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    all_measured(&registry, &event, &[&gate_id, &backup_id]).await;
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::StartRace {
+            heat: PhaseId("heat".into()),
+        }])
+    })
+    .unwrap();
+    (registry, event, (gate, gate_id), (backup, backup_id), links)
+}
+
+/// Every lap timer switch in the event's log: the timer, and whether Grid did it.
+fn lap_timer_switches(registry: &EventRegistry, event: &EventId) -> Vec<(AdapterId, bool)> {
+    events(registry, event)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::LapTimerSet { timer, auto, .. } => Some((timer, auto)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_primary_that_drops_out_mid_race_hands_the_whole_race_to_the_backup() {
+    let (registry, event, (gate, gate_id), (backup, backup_id), links) =
+        race_on_a_gate_and_a_backup().await;
+    const S: u64 = 1_000_000;
+    let now = clocks(&[&gate, &backup]);
+    let (p, b) = (now[0], now[1]);
+    // Both hear the hole shot and lap 1. The backup's times are its own: a little later.
+    gate.crossings.lock().unwrap().push((1, 0, p + 2 * S));
+    backup
+        .crossings
+        .lock()
+        .unwrap()
+        .push((1, 0, b + 2 * S + 30_000));
+    gate.crossings.lock().unwrap().push((2, 0, p + 9 * S));
+    backup
+        .crossings
+        .lock()
+        .unwrap()
+        .push((2, 0, b + 9 * S + 10_000));
+    let before = eventually("the gate's lap, and the backup's two passes", || {
+        let seat = seat_view(&registry, &event);
+        (seat.laps.len() == 1 && seat.other_timers.first().is_some_and(|t| t.laps.len() == 1))
+            .then_some(seat)
+    })
+    .await;
+    assert_eq!(before.laps[0].micros, 7 * S as i64);
+
+    // The gate loses power. The backup hears the rest of the race.
+    *gate.off.lock().unwrap() = true;
+    backup.crossings.lock().unwrap().push((3, 0, b + 15 * S));
+    backup
+        .crossings
+        .lock()
+        .unwrap()
+        .push((4, 0, b + 22 * S + 500_000));
+    eventually("the gate to be seen as gone", || {
+        (!status_of(&registry, &gate_id).connected).then_some(())
+    })
+    .await;
+    // Not at once: a link that blips is not a failure.
+    assert!(lap_timer_switches(&registry, &event).is_empty());
+    let dropped = Instant::now();
+    eventually("Grid to hand the race to the backup", || {
+        // Looking at the event is what lets time's facts be logged.
+        seat_view(&registry, &event);
+        (!lap_timer_switches(&registry, &event).is_empty()).then_some(())
+    })
+    .await;
+    assert!(
+        dropped.elapsed() >= Duration::from_millis(2_500),
+        "{:?}",
+        dropped.elapsed()
+    );
+    assert_eq!(
+        lap_timer_switches(&registry, &event),
+        vec![(backup_id.clone(), true)]
+    );
+
+    // The whole race is the backup's now, from lap 1, on the backup's own clock: its
+    // lap 1 is 6.98 s, not the gate's 7 s, and nothing is joined part-way.
+    let seat = eventually("the backup's three laps", || {
+        let seat = seat_view(&registry, &event);
+        (seat.laps.len() == 3).then_some(seat)
+    })
+    .await;
+    let micros: Vec<i64> = seat.laps.iter().map(|lap| lap.micros).collect();
+    assert_eq!(micros, vec![6_980_000, 5_990_000, 7_500_000]);
+    let race = with_event(&registry, &event, |session| {
+        Ok(EventView::build(session.state(), session.now)
+            .races
+            .remove(0))
+    })
+    .unwrap();
+    let timing = race.timing.unwrap();
+    assert_eq!(timing.lap_timer, backup_id);
+    assert!(timing.lap_timer_auto);
+    // The gate's own reading is kept to look at: its one lap.
+    assert_eq!(seat.other_timers[0].timer, gate_id);
+    assert_eq!(seat.other_timers[0].laps.len(), 1);
+    // The gate missed two of the four passes.
+    let heard: Vec<(u32, u32)> = timing.heard.iter().map(|h| (h.heard, h.passes)).collect();
+    assert_eq!(heard, vec![(2, 4), (4, 4)]);
+
+    // The marshal can switch back, and Grid then leaves the race alone though the gate
+    // is still away.
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::Record(Box::new(Event::LapTimerSet {
+            race: RaceId("heat#1".into()),
+            timer: gate_id.clone(),
+            auto: false,
+        }))])
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let back = seat_view(&registry, &event);
+    assert_eq!(back.laps.len(), 1);
+    assert_eq!(back.missed.len(), 2);
+    assert_eq!(lap_timer_switches(&registry, &event).len(), 2);
+    links.abort();
+}
+
+#[tokio::test]
+async fn a_primary_whose_link_only_blips_keeps_the_race() {
+    let (registry, event, (gate, gate_id), (_backup, _), links) =
+        race_on_a_gate_and_a_backup().await;
+    let connections = *gate.connections.lock().unwrap();
+    *gate.hang_up.lock().unwrap() = true;
+    eventually("the gate to connect again", || {
+        (*gate.connections.lock().unwrap() > connections
+            && status_of(&registry, &gate_id).connected)
+            .then_some(())
+    })
+    .await;
+    // Well past the three seconds a real failure is given.
+    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    seat_view(&registry, &event);
+    assert!(lap_timer_switches(&registry, &event).is_empty());
+    let logged = events(&registry, &event);
+    assert!(
+        logged
+            .iter()
+            .any(|e| matches!(e, Event::AdapterDisconnected { adapter } if adapter == &gate_id)),
+        "the blip was logged"
+    );
     links.abort();
 }
 

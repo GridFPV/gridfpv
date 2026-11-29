@@ -6,7 +6,6 @@ import type {
   DiscardReason,
   LapSplitsView,
   LapView,
-  LogRef,
   PhaseView,
   PilotId,
   RaceSeatView,
@@ -27,7 +26,6 @@ import {
   speedUnitOf,
   splitsInTheAir,
   splitsOfLap,
-  standInFor,
   trapStretch,
   type SpeedCell,
   type SplitCell
@@ -87,7 +85,10 @@ export interface SeatRow {
   /** A callsign, or where the pilot will come from. */
   who: string;
   pilot?: PilotId;
-  /** Place in the race so far, 1 first. */
+  /**
+   * Place in the race, 1 first. While the race is running this is the place on the track
+   * when the Director gives one (see {@link livePlace}).
+   */
   place?: number;
   /** Counted laps, in order. Marked restarts are left out. */
   laps: LapView[];
@@ -103,13 +104,6 @@ export interface SeatRow {
    * to it while the race is flown. `pilot` and `who` are then whoever has it now.
    */
   open: boolean;
-  /**
-   * The laps an alternate timer stood in for (the primary missed the pass): the crossing
-   * that ended each, and that timer's name. Left out when there are none.
-   */
-  standIns?: ReadonlyMap<LogRef, string>;
-  /** The alternate timer that alone heard the hole shot, by name. */
-  holeShotStandIn?: string;
   /** The seat's split and speeds, in a race with split gates or traps that has some. */
   timing?: SeatTiming;
 }
@@ -167,27 +161,44 @@ export function lapInTheAir(
   return holder !== undefined && air.pilot !== holder ? undefined : air;
 }
 
-/** What only a race with more than one timer adds to a seat row. Empty for any other. */
+/** A seat's split and speeds, as a key to spread into its row only when there are some. */
 function timingOfSeat(
   race: RaceView,
   seat: RaceSeatView,
   laps: readonly LapView[],
-  names: Names,
-  holeShot: boolean,
   holder?: PilotId
-): Pick<SeatRow, 'standIns' | 'holeShotStandIn' | 'timing'> {
-  const standIns = new Map<LogRef, string>();
-  for (const lap of laps) {
-    const adapter = standInFor(seat, lap.crossing);
-    if (adapter !== undefined) standIns.set(lap.crossing, names.timer(adapter));
-  }
-  const first = holeShot && seat.hole_shot ? standInFor(seat, seat.hole_shot.crossing) : undefined;
+): Pick<SeatRow, 'timing'> {
   const timing = seatTiming(race, seat, laps, holder);
-  return {
-    ...(standIns.size > 0 ? { standIns } : {}),
-    ...(first === undefined ? {} : { holeShotStandIn: names.timer(first) }),
-    ...(timing === undefined ? {} : { timing })
-  };
+  return timing === undefined ? {} : { timing };
+}
+
+/**
+ * A seat's place to show for a race: the one shared answer, used wherever a race's order is
+ * shown. While the race is **running**, the place on the track when the Director gives one
+ * (who has passed the most gates), else the place in the race so far. Once the race is
+ * stopped or saved, always the scored place: nothing is scored on the track position.
+ */
+export function livePlace(
+  race: Pick<RaceView, 'state'>,
+  seat: Pick<RaceSeatView, 'finish' | 'track_position'>
+): number | undefined {
+  const place = race.state === 'Running' ? (seat.track_position ?? seat.finish) : seat.finish;
+  return place ?? undefined;
+}
+
+/**
+ * What to say when a race's laps are not counted from its primary: "Laps are counted from
+ * Backup." With the primary's name in front when Grid switched by itself because the
+ * primary dropped out. `undefined` when the laps are the primary's, as they nearly always are.
+ */
+export function lapTimerNotice(
+  race: Pick<RaceView, 'timing'> | undefined,
+  names: Pick<Names, 'timer'>
+): string | undefined {
+  const timing = race?.timing;
+  if (!timing || timing.lap_timer === timing.primary) return undefined;
+  const counted = `Laps are counted from ${names.timer(timing.lap_timer)}.`;
+  return timing.lap_timer_auto ? `${names.timer(timing.primary)} dropped out. ${counted}` : counted;
 }
 
 /** The rows for a race in progress: one per seat of its lineup, with the laps so far. */
@@ -214,8 +225,7 @@ export function raceSeatRows(race: RaceView, names: Names): SeatRow[] {
         falseStart: false,
         out: false,
         open: true,
-        // The seat's hole shot was before this pilot took it, so it is not theirs to mark.
-        ...timingOfSeat(race, seat, counted, names, false, stint.pilot)
+        ...timingOfSeat(race, seat, counted, stint.pilot)
       };
     }
     const laps = counted;
@@ -229,7 +239,7 @@ export function raceSeatRows(race: RaceView, names: Names): SeatRow[] {
           ? names.seatWho('Open', seat.adapter, seat.seat, index)
           : names.pilot(seat.pilot),
       pilot: seat.pilot,
-      place: seat.finish,
+      place: livePlace(race, seat),
       laps,
       lastLapMicros: laps.at(-1)?.micros,
       bestLapMicros: seat.best_lap_micros,
@@ -237,7 +247,7 @@ export function raceSeatRows(race: RaceView, names: Names): SeatRow[] {
       falseStart: seat.false_start,
       out: seat.out,
       open: seat.pilot === undefined,
-      ...timingOfSeat(race, seat, laps, names, true)
+      ...timingOfSeat(race, seat, laps)
     };
   });
 }
@@ -366,8 +376,6 @@ export interface LapRow {
   micros: number;
   /** Whether it is the fastest lap of its pilot on its seat. */
   best: boolean;
-  /** The alternate timer that alone heard the pass that ended the lap, by name. */
-  standIn?: string;
   /** The lap's split times, in course order. Empty for a lap with none. */
   splits: SplitCell[];
   /** The lap's speeds, in the order the traps were set up. Empty for a lap with none. */
@@ -458,7 +466,6 @@ export function allLapRows(race: RaceView, names: Names): LapRow[] {
       const flown = laps.filter(counts);
       const fastest = Math.min(...flown.map((lap) => lap.micros));
       flown.forEach((lap, at) => {
-        const standIn = standInFor(seat, lap.crossing);
         rows.push({
           key: `${seatKey}/${lap.crossing}`,
           seatKey,
@@ -471,7 +478,6 @@ export function allLapRows(race: RaceView, names: Names): LapRow[] {
             pilot !== undefined &&
             lap.micros === fastest &&
             at === flown.findIndex((l) => l.micros === fastest),
-          ...(standIn === undefined ? {} : { standIn: names.timer(standIn) }),
           ...lapTiming(race, seat, lap.crossing)
         });
       });

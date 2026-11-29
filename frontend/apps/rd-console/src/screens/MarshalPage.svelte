@@ -38,13 +38,17 @@
   import {
     canRule,
     countedLaps,
+    countedTimer,
     defaultRace,
     lockedBy,
     otherRaces,
     PROTEST_OUTCOMES,
     protestStateLabel,
     raceName,
+    hitRateLine,
+    marshalTimerLabel,
     marshalTimers,
+    seatAsHeardBy,
     signalForSeat,
     todoList
   } from '../lib/marshal.js';
@@ -153,12 +157,23 @@
   }
   // ── Which timer's data ─────────────────────────────────────────────────────
   // A race with alternates can be looked at through any of its start/finish timers. It
-  // opens on the primary, and goes back to it when another race is opened.
+  // opens on the timer its laps are counted from, and goes back to it when another race
+  // is opened. Any other timer is for looking only: nothing it heard counts.
   const timersToPick = $derived(marshalTimers(race));
+  const counted = $derived(countedTimer(race));
   let pickedTimer = $state<string | undefined>(undefined);
   const shownTimer = $derived(
-    pickedTimer !== undefined && timersToPick.includes(pickedTimer) ? pickedTimer : undefined
+    timersToPick.length === 0
+      ? undefined
+      : pickedTimer !== undefined && timersToPick.includes(pickedTimer)
+        ? pickedTimer
+        : counted
   );
+  /** The timer being looked at, when it is not the one the laps are counted from. */
+  const lookingAt = $derived(
+    shownTimer !== undefined && shownTimer !== counted ? shownTimer : undefined
+  );
+  const hitRate = $derived(race ? hitRateLine(race, names) : '');
   $effect(() => {
     void raceId;
     pickedTimer = undefined;
@@ -350,26 +365,36 @@
           {#if race && race.seats.length > 0}
             <Card title="Seats" elevation="sm">
               {#if timersToPick.length > 0}
-                <div
-                  class="timer-pick"
-                  title="Whose signal the trace shows. The laps are the same: an alternate fills in what the primary missed."
-                >
+                <div class="timer-pick">
                   <Select
                     value={shownTimer ?? timersToPick[0]}
                     aria-label="Timer to look at"
+                    title="Laps count from one timer. Pick another to see what it heard."
                     onchange={(e: Event) =>
                       (pickedTimer = (e.currentTarget as HTMLSelectElement).value)}
                   >
-                    {#each timersToPick as timer, at (timer)}
-                      <option value={timer}
-                        >{names.timer(timer)} ({at === 0
-                          ? 'Primary'
-                          : at === 1
-                            ? 'Alternate'
-                            : `Alternate ${at}`})</option
-                      >
+                    {#each timersToPick as timer (timer)}
+                      <option value={timer}>{marshalTimerLabel(race, names, timer)}</option>
                     {/each}
                   </Select>
+                  {#if lookingAt !== undefined && !race.locked}
+                    {@const timer = lookingAt}
+                    <Button
+                      size="sm"
+                      disabled={busy}
+                      title="Count the whole race from this timer. You can switch back."
+                      onclick={() => act({ Record: { LapTimerSet: { race: race.race, timer } } })}
+                      >Count from {names.timer(timer)}</Button
+                    >
+                  {/if}
+                  {#if hitRate}
+                    <span
+                      class="reason"
+                      data-testid="hit-rate"
+                      title="Passes each timer heard, out of every pass any of them heard."
+                      >{hitRate}</span
+                    >
+                  {/if}
                 </div>
               {/if}
               <ul class="seat-picks" aria-label="Seat to marshal">
@@ -449,6 +474,13 @@
                 </span>
               </div>
               {#if race.note}<p class="race-note">Note: {race.note}</p>{/if}
+              {#if race.timing?.lap_timer_auto}
+                <div data-testid="lap-timer-auto">
+                  <Banner tone="warn" title="{names.timer(race.timing.primary)} dropped out">
+                    Laps are counted from {names.timer(race.timing.lap_timer)}.
+                  </Banner>
+                </div>
+              {/if}
               {#if race.locked || race.state !== 'Saved'}
                 <p class="muted" data-testid="review-status">
                   {#if race.locked}
@@ -500,7 +532,7 @@
               {#each shownSeat ? [shownSeat] : [] as { seat, index } (`${race.race}/${seatKey(seat)}`)}
                 <MarshalSeat
                   {race}
-                  {seat}
+                  seat={lookingAt === undefined ? seat : seatAsHeardBy(seat, lookingAt)}
                   {index}
                   {names}
                   signal={signalForSeat(signal?.seats, seat, shownTimer)}
@@ -509,7 +541,8 @@
                   heardBy={shownTimer !== undefined && shownTimer !== seat.adapter
                     ? shownTimer
                     : undefined}
-                  {editable}
+                  lookOnly={lookingAt !== undefined}
+                  editable={editable && lookingAt === undefined}
                   {busy}
                   {act}
                   playhead={showVideo && race.video && videoUrl ? playhead : undefined}
@@ -642,6 +675,9 @@
 <style>
   .timer-pick {
     padding: 0 var(--gf-space-2) var(--gf-space-2);
+    display: grid;
+    gap: var(--gf-space-2);
+    justify-items: start;
   }
   .filter {
     display: grid;

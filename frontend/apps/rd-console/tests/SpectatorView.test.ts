@@ -1171,6 +1171,22 @@ describe('SpectatorView: split times and speeds', () => {
       expect(table.querySelector('[data-top-speed]')).toBeNull();
     });
 
+    it('orders a running race by who leads on the track, and a saved race by its result', async () => {
+      const seats = [ace({ track_position: 2 }), bee({ track_position: 1 })];
+      await openTimed(racing(timedRace('Running', 'Kmh', { seats })));
+      expect(rowsOf(screen.getByRole('table', { name: 'Pilots in this race' })).slice(1)).toEqual([
+        '1st | Bee | 1 | 9.000 | 9.000',
+        '2nd | Ace | 2 | 8.000 | 8.000'
+      ]);
+      cleanup();
+      await openTimed(flownDay(timedRace('Saved', 'Kmh', { stopped_at: 30 * S, seats })));
+      const table = await screen.findByRole('table', { name: 'Pilots in this race' });
+      expect(rowsOf(table).slice(1)).toEqual([
+        '1st | Ace | 2 | 8.000 | 8.000',
+        '2nd | Bee | 1 | 9.000 | 9.000'
+      ]);
+    });
+
     it('still names them for the race just flown', async () => {
       await openTimed(flownDay(timedRace('Saved', 'Kmh', { stopped_at: 30 * S })));
       expect(screen.getByTestId('race-word')).not.toHaveTextContent('Up next');

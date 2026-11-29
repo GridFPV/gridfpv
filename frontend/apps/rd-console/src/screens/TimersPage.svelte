@@ -46,6 +46,7 @@
   } from '@gridfpv/types';
   import Page from '../Page.svelte';
   import ConfirmButton from '../lib/ConfirmButton.svelte';
+  import ClockMark from './ClockMark.svelte';
   import PartSelect from './PartSelect.svelte';
   import TimingCard from './TimingCard.svelte';
   import { emptyProfile, followTrouble, profileInUse, setRole } from '../lib/timing.js';
@@ -346,6 +347,7 @@
                 <div class="main">
                   <div class="headline">
                     <span class="name">{view.timer.name}</span>
+                    <ClockMark parts={timing?.event} timer={view.timer.id} {status} />
                     {#if status.connected}
                       <StatusPill status="Connected" label="Connected" size="sm" />
                     {:else}

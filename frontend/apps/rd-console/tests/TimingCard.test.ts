@@ -10,7 +10,8 @@ import type {
   TimerView,
   TimingProfile,
   TimingProfileRequest,
-  TimingProfiles
+  TimingProfiles,
+  TimingView
 } from '@gridfpv/types';
 import TimersPage from '../src/screens/TimersPage.svelte';
 import { timerView } from './competition.js';
@@ -633,5 +634,94 @@ describe('the Timing card', () => {
     // Same field, same half-typed text.
     expect(screen.getByLabelText('Name of split gate 1')).toBe(name);
     expect(name.value).toBe('Back str');
+  });
+});
+
+describe('the clock warnings', () => {
+  const WARNED = 'Clock only known to within 8 ms. Split times and speeds may be off.';
+  const clocked = (view: TimerView, clock_error_micros?: number): TimerView => ({
+    ...view,
+    status: { ...view.status, clock_error_micros }
+  });
+  const GOOD = [clocked(NH, 200), clocked(B1, 200), clocked(B2, 200), clocked(B3, 200)];
+  const warnings = () => card().queryByRole('list', { name: 'Clock warnings' });
+
+  it('the Timing card names the timers of the profile in use whose clock is in doubt', async () => {
+    const timers = [clocked(NH, 200), clocked(B1), clocked(B2, 8_000), clocked(B3, 5_000)];
+    const { seams } = director(withField(), timers);
+    render(TimersPage, { session: makeTestSession(seams).session });
+    await part('NuclearHazard');
+    const items = within(warnings()!).getAllByRole('listitem');
+    expect(items.map((item) => item.textContent?.replace(/\s+/g, ' ').trim())).toEqual([
+      'Backup ⚠',
+      'Far end ⚠'
+    ]);
+    expect(within(items[0]).getByTestId('clock-warning')).toHaveAttribute(
+      'title',
+      'Clock not measured yet.'
+    );
+    expect(within(items[1]).getByTestId('clock-warning')).toHaveAttribute('title', WARNED);
+    for (const view of timers) {
+      expect(screen.getByTestId('timing-card')).not.toHaveTextContent(view.timer.id);
+    }
+  });
+
+  it('the Timing card says nothing when every clock is good, or the profile has one timer', async () => {
+    const { seams } = director(withField(), GOOD);
+    const { unmount } = render(TimersPage, { session: makeTestSession(seams).session });
+    await part('NuclearHazard');
+    expect(warnings()).toBeNull();
+    expect(screen.queryByTestId('clock-warning')).toBeNull();
+    unmount();
+
+    const alone: TimingProfile = { ...FIELD, alternates: [], splits: [], traps: [] };
+    const one = director({ active: alone.id, profiles: [alone] }, [clocked(NH), clocked(B1)]);
+    render(TimersPage, { session: makeTestSession(one.seams).session });
+    await part('NuclearHazard');
+    expect(warnings()).toBeNull();
+    expect(screen.queryByTestId('clock-warning')).toBeNull();
+  });
+
+  it('a timer’s row is marked when the open event times with it and another timer', async () => {
+    const timers = [clocked(NH), clocked(B1, 8_000), clocked(B2), clocked(B3, 200)];
+    const start: TimingView = {
+      profiles: [],
+      event: {
+        primary: NH.timer.id,
+        alternates: [B1.timer.id],
+        splits: [{ name: 'Tree', timers: [B3.timer.id] }],
+        traps: [],
+        speed_unit: 'Kmh'
+      }
+    };
+    const { seams } = director(start, timers);
+    render(TimersPage, { session: makeTestSession(seams).session });
+    const mark = async (name: string) => within(await row(name)).queryByTestId('clock-warning');
+    await waitFor(async () => expect(await mark('NuclearHazard')).not.toBeNull());
+    expect(await mark('NuclearHazard')).toHaveAttribute('title', 'Clock not measured yet.');
+    expect(await mark('Backup')).toHaveAttribute('title', WARNED);
+    // Far end is not in the event's timing; Tree gate's clock is good.
+    expect(await mark('Far end')).toBeNull();
+    expect(await mark('Tree gate')).toBeNull();
+  });
+
+  it('a timer’s row is not marked with no event open, or when the event times with it alone', async () => {
+    const timers = [clocked(NH), clocked(B1)];
+    const none = director({ profiles: [] }, timers);
+    const { unmount } = render(TimersPage, { session: makeTestSession(none.seams).session });
+    await row('NuclearHazard');
+    await waitFor(() => expect(none.seams.getTimingImpl).toHaveBeenCalled());
+    expect(screen.queryByTestId('clock-warning')).toBeNull();
+    unmount();
+
+    const start: TimingView = {
+      profiles: [],
+      event: { primary: NH.timer.id, alternates: [], splits: [], traps: [], speed_unit: 'Kmh' }
+    };
+    const alone = director(start, timers);
+    render(TimersPage, { session: makeTestSession(alone.seams).session });
+    await row('NuclearHazard');
+    await waitFor(() => expect(alone.seams.getTimingImpl).toHaveBeenCalled());
+    expect(screen.queryByTestId('clock-warning')).toBeNull();
   });
 });

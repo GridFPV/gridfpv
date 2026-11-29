@@ -591,7 +591,7 @@ describe('one race in full, with split gates and speed traps', () => {
   it('does not need the alternates: a visitor’s race, which names none, reads the same', () => {
     const visitors = timed({
       timing: timing('Kmh', { alternates: [] }),
-      seats: [ace({ alternates: [] }), bee({ alternates: [] })]
+      seats: [ace({ missed: [], other_timers: [] }), bee({ other_timers: [] })]
     });
     const strip = (rows: ReturnType<typeof raceDetail>) =>
       rows.map((row) => ({ name: row.name, topSpeeds: row.topSpeeds, lapList: row.lapList }));

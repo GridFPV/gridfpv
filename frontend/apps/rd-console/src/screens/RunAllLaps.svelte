@@ -14,7 +14,6 @@
   import type { PilotId, RaceView } from '@gridfpv/types';
   import type { Names } from '../lib/names.js';
   import { allLapRows, filterLapRows, lapColumns, type LapOrder } from '../lib/run.js';
-  import StandInMark from './StandInMark.svelte';
 
   let { race, names }: { race: RaceView; names: Names } = $props();
 
@@ -109,11 +108,7 @@
               <td>{row.seatName}</td>
               <td class:muted={row.pilot === undefined}>{row.who}</td>
               <td class="num">{row.number}</td>
-              <td class="num time"
-                >{formatMicros(row.micros)}{#if row.standIn}<StandInMark
-                    timer={row.standIn}
-                  />{/if}</td
-              >
+              <td class="num time">{formatMicros(row.micros)}</td>
               {#each columns.splits as column (column.gate)}
                 {@const cell = row.splits.find((split) => split.gate === column.gate)}
                 <td

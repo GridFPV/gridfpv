@@ -23,12 +23,13 @@
 //! A race may name other timers beside the one its lineup is on
 //! ([`gridfpv_events::RaceTiming`]). Nothing here knows what kind of timer any of them is.
 //!
-//! - An **alternate** is another timer at the start/finish. Its passes are put on the
-//!   primary's clock (through each timer's measured clock offset) and join the primary's
-//!   as crossings of the same seat. A crossing from an alternate that falls close to one
-//!   from a timer ranked above it is the same pass heard twice, and only the higher one
-//!   is used. One that stands alone is a pass the primary missed, and it counts like any
-//!   other. So a primary that goes quiet needs no switch: the alternate's passes carry on.
+//! - An **alternate** is another timer at the start/finish. It listens to the whole race
+//!   and its crossings are kept, but **a race's laps come from one timer**: the primary,
+//!   until an [`Event::LapTimerSet`] names an alternate. Then the whole race is read from
+//!   that alternate's own crossings, on its own clock, from the start. Two timers'
+//!   crossings are never mixed into one seat's laps. [`RaceLaps::compare`] sets the
+//!   timers side by side: how many passes each heard, and which ones the counted timer
+//!   missed.
 //! - A **split gate** is a timer somewhere else on the course. Its passes are never
 //!   crossings. [`RaceLaps::splits`] places them inside the laps.
 
@@ -40,8 +41,7 @@ use gridfpv_events::{
 };
 
 /// Two crossings from two timers at the same gate, closer together than this, are one
-/// pass heard twice. A race's minimum lap widens it: nothing closer than that could be
-/// two laps anyway.
+/// pass heard twice. Only [`RaceLaps::compare`] asks: it never changes a lap.
 pub const SAME_PASS_MICROS: i64 = 1_000_000;
 
 /// The fastest speed a trap gives: 500 km/h, in millimetres a second. Anything above it
@@ -142,32 +142,38 @@ pub struct SeatLaps {
     pub intervals: Vec<Lap>,
     /// Crossings that were removed or filtered, in time order.
     pub uncounted: Vec<UncountedCrossing>,
-    /// Every crossing an alternate timer gave, in time order, and what became of it.
-    /// Empty for a race with no alternates.
-    pub alternates: Vec<AlternateCrossing>,
+    /// The alternate timer these laps were read from. `None` for the timer the seat is on.
+    pub timer: Option<AdapterId>,
 }
 
-/// A crossing that came from an alternate timer, with its time on the primary's clock.
+/// One seat's passes as each timer at the start/finish heard them ([`RaceLaps::compare`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Compared {
+    /// How many passes there were, as far as any timer can say: the crossings that count,
+    /// and the ones in `missed`.
+    pub passes: u32,
+    /// How many of those each timer heard: the primary first, then the alternates.
+    pub heard: Vec<TimerHits>,
+    /// Passes another timer counted that the counted timer has no crossing for, in time
+    /// order. A person may put one in as a lap.
+    pub missed: Vec<MissedPass>,
+}
+
+/// How many of a seat's passes one timer heard.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlternateCrossing {
-    pub crossing: LogRef,
-    pub at: SourceTime,
-    /// The alternate that heard it.
-    pub adapter: AdapterId,
-    pub used: AlternateUse,
+pub struct TimerHits {
+    pub timer: AdapterId,
+    pub heard: u32,
 }
 
-/// What became of an alternate's crossing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AlternateUse {
-    /// No timer ranked above it heard this pass, so it stands in: it is the hole shot or
-    /// ends a lap.
-    Counted,
-    /// A timer ranked above it heard the same pass. That one is used.
-    Seconded,
-    /// It stood alone but does not count: removed or filtered, and listed in
-    /// [`SeatLaps::uncounted`].
-    Uncounted,
+/// A pass the counted timer has no crossing for, and the timer that heard it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedPass {
+    /// The other timer's crossing.
+    pub crossing: LogRef,
+    /// When, on the clock of the timer the seat is on.
+    pub at: SourceTime,
+    pub timer: AdapterId,
 }
 
 /// The split passes that fall inside one lap, and the speeds worked out from them.
@@ -266,10 +272,6 @@ struct Crossing {
     adapter: AdapterId,
     seat: SeatRef,
     at: SourceTime,
-    /// When the timer heard it (or a person put it in), before any ruling moved it. Two
-    /// timers' crossings are matched as one pass by this: moving a crossing must not
-    /// turn the alternate's echo of it into a pass of its own.
-    heard_at: SourceTime,
     removed: Option<Option<RemovalReason>>,
     restart: bool,
     /// A person put this crossing in, or ruled that it counts. The lap filters are for
@@ -280,17 +282,12 @@ struct Crossing {
     /// A person put this crossing in. Its time was picked on the race's own clock, however
     /// long after the race that was: see [`RaceLaps::seat`].
     inserted: bool,
-    /// The alternate timer that heard it, and its rank among the alternates (1 is the
-    /// first choice). `None` for the primary's own crossing and for one put in by hand.
-    /// `adapter`, `seat` and `at` are always the primary's: its seat, on its clock.
-    via: Option<(AdapterId, u32)>,
-}
-
-impl Crossing {
-    /// Where the timer that heard it ranks: 0 for the primary and for a person.
-    fn rank(&self) -> u32 {
-        self.via.as_ref().map_or(0, |(_, rank)| *rank)
-    }
+    /// The alternate timer this crossing belongs to: the one that heard it, or, for one a
+    /// person put in, the one the race's laps were counted from at the time. `None` for
+    /// the seat's own timer. `adapter` and `seat` are always the lineup's. `at` is on the
+    /// alternate's own clock, also for a crossing a person put in or moved: the time they
+    /// picked on the page is moved back onto it ([`RaceLaps::off_shown_clock`]).
+    via: Option<AdapterId>,
 }
 
 /// One pass at a split gate, as the fold tracks it.
@@ -313,7 +310,7 @@ enum Role {
     /// A crossing of the seat it names, on its own timer.
     Own,
     /// A crossing from an alternate, for this seat of the lineup.
-    Alternate { seat: SeatRef, rank: u32 },
+    Alternate { seat: SeatRef },
     /// A pass at a split gate, for this seat of the lineup.
     Split { seat: SeatRef, gate: u32, rank: u32 },
     /// Nothing: a seat the race does not use, or a gate nobody asked about.
@@ -343,6 +340,15 @@ pub struct RaceLaps {
     last_offsets: BTreeMap<AdapterId, (i64, u32)>,
     /// Passes at split gates.
     split_passes: BTreeMap<LogRef, SplitPass>,
+    /// The alternate each race's laps are counted from, for the races switched to one.
+    lap_timers: BTreeMap<RaceId, AdapterId>,
+    /// The races whose lap timer was ever set, by a person or by Grid.
+    lap_timer_set: BTreeSet<RaceId>,
+    /// The races whose lap timer is where Grid itself last put it.
+    lap_timer_auto: BTreeSet<RaceId>,
+    /// Each race's start on the clocks of its timers, and the run of the clock it is on
+    /// ([`RaceLaps::note_start`]).
+    starts: BTreeMap<(RaceId, AdapterId), (SourceTime, u32)>,
 }
 
 impl RaceLaps {
@@ -392,20 +398,32 @@ impl RaceLaps {
                 seat,
                 at,
             } => {
+                // It belongs to the reading the marshal was looking at: the timer the
+                // laps were counted from when it was put in.
+                let via = self
+                    .lap_timers
+                    .get(race)
+                    .filter(|_| self.timing.get(race).is_some_and(|t| &t.primary == adapter))
+                    .cloned();
+                // The marshal picked the time on the clock the page shows. An alternate's
+                // crossings are kept on the alternate's own clock.
+                let at = match &via {
+                    Some(via) => self.off_shown_clock(race, adapter, via, *at),
+                    None => *at,
+                };
                 self.crossings.insert(
                     LogRef(offset),
                     Crossing {
                         race: race.clone(),
                         adapter: adapter.clone(),
                         seat: seat.clone(),
-                        at: *at,
-                        heard_at: *at,
+                        at,
                         removed: None,
                         restart: false,
                         by_hand: true,
                         clock_run: self.clock_run(adapter),
                         inserted: true,
-                        via: None,
+                        via,
                     },
                 );
             }
@@ -442,8 +460,16 @@ impl RaceLaps {
                 }
             }
             Event::LapAdjusted { race, crossing, at } => {
-                if let Some(found) = self.target(race, crossing) {
-                    found.at = *at;
+                let on_own_clock = self
+                    .crossings
+                    .get(crossing)
+                    .filter(|found| &found.race == race)
+                    .map(|found| match &found.via {
+                        Some(via) => self.off_shown_clock(race, &found.adapter, via, *at),
+                        None => *at,
+                    });
+                if let (Some(at), Some(found)) = (on_own_clock, self.target(race, crossing)) {
+                    found.at = at;
                 }
             }
             Event::RestartMarked { race, crossing } => {
@@ -454,6 +480,24 @@ impl RaceLaps {
             Event::RestartUnmarked { race, crossing } => {
                 if let Some(found) = self.target(race, crossing) {
                     found.restart = false;
+                }
+            }
+            Event::LapTimerSet { race, timer, auto } => {
+                let Some(timing) = self.timing.get(race) else {
+                    return;
+                };
+                if timer == &timing.primary {
+                    self.lap_timers.remove(race);
+                } else if timing.alternates.iter().any(|a| &a.adapter == timer) {
+                    self.lap_timers.insert(race.clone(), timer.clone());
+                } else {
+                    return;
+                }
+                self.lap_timer_set.insert(race.clone());
+                if *auto {
+                    self.lap_timer_auto.insert(race.clone());
+                } else {
+                    self.lap_timer_auto.remove(race);
                 }
             }
             _ => {}
@@ -471,7 +515,6 @@ impl RaceLaps {
                         adapter: pass.adapter.clone(),
                         seat: pass.seat.clone(),
                         at: pass.at,
-                        heard_at: pass.at,
                         removed: None,
                         restart: false,
                         by_hand: false,
@@ -481,30 +524,24 @@ impl RaceLaps {
                     },
                 );
             }
-            Role::Alternate { seat, rank } => {
+            Role::Alternate { seat } => {
                 let Some(primary) = self.timing.get(race).map(|t| t.primary.clone()) else {
                     return;
                 };
-                // A pass that cannot be put on the primary's clock cannot be compared
-                // with the primary's, so it is left out.
-                let Some((at, clock_run)) = self.on_clock_of(&primary, &pass.adapter, pass.at)
-                else {
-                    return;
-                };
+                // Kept as the alternate heard it, on the alternate's own clock.
                 self.crossings.insert(
                     LogRef(offset),
                     Crossing {
                         race: race.clone(),
                         adapter: primary,
                         seat,
-                        at,
-                        heard_at: at,
+                        at: pass.at,
                         removed: None,
                         restart: false,
                         by_hand: false,
-                        clock_run,
+                        clock_run: self.clock_run(&pass.adapter),
                         inserted: false,
-                        via: Some((pass.adapter.clone(), rank)),
+                        via: Some(pass.adapter.clone()),
                     },
                 );
             }
@@ -546,16 +583,13 @@ impl RaceLaps {
         let mine = |source: &gridfpv_events::TimingSource| {
             source.adapter == pass.adapter && source.gate == pass.gate
         };
-        for (index, source) in timing.alternates.iter().enumerate() {
+        for source in &timing.alternates {
             if mine(source) {
                 // A seat of the alternate that stands for no seat of the primary may be
                 // a seat of the lineup in its own right (a heat can mix timers), so its
                 // pass is kept as that seat's own.
                 return match source.lineup_seat(&pass.seat) {
-                    Some(seat) => Role::Alternate {
-                        seat: seat.clone(),
-                        rank: index as u32 + 1,
-                    },
+                    Some(seat) => Role::Alternate { seat: seat.clone() },
                     None => own(),
                 };
             }
@@ -634,7 +668,36 @@ impl RaceLaps {
             .collect()
     }
 
-    /// One seat's laps in one race, read under the given lap filters.
+    /// Note a race's start on one timer's clock, and the run of that clock it is on. The
+    /// first one given for a race and timer stands: laps must not shift under a later,
+    /// slightly different measurement. An alternate's crossings are laid on the primary's
+    /// clock by the two starts.
+    pub fn note_start(&mut self, race: &RaceId, adapter: &AdapterId, at: SourceTime, run: u32) {
+        self.starts
+            .entry((race.clone(), adapter.clone()))
+            .or_insert((at, run));
+    }
+
+    /// The alternate a race's laps are counted from. `None` for the primary, and for a
+    /// race with no other timers.
+    pub fn lap_timer(&self, race: &RaceId) -> Option<&AdapterId> {
+        self.lap_timers.get(race)
+    }
+
+    /// Whether a race's lap timer was ever set, by a person or by Grid.
+    pub fn lap_timer_was_set(&self, race: &RaceId) -> bool {
+        self.lap_timer_set.contains(race)
+    }
+
+    /// Whether Grid itself put a race's lap timer where it is now (the primary went away).
+    pub fn lap_timer_is_auto(&self, race: &RaceId) -> bool {
+        self.lap_timer_auto.contains(race)
+    }
+
+    /// One seat's laps in one race, read under the given lap filters, from the timer the
+    /// race's laps are counted from.
+    ///
+    /// `filters` are for the timer the seat is on: the start is on its clock.
     pub fn seat(
         &self,
         race: &RaceId,
@@ -642,11 +705,99 @@ impl RaceLaps {
         seat: &SeatRef,
         filters: LapFilters,
     ) -> SeatLaps {
+        let via = self.lap_timers.get(race).filter(|_| {
+            self.timing
+                .get(race)
+                .is_some_and(|timing| &timing.primary == adapter)
+        });
+        self.read_seat(race, adapter, seat, filters, via)
+    }
+
+    /// One seat's laps as one timer at the start/finish heard them: the timer the seat is
+    /// on, or one of the race's alternates. This is a look at that timer's data. Only
+    /// [`RaceLaps::seat`] says which laps count.
+    pub fn seat_heard_by(
+        &self,
+        race: &RaceId,
+        adapter: &AdapterId,
+        seat: &SeatRef,
+        filters: LapFilters,
+        timer: &AdapterId,
+    ) -> SeatLaps {
+        self.read_seat(
+            race,
+            adapter,
+            seat,
+            filters,
+            (timer != adapter).then_some(timer),
+        )
+    }
+
+    /// What moves an alternate's times onto the clock of the timer the seat is on: the
+    /// gap between the two timers' starts of the race. `None` when the start was not
+    /// placed on both clocks. A placed start never moves, so this is one fixed amount.
+    fn shift(&self, race: &RaceId, adapter: &AdapterId, via: &AdapterId) -> Option<i64> {
+        let (mine, _) = self.starts.get(&(race.clone(), adapter.clone()))?;
+        let (theirs, _) = self.starts.get(&(race.clone(), via.clone()))?;
+        Some(mine.micros - theirs.micros)
+    }
+
+    /// A time a person picked on the page, for a crossing in an alternate's reading, put
+    /// on the alternate's own clock. The page shows that reading moved by
+    /// [`RaceLaps::shift`], or as it is while there is no shift yet.
+    fn off_shown_clock(
+        &self,
+        race: &RaceId,
+        adapter: &AdapterId,
+        via: &AdapterId,
+        at: SourceTime,
+    ) -> SourceTime {
+        SourceTime {
+            micros: at.micros - self.shift(race, adapter, via).unwrap_or(0),
+        }
+    }
+
+    /// One seat's laps from one timer's crossings: the seat's own timer (`via` is `None`)
+    /// or an alternate.
+    ///
+    /// An alternate's laps are read on its own clock, against its own start of the race.
+    /// They are then shown moved by one fixed amount (the gap between the two timers'
+    /// starts), so they sit where the primary's would. The laps are the same whether or
+    /// not that gap is known: it only moves where they are shown. Where the alternate's
+    /// own start was never placed, there is no start to go by, and the first crossing is
+    /// the hole shot.
+    fn read_seat(
+        &self,
+        race: &RaceId,
+        adapter: &AdapterId,
+        seat: &SeatRef,
+        mut filters: LapFilters,
+        via: Option<&AdapterId>,
+    ) -> SeatLaps {
+        // An alternate is read against its own start of the race, on its own clock.
+        let mut shift = 0;
+        if let Some(via) = via {
+            shift = self.shift(race, adapter, via).unwrap_or(0);
+            match self.starts.get(&(race.clone(), via.clone())) {
+                Some((start, run)) => {
+                    filters.start_at = Some(SourceTime {
+                        micros: start.micros + shift,
+                    });
+                    filters.start_clock_run = *run;
+                }
+                None => filters.start_at = None,
+            }
+        }
+        let time = |c: &Crossing| SourceTime {
+            micros: c.at.micros + if c.via.is_some() { shift } else { 0 },
+        };
         // The seat's crossings in time order. Two at the same instant keep log order.
         let mut crossings: Vec<(&LogRef, &Crossing)> = self
             .crossings
             .iter()
-            .filter(|(_, c)| &c.race == race && &c.adapter == adapter && &c.seat == seat)
+            .filter(|(_, c)| {
+                &c.race == race && &c.adapter == adapter && &c.seat == seat && c.via.as_ref() == via
+            })
             .collect();
         // A lap put in by hand was timed on the race's clock: the marshal picked a moment of
         // the race. The timer may have started again since, and that says nothing about the
@@ -667,173 +818,214 @@ impl RaceLaps {
         };
         // Clock runs in order first: after a restart the timer's clock is back near zero,
         // and those crossings still came later.
-        crossings.sort_by_key(|(offset, c)| (run_of(c), c.at.micros, **offset));
+        crossings.sort_by_key(|(offset, c)| (run_of(c), time(c).micros, **offset));
 
-        // An alternate's crossing close to one from a timer ranked above it is the same
-        // pass heard twice, and adds nothing.
-        //
-        // - Heard under a second apart, it is the same pass whatever became of the other:
-        //   a pass the marshal took out is not put back by its echo. This goes by when
-        //   each was heard, so moving a crossing does not turn its echo into a lap.
-        // - A minimum lap widens that, because nothing closer than a minimum lap could be
-        //   two laps. But only against a crossing that really counts, where it is now. A
-        //   false trigger the filters or the marshal threw out must not take a real
-        //   pass, heard only by the alternate, down with it.
-        //
-        // "Really counts" is asked of the same reading the laps come from: the crossings
-        // kept so far are read, and each of the next timer's is weighed against that.
-        let window = filters
-            .min_lap_micros
-            .map_or(SAME_PASS_MICROS, |min| min.max(SAME_PASS_MICROS));
-        // One reading of a list of crossings, in time order: the laps, and which
-        // crossings counted (the hole shot, and the end of every lap and interval).
-        let read = |list: &[(&LogRef, &Crossing)]| -> (SeatLaps, BTreeSet<LogRef>) {
-            let mut out = SeatLaps::default();
-            let mut counted: BTreeSet<LogRef> = BTreeSet::new();
-            // The last crossing that counted: where the next lap starts, and which run of the
-            // timer's clock it is on.
-            let mut previous: Option<(Option<LogRef>, SourceTime, u32)> = None;
-            if let (FirstLap::FromTone, Some(tone)) = (filters.first_lap, filters.start_at) {
-                out.tone_at = Some(tone);
-                previous = Some((None, tone, filters.start_clock_run));
+        let mut out = SeatLaps {
+            timer: via.cloned(),
+            ..SeatLaps::default()
+        };
+        // The last crossing that counted: where the next lap starts, and which run of the
+        // timer's clock it is on.
+        let mut previous: Option<(Option<LogRef>, SourceTime, u32)> = None;
+        if let (FirstLap::FromTone, Some(tone)) = (filters.first_lap, filters.start_at) {
+            out.tone_at = Some(tone);
+            previous = Some((None, tone, filters.start_clock_run));
+        }
+        for (offset, crossing) in crossings {
+            let clock_run = run_of(crossing);
+            let at = time(crossing);
+            if let Some(reason) = crossing.removed {
+                out.uncounted.push(UncountedCrossing {
+                    crossing: *offset,
+                    at,
+                    why: Uncounted::Removed(reason),
+                });
+                continue;
             }
-            for (offset, crossing) in list.iter().copied() {
-                let clock_run = run_of(crossing);
-                if let Some(reason) = crossing.removed {
-                    out.uncounted.push(UncountedCrossing {
-                        crossing: *offset,
-                        at: crossing.at,
-                        why: Uncounted::Removed(reason),
-                    });
-                    continue;
-                }
-                // A marked restart, a lap put in by hand and a crossing ruled to count are a
-                // person's call. No filter leaves one out.
-                let ruled = crossing.restart || crossing.by_hand;
-                // The start only means something on the clock run it was placed on.
-                if !ruled
-                    && clock_run == filters.start_clock_run
-                    && filters.start_at.is_some_and(|start| {
-                        crossing.at.micros
-                            < start.micros + filters.ignore_before_micros.unwrap_or(0).max(0)
-                    })
-                {
-                    out.uncounted.push(UncountedCrossing {
-                        crossing: *offset,
-                        at: crossing.at,
-                        why: Uncounted::BeforeStart,
-                    });
-                    continue;
-                }
-                let Some((start, started_at, run)) = previous else {
-                    out.hole_shot = Some((*offset, crossing.at));
-                    counted.insert(*offset);
-                    previous = Some((Some(*offset), crossing.at, clock_run));
-                    continue;
-                };
-                if run != clock_run {
-                    // The timer restarted in between: the two times are on different clocks.
-                    out.intervals.push(Lap {
-                        start,
-                        end: *offset,
-                        started_at,
-                        ended_at: crossing.at,
-                        kind: LapKind::TimerRestarted,
-                    });
-                    counted.insert(*offset);
-                    previous = Some((Some(*offset), crossing.at, clock_run));
-                    continue;
-                }
-                let too_short = filters
-                    .min_lap_micros
-                    .is_some_and(|min| crossing.at.micros_since(started_at) < min);
-                if too_short && !ruled {
-                    out.uncounted.push(UncountedCrossing {
-                        crossing: *offset,
-                        at: crossing.at,
-                        why: Uncounted::UnderMinLap,
-                    });
-                    continue;
-                }
+            // A marked restart, a lap put in by hand and a crossing ruled to count are a
+            // person's call. No filter leaves one out.
+            let ruled = crossing.restart || crossing.by_hand;
+            // The start only means something on the clock run it was placed on.
+            if !ruled
+                && clock_run == filters.start_clock_run
+                && filters.start_at.is_some_and(|start| {
+                    at.micros < start.micros + filters.ignore_before_micros.unwrap_or(0).max(0)
+                })
+            {
+                out.uncounted.push(UncountedCrossing {
+                    crossing: *offset,
+                    at,
+                    why: Uncounted::BeforeStart,
+                });
+                continue;
+            }
+            let Some((start, started_at, run)) = previous else {
+                out.hole_shot = Some((*offset, at));
+                previous = Some((Some(*offset), at, clock_run));
+                continue;
+            };
+            if run != clock_run {
+                // The timer restarted in between: the two times are on different clocks.
                 out.intervals.push(Lap {
                     start,
                     end: *offset,
                     started_at,
-                    ended_at: crossing.at,
-                    kind: if crossing.restart {
-                        LapKind::Restart
-                    } else {
-                        LapKind::Lap
-                    },
+                    ended_at: at,
+                    kind: LapKind::TimerRestarted,
                 });
-                counted.insert(*offset);
-                previous = Some((Some(*offset), crossing.at, clock_run));
-            }
-            (out, counted)
-        };
-        // A crossing a person has ruled on or moved is theirs: it is never weighed.
-        let ruled = |c: &Crossing| c.by_hand || c.restart || c.at != c.heard_at;
-        let mut kept: Vec<(&LogRef, &Crossing)> = crossings
-            .iter()
-            .copied()
-            .filter(|(_, c)| c.via.is_none() || ruled(c))
-            .collect();
-        let mut seconded: BTreeSet<LogRef> = BTreeSet::new();
-        let highest = crossings.iter().map(|(_, c)| c.rank()).max().unwrap_or(0);
-        for rank in 1..=highest {
-            let mut counted = read(&kept).1;
-            for (offset, c) in crossings.iter().copied() {
-                if c.rank() != rank || ruled(c) {
-                    continue;
-                }
-                let echo = kept.iter().any(|(other_ref, other)| {
-                    other.rank() < rank
-                        && run_of(other) == run_of(c)
-                        && ((other.heard_at.micros - c.heard_at.micros).abs() < SAME_PASS_MICROS
-                            || (counted.contains(*other_ref)
-                                && (other.at.micros - c.at.micros).abs() < window))
-                });
-                if echo {
-                    seconded.insert(*offset);
-                    continue;
-                }
-                kept.push((offset, c));
-                kept.sort_by_key(|(offset, c)| (run_of(c), c.at.micros, **offset));
-                // One a person removed is kept to be listed as removed. It changes
-                // nothing about what counts.
-                if c.removed.is_none() {
-                    counted = read(&kept).1;
-                }
-            }
-        }
-        // An echo a person removed is listed as removed, so it can be seen and restored.
-        kept.extend(
-            crossings
-                .iter()
-                .copied()
-                .filter(|(offset, c)| seconded.contains(*offset) && c.removed.is_some()),
-        );
-        kept.sort_by_key(|(offset, c)| (run_of(c), c.at.micros, **offset));
-        let (mut out, _) = read(&kept);
-        for (offset, crossing) in &crossings {
-            let Some((adapter, _)) = &crossing.via else {
+                previous = Some((Some(*offset), at, clock_run));
                 continue;
-            };
-            let used = if out.uncounted.iter().any(|u| u.crossing == **offset) {
-                AlternateUse::Uncounted
-            } else if seconded.contains(offset) {
-                AlternateUse::Seconded
-            } else {
-                AlternateUse::Counted
-            };
-            out.alternates.push(AlternateCrossing {
-                crossing: **offset,
-                at: crossing.at,
-                adapter: adapter.clone(),
-                used,
+            }
+            let too_short = filters
+                .min_lap_micros
+                .is_some_and(|min| at.micros_since(started_at) < min);
+            if too_short && !ruled {
+                out.uncounted.push(UncountedCrossing {
+                    crossing: *offset,
+                    at,
+                    why: Uncounted::UnderMinLap,
+                });
+                continue;
+            }
+            out.intervals.push(Lap {
+                start,
+                end: *offset,
+                started_at,
+                ended_at: at,
+                kind: if crossing.restart {
+                    LapKind::Restart
+                } else {
+                    LapKind::Lap
+                },
             });
+            previous = Some((Some(*offset), at, clock_run));
         }
         out
+    }
+
+    /// One seat's passes as each timer at the start/finish heard them. `None` for a race
+    /// with no alternates, and for a seat that is not on the race's primary.
+    ///
+    /// A **pass** is a crossing that counts in the reading the laps come from, or one
+    /// another timer counted with no crossing of the counted timer within
+    /// [`SAME_PASS_MICROS`] of it, or within the minimum lap when that is shorter (a pass
+    /// the counted timer **missed**). A timer **heard**
+    /// a pass when it has a crossing of its own that close to it. Nothing here changes a
+    /// lap: it is for the marshal to look at.
+    ///
+    /// A timer whose clock cannot be laid beside the primary's for this race, or that
+    /// started again part-way, is left out: its times cannot be compared. When that is
+    /// the counted timer itself there is nothing to compare against, and this is `None`.
+    pub fn compare(
+        &self,
+        race: &RaceId,
+        adapter: &AdapterId,
+        seat: &SeatRef,
+        filters: LapFilters,
+    ) -> Option<Compared> {
+        let timing = self.timing.get(race)?;
+        if &timing.primary != adapter || timing.alternates.is_empty() {
+            return None;
+        }
+        // What one timer heard: every crossing it made itself, and the ones that count.
+        struct Heard {
+            timer: AdapterId,
+            counted: Vec<(LogRef, SourceTime)>,
+            all: Vec<i64>,
+        }
+        let mut timers: Vec<&AdapterId> = vec![adapter];
+        for source in &timing.alternates {
+            if !timers.contains(&&source.adapter) {
+                timers.push(&source.adapter);
+            }
+        }
+        let counted_by = self.lap_timers.get(race).unwrap_or(adapter);
+        let mut heard: Vec<Heard> = Vec::new();
+        for timer in timers {
+            if timer != adapter && self.shift(race, adapter, timer).is_none() {
+                continue;
+            }
+            let laps = self.seat_heard_by(race, adapter, seat, filters, timer);
+            if laps
+                .intervals
+                .iter()
+                .any(|lap| lap.kind == LapKind::TimerRestarted)
+            {
+                continue;
+            }
+            let own = |crossing: &LogRef| self.crossings.get(crossing).is_some_and(|c| !c.inserted);
+            let counted: Vec<(LogRef, SourceTime)> = laps
+                .hole_shot
+                .into_iter()
+                .chain(laps.intervals.iter().map(|lap| (lap.end, lap.ended_at)))
+                .collect();
+            let all = counted
+                .iter()
+                .copied()
+                .chain(laps.uncounted.iter().map(|u| (u.crossing, u.at)))
+                .filter(|(crossing, _)| own(crossing))
+                .map(|(_, at)| at.micros)
+                .collect();
+            heard.push(Heard {
+                timer: timer.clone(),
+                counted,
+                all,
+            });
+        }
+        // Nothing closer than a minimum lap is two passes, so a shorter one narrows it.
+        let window = filters
+            .min_lap_micros
+            .filter(|min| *min > 0)
+            .map_or(SAME_PASS_MICROS, |min| min.min(SAME_PASS_MICROS));
+        let near = |a: i64, b: i64| (a - b).abs() < window;
+        let counting = heard.iter().find(|h| &h.timer == counted_by)?;
+        // Every crossing in the counted reading, whoever made it: a pass the marshal put
+        // in by hand, or took out, is not one the timer "missed".
+        let known: Vec<i64> = {
+            let laps = self.seat_heard_by(race, adapter, seat, filters, counted_by);
+            laps.hole_shot
+                .iter()
+                .map(|(_, at)| at.micros)
+                .chain(laps.intervals.iter().map(|lap| lap.ended_at.micros))
+                .chain(laps.uncounted.iter().map(|u| u.at.micros))
+                .collect()
+        };
+        let mut missed: Vec<MissedPass> = Vec::new();
+        for other in heard.iter().filter(|h| &h.timer != counted_by) {
+            for (crossing, at) in &other.counted {
+                if known.iter().any(|k| near(*k, at.micros))
+                    || missed.iter().any(|m| near(m.at.micros, at.micros))
+                {
+                    continue;
+                }
+                missed.push(MissedPass {
+                    crossing: *crossing,
+                    at: *at,
+                    timer: other.timer.clone(),
+                });
+            }
+        }
+        missed.sort_by_key(|m| (m.at.micros, m.crossing));
+        let passes: Vec<i64> = counting
+            .counted
+            .iter()
+            .map(|(_, at)| at.micros)
+            .chain(missed.iter().map(|m| m.at.micros))
+            .collect();
+        Some(Compared {
+            passes: passes.len() as u32,
+            heard: heard
+                .iter()
+                .map(|h| TimerHits {
+                    timer: h.timer.clone(),
+                    heard: passes
+                        .iter()
+                        .filter(|pass| h.all.iter().any(|at| near(*at, **pass)))
+                        .count() as u32,
+                })
+                .collect(),
+            missed,
+        })
     }
 
     /// The split passes of one seat in one race, placed inside its laps, with the speed
@@ -1734,8 +1926,29 @@ mod timing_tests {
         heard_on(adapter, "0", 0, director)
     }
 
+    /// The fold, with the race's start (the Director's zero) placed on the clocks of the
+    /// timers at the start/finish as the race starts, the way the event's state does.
     fn fold(events: &[Event]) -> RaceLaps {
-        RaceLaps::fold(events.iter().enumerate().map(|(i, e)| (i as u64, e)))
+        fold_started_at(events, 0)
+    }
+
+    /// The same, with the start at `director` on the Director's clock.
+    fn fold_started_at(events: &[Event], director: i64) -> RaceLaps {
+        let mut laps = RaceLaps::new();
+        for (offset, event) in events.iter().enumerate() {
+            laps.apply(offset as u64, event);
+            if matches!(event, Event::RaceStarted { .. }) {
+                for (timer, clock) in [
+                    ("oft", PRIMARY_OFFSET),
+                    ("alt", ALT_OFFSET),
+                    ("alt2", ALT2_OFFSET),
+                ] {
+                    let at = SourceTime::from_micros(director + clock);
+                    laps.note_start(&race(), &id(timer), at, 0);
+                }
+            }
+        }
+        laps
     }
 
     fn read_with(events: &[Event], filters: LapFilters) -> SeatLaps {
@@ -1748,10 +1961,6 @@ mod timing_tests {
 
     fn times(laps: &SeatLaps) -> Vec<i64> {
         laps.laps().map(Lap::micros).collect()
-    }
-
-    fn uses(laps: &SeatLaps) -> Vec<AlternateUse> {
-        laps.alternates.iter().map(|a| a.used).collect()
     }
 
     fn splits_of(events: &[Event]) -> Vec<LapSplits> {
@@ -1767,709 +1976,713 @@ mod timing_tests {
 
     // --- Alternates ---------------------------------------------------------------
 
-    #[test]
-    fn a_pass_both_timers_heard_is_one_pass_and_the_primarys_time_is_used() {
-        let mut events = opening(timing());
-        // The alternate hears each pass a little off the primary: early, late, late.
-        events.extend([
-            primary(10 * S),
-            alt(10 * S - 40_000),
-            primary(20 * S),
-            alt(20 * S + 90_000),
-            primary(31 * S),
-            alt(31 * S + 300_000),
-        ]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S, 11 * S]);
-        assert_eq!(
-            laps.hole_shot.map(|(_, at)| at.micros),
-            Some(10 * S + PRIMARY_OFFSET)
-        );
-        assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 3]);
-        assert!(laps.uncounted.is_empty());
-    }
-
-    #[test]
-    fn a_pass_only_the_alternate_heard_counts_with_its_time_on_the_primarys_clock() {
-        let mut events = opening(timing());
-        events.extend([
-            primary(10 * S),
-            alt(10 * S + 20_000),
-            // The primary missed this one.
-            alt(20 * S + 20_000),
-            primary(31 * S),
-            alt(31 * S + 20_000),
-        ]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S + 20_000, 11 * S - 20_000]);
-        let stood_in = &laps.alternates[1];
-        assert_eq!(stood_in.used, AlternateUse::Counted);
-        assert_eq!(stood_in.adapter, id("alt"));
-        // The lap it ended is the first one, and it ends at the alternate's crossing.
-        assert_eq!(laps.intervals[0].end, stood_in.crossing);
-        assert_eq!(stood_in.at.micros, 20 * S + 20_000 + PRIMARY_OFFSET);
-        assert_eq!(
-            uses(&laps),
-            vec![
-                AlternateUse::Seconded,
-                AlternateUse::Counted,
-                AlternateUse::Seconded
-            ]
-        );
-    }
-
-    #[test]
-    fn a_primary_that_never_reports_leaves_the_whole_race_to_the_alternate() {
-        let mut events = opening(timing());
-        events.extend([alt(10 * S), alt(19 * S), alt(27 * S)]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![9 * S, 8 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Counted; 3]);
-        // The seat is still the lineup's seat on the primary, and nothing is filed under
-        // the alternate's own name.
-        let seats = fold(&events).seats(&race());
-        assert_eq!(
-            seats.into_iter().collect::<Vec<_>>(),
-            vec![(id("oft"), SeatRef("seat-0".into()))]
-        );
-    }
-
-    #[test]
-    fn a_primary_that_goes_quiet_part_way_is_carried_on_by_the_alternate() {
-        let mut events = opening(timing());
-        events.extend([
-            primary(10 * S),
-            alt(10 * S),
-            primary(20 * S),
-            alt(20 * S),
-            // The primary is unplugged. No switch is thrown.
-            alt(30 * S),
-            alt(41 * S),
-        ]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S, 10 * S, 11 * S]);
-    }
-
-    #[test]
-    fn an_alternate_that_fires_early_never_takes_the_pass_from_the_primary() {
-        // 0.8 s early: without the same-pass rule the alternate's crossing would count
-        // and the primary's would be the one left out.
-        let mut events = opening(timing());
-        events.extend([
-            alt(10 * S - 800_000),
-            primary(10 * S),
-            alt(20 * S - 800_000),
-            primary(20 * S),
-        ]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S]);
-        assert_eq!(
-            laps.hole_shot.map(|(_, at)| at.micros),
-            Some(10 * S + PRIMARY_OFFSET)
-        );
-        assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 2]);
-    }
-
-    #[test]
-    fn log_order_does_not_decide_which_timer_is_used() {
-        // The alternate's passes all arrive first.
-        let mut events = opening(timing());
-        events.extend([
-            alt(10 * S),
-            alt(20 * S),
-            primary(10 * S + 5_000),
-            primary(20 * S),
-        ]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S - 5_000]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 2]);
-    }
-
-    #[test]
-    fn a_stray_crossing_from_an_alternate_outside_the_window_counts_with_no_minimum_lap() {
-        // Three seconds after a real pass and nothing near it on the primary. With no
-        // minimum lap nothing says it is not a lap, so it is one, marked for the marshal.
-        let mut events = opening(timing());
-        events.extend([primary(10 * S), alt(13 * S), primary(20 * S)]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![3 * S, 7 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
-    }
-
-    #[test]
-    fn the_minimum_lap_widens_the_window_so_the_primary_wins_inside_it() {
-        // The same stray under a 5 s minimum lap: it is within a minimum lap of a
-        // crossing the primary heard, so it adds nothing. It is on neither side's list
-        // of filtered laps: it was never a candidate.
-        let mut events = opening(timing());
-        events.extend([primary(10 * S), alt(13 * S), alt(17 * S), primary(20 * S)]);
-        let filters = LapFilters {
-            min_lap_micros: Some(5 * S),
-            ..LapFilters::default()
-        };
-        let laps = read_with(&events, filters);
-        assert_eq!(times(&laps), vec![10 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 2]);
-        assert!(laps.uncounted.is_empty());
-    }
-
-    #[test]
-    fn an_alternates_crossing_that_stands_alone_is_still_under_the_minimum_lap() {
-        // The primary is quiet. The alternate bounces: 10 s, 12 s, 21 s under a 5 s
-        // minimum lap. The 12 s one is filtered like any crossing, and can be restored.
-        let mut events = opening(timing());
-        events.extend([alt(10 * S), alt(12 * S), alt(21 * S)]);
-        let filters = LapFilters {
-            min_lap_micros: Some(5 * S),
-            ..LapFilters::default()
-        };
-        let laps = read_with(&events, filters);
-        assert_eq!(times(&laps), vec![11 * S]);
-        assert_eq!(laps.uncounted.len(), 1);
-        assert_eq!(laps.uncounted[0].why, Uncounted::UnderMinLap);
-        assert_eq!(
-            uses(&laps),
-            vec![
-                AlternateUse::Counted,
-                AlternateUse::Uncounted,
-                AlternateUse::Counted
-            ]
-        );
-    }
-
-    #[test]
-    fn the_second_alternate_is_used_only_when_the_first_did_not_hear_it() {
-        let mut events = opening(timing());
-        events.extend([
-            // Hole shot: all three.
-            primary(10 * S),
-            alt(10 * S + 10_000),
-            alt2(10 * S + 30_000),
-            // Lap 1: the two alternates. The first is used.
-            alt2(20 * S - 100_000),
-            alt(20 * S + 50_000),
-            // Lap 2: only the second alternate.
-            alt2(30 * S),
-        ]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S + 50_000, 10 * S - 50_000]);
-        let by: Vec<(&str, AlternateUse)> = laps
-            .alternates
-            .iter()
-            .map(|a| (a.adapter.0.as_str(), a.used))
-            .collect();
-        assert_eq!(
-            by,
-            vec![
-                ("alt", AlternateUse::Seconded),
-                ("alt2", AlternateUse::Seconded),
-                ("alt2", AlternateUse::Seconded),
-                ("alt", AlternateUse::Counted),
-                ("alt2", AlternateUse::Counted),
-            ]
-        );
-    }
-
-    #[test]
-    fn a_pass_the_marshal_removed_is_not_put_back_by_the_alternate_that_also_heard_it() {
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([
-            primary(10 * S),
-            alt(10 * S),
-            // A false pass both timers heard (index first + 2).
-            primary(15 * S),
-            alt(15 * S + 10_000),
-            primary(20 * S),
-            alt(20 * S),
-        ]);
-        events.push(Event::LapRemoved {
+    fn count_from(timer: &str) -> Event {
+        Event::LapTimerSet {
             race: race(),
-            crossing: LogRef(first + 2),
-            reason: None,
-            note: None,
-        });
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S]);
-        assert_eq!(laps.uncounted.len(), 1);
-        assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 3]);
+            timer: id(timer),
+            auto: false,
+        }
     }
 
-    #[test]
-    fn an_alternates_crossing_can_be_removed_and_restored_like_any_other() {
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([primary(10 * S), alt(20 * S), primary(30 * S)]);
-        events.push(Event::LapRemoved {
-            race: race(),
-            crossing: LogRef(first + 1),
-            reason: None,
-            note: None,
-        });
-        let removed = read(&events);
-        assert_eq!(times(&removed), vec![20 * S]);
-        assert_eq!(uses(&removed), vec![AlternateUse::Uncounted]);
-        assert!(matches!(removed.uncounted[0].why, Uncounted::Removed(_)));
-
-        events.push(Event::LapRestored {
-            race: race(),
-            crossing: LogRef(first + 1),
-        });
-        let restored = read(&events);
-        assert_eq!(times(&restored), vec![10 * S, 10 * S]);
-        assert_eq!(uses(&restored), vec![AlternateUse::Counted]);
+    fn session(adapter: &str, name: &str) -> Event {
+        Event::SessionStarted {
+            adapter: id(adapter),
+            session: SessionId(name.into()),
+        }
     }
 
-    #[test]
-    fn a_person_can_rule_that_a_seconded_crossing_counts() {
-        // The primary heard a pass at 10 s; the alternate heard one 0.9 s later that the
-        // marshal says was a second, real pass (a very short course).
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([primary(10 * S), alt(10 * S + 900_000), primary(20 * S)]);
-        assert_eq!(times(&read(&events)), vec![10 * S]);
-        events.push(Event::LapCounted {
-            race: race(),
-            crossing: LogRef(first + 1),
-        });
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![900_000, 10 * S - 900_000]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
+    fn seat0() -> SeatRef {
+        SeatRef("seat-0".into())
     }
 
-    #[test]
-    fn a_lap_put_in_by_hand_is_not_doubled_by_the_alternate_that_heard_it() {
-        let mut events = opening(timing());
-        events.extend([primary(10 * S), alt(20 * S + 30_000), primary(30 * S)]);
-        // Before the marshal acts the alternate's pass stands in.
-        assert_eq!(times(&read(&events)).len(), 2);
-        events.push(Event::LapInserted {
-            race: race(),
-            adapter: id("oft"),
-            seat: SeatRef("seat-0".into()),
-            at: SourceTime::from_micros(20 * S + PRIMARY_OFFSET),
-        });
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![10 * S, 10 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Seconded]);
-    }
-
-    #[test]
-    fn an_alternates_crossing_can_be_moved_and_it_stays_on_the_primarys_clock() {
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([primary(10 * S), alt(20 * S), primary(30 * S)]);
-        events.push(Event::LapAdjusted {
-            race: race(),
-            crossing: LogRef(first + 1),
-            at: SourceTime::from_micros(19 * S + PRIMARY_OFFSET),
-        });
-        assert_eq!(times(&read(&events)), vec![9 * S, 11 * S]);
-    }
-
-    #[test]
-    fn an_alternate_whose_clock_was_never_measured_gives_nothing() {
-        let mut events = vec![offset("oft", PRIMARY_OFFSET), started(Some(timing()))];
-        events.extend([primary(10 * S), alt(20 * S), primary(30 * S)]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![20 * S]);
-        assert!(laps.alternates.is_empty());
-    }
-
-    #[test]
-    fn with_a_primary_whose_clock_was_never_measured_an_alternate_gives_nothing() {
-        // The primary is a timer that never says how its clock runs. Its own laps are
-        // as good as ever. The alternate's passes cannot be put beside them.
-        let mut events = vec![offset("alt", ALT_OFFSET), started(Some(timing()))];
-        events.extend([primary(10 * S), alt(20 * S), primary(30 * S)]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![20 * S]);
-        assert!(laps.alternates.is_empty());
-    }
-
-    #[test]
-    fn a_seat_of_the_alternate_that_stands_for_no_primary_seat_is_that_seats_own() {
-        let mut events = opening(timing());
-        events.extend([
-            primary(10 * S),
-            // The alternate's seat "7" stands for no seat of the primary. A heat can mix
-            // timers, so it may be a seat of the lineup in its own right: a pilot put on
-            // the alternate timer by name.
-            heard_on("alt", "7", 0, 20 * S + ALT_OFFSET),
-            primary(30 * S),
-            heard_on("alt", "7", 0, 28 * S + ALT_OFFSET),
-        ]);
-        let all = fold(&events);
-        // It is no pass of the primary's seat.
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![20 * S]);
-        assert!(laps.alternates.is_empty());
-        // It is its own seat's, on its own timer's clock.
-        let own = all.seat(
+    fn heard_by(events: &[Event], timer: &str) -> SeatLaps {
+        fold(events).seat_heard_by(
             &race(),
-            &id("alt"),
-            &SeatRef("7".into()),
+            &id("oft"),
+            &seat0(),
             LapFilters::default(),
-        );
-        assert_eq!(times(&own), vec![8 * S]);
-        assert!(own.alternates.is_empty());
+            &id(timer),
+        )
+    }
+
+    fn compared_with(events: &[Event], filters: LapFilters) -> Compared {
+        fold(events)
+            .compare(&race(), &id("oft"), &seat0(), filters)
+            .unwrap()
+    }
+
+    fn compared(events: &[Event]) -> Compared {
+        compared_with(events, LapFilters::default())
+    }
+
+    fn hits(compared: &Compared) -> Vec<(&str, u32)> {
+        compared
+            .heard
+            .iter()
+            .map(|h| (h.timer.0.as_str(), h.heard))
+            .collect()
+    }
+
+    fn at(director: i64) -> SourceTime {
+        SourceTime::from_micros(director + PRIMARY_OFFSET)
     }
 
     #[test]
-    fn a_false_trigger_the_minimum_lap_filters_does_not_take_the_alternates_real_pass_with_it() {
-        // Minimum lap 5 s. The primary hears the hole shot at 10 s, then a false trigger
-        // at 13 s, which is filtered. The real end of the lap, at 17 s, is heard by the
-        // alternate only. It is 4 s from the false trigger, inside a minimum lap, but
-        // the false trigger does not stand, so it cannot be the same pass.
+    fn an_alternates_crossings_count_for_nothing_while_the_primary_is_counted() {
         let mut events = opening(timing());
-        events.extend([primary(10 * S), primary(13 * S), alt(17 * S)]);
-        let filters = LapFilters {
-            min_lap_micros: Some(5 * S),
-            ..LapFilters::default()
-        };
-        let laps = read_with(&events, filters);
-        assert_eq!(times(&laps), vec![7 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
-        assert_eq!(laps.uncounted.len(), 1);
-        assert_eq!(laps.uncounted[0].why, Uncounted::UnderMinLap);
-    }
-
-    #[test]
-    fn a_false_trigger_the_marshal_removed_does_not_take_the_alternates_real_pass_with_it() {
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([primary(10 * S), primary(14 * S), alt(17 * S)]);
-        events.push(Event::LapRemoved {
-            race: race(),
-            crossing: LogRef(first + 1),
-            reason: None,
-            note: None,
-        });
-        let filters = LapFilters {
-            min_lap_micros: Some(5 * S),
-            ..LapFilters::default()
-        };
-        let laps = read_with(&events, filters);
-        // 17 s is three seconds from the removed crossing: not its echo. It counts.
-        assert_eq!(times(&laps), vec![7 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
-    }
-
-    #[test]
-    fn a_crossing_before_the_start_does_not_take_the_alternates_hole_shot_with_it() {
-        // The race starts at 10 s. The primary fires at 9 s, before the start, and misses
-        // the real hole shot at 12 s, which the alternate hears. Minimum lap 5 s.
-        let mut events = opening(timing());
-        events.extend([primary(9 * S), alt(12 * S), primary(22 * S)]);
-        let filters = LapFilters {
-            start_at: Some(SourceTime::from_micros(10 * S + PRIMARY_OFFSET)),
-            min_lap_micros: Some(5 * S),
-            ..LapFilters::default()
-        };
-        let laps = read_with(&events, filters);
-        assert_eq!(times(&laps), vec![10 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
-    }
-
-    fn five_second_minimum() -> LapFilters {
-        LapFilters {
-            min_lap_micros: Some(5 * S),
-            ..LapFilters::default()
-        }
-    }
-
-    #[test]
-    fn with_the_primary_quiet_one_alternates_false_trigger_does_not_cost_the_other_a_real_pass() {
-        // The primary has died and two backups run. The first hears 10 s, fires falsely
-        // at 13 s (filtered), and misses 17 s. The second hears 17 s. That is a lap.
-        let mut events = opening(timing());
-        events.extend([alt(10 * S), alt(13 * S), alt2(17 * S)]);
-        let laps = read_with(&events, five_second_minimum());
-        assert_eq!(times(&laps), vec![7 * S]);
-        assert_eq!(
-            uses(&laps),
-            vec![
-                AlternateUse::Counted,
-                AlternateUse::Uncounted,
-                AlternateUse::Counted
-            ]
-        );
-    }
-
-    #[test]
-    fn a_primary_crossing_a_ruled_stand_in_pushed_out_does_not_take_the_next_real_pass() {
-        // Primary 10 s. The alternate's 20 s is ruled to count. The primary's 22 s is then
-        // under the minimum lap and does not count. So the alternate's 26 s is not within
-        // a minimum lap of anything that counts: it is the next lap.
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([primary(10 * S), alt(20 * S), primary(22 * S), alt(26 * S)]);
-        events.push(Event::LapCounted {
-            race: race(),
-            crossing: LogRef(first + 1),
-        });
-        let laps = read_with(&events, five_second_minimum());
-        assert_eq!(times(&laps), vec![10 * S, 6 * S]);
-        assert_eq!(laps.uncounted.len(), 1);
-        assert_eq!(laps.uncounted[0].why, Uncounted::UnderMinLap);
-    }
-
-    #[test]
-    fn a_stand_in_the_marshal_moved_is_theirs_and_the_laps_are_read_from_where_it_is_now() {
-        // The alternate alone heard 16 s; the marshal moved it to 18 s. The primary's
-        // 22 s is now under the minimum lap from it. The alternate's 26.5 s is the next
-        // lap: 8.5 s after the moved crossing.
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([
-            primary(10 * S),
-            alt(16 * S),
-            primary(22 * S),
-            alt(26 * S + S / 2),
-        ]);
-        events.push(Event::LapAdjusted {
-            race: race(),
-            crossing: LogRef(first + 1),
-            at: SourceTime::from_micros(18 * S + PRIMARY_OFFSET),
-        });
-        let laps = read_with(&events, five_second_minimum());
-        assert_eq!(times(&laps), vec![8 * S, 8 * S + S / 2]);
-    }
-
-    #[test]
-    fn the_minimum_lap_is_measured_from_where_a_moved_crossing_is_now() {
-        // The primary heard 20 s; the marshal moved it to 17 s. The alternate alone heard
-        // 24.5 s: 4.5 s from where the crossing was heard, 7.5 s from where it is. It is
-        // not that crossing's echo (more than a second from it) and it is a full lap on.
-        let mut events = opening(timing());
-        let first = events.len() as u64;
-        events.extend([primary(10 * S), primary(20 * S), alt(24 * S + S / 2)]);
-        events.push(Event::LapAdjusted {
-            race: race(),
-            crossing: LogRef(first + 1),
-            at: SourceTime::from_micros(17 * S + PRIMARY_OFFSET),
-        });
-        let laps = read_with(&events, five_second_minimum());
-        assert_eq!(times(&laps), vec![7 * S, 7 * S + S / 2]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
-    }
-
-    #[test]
-    fn a_pass_both_timers_heard_never_counts_twice_whatever_the_minimum_lap() {
-        // The echo arrives up to just under a second either side of the primary's
-        // crossing, with and without a minimum lap. It is always one pass.
-        for filters in [LapFilters::default(), five_second_minimum()] {
-            for apart in [-990_000, -20_000, 0, 20_000, 990_000] {
-                let mut events = opening(timing());
-                events.extend([
-                    primary(10 * S),
-                    alt(10 * S + apart),
-                    primary(20 * S),
-                    alt(20 * S + apart),
-                    primary(30 * S),
-                    alt(30 * S + apart),
-                ]);
-                let laps = read_with(&events, filters);
-                assert_eq!(times(&laps), vec![10 * S, 10 * S], "{apart}");
-                assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 3], "{apart}");
-            }
-        }
-    }
-
-    #[test]
-    fn moving_a_crossing_does_not_turn_the_alternates_echo_of_it_into_a_lap() {
-        // Both timers hear both passes, 20 ms apart. The marshal moves the second
-        // crossing two seconds later. The alternate's echo of it, still at 20.02 s, is
-        // the same pass it always was: one lap, not two.
-        let mut events = opening(timing());
-        let first = events.len() as u64;
         events.extend([
             primary(10 * S),
             alt(10 * S + 20_000),
             primary(20 * S),
-            alt(20 * S + 20_000),
+            alt(20 * S + 30_000),
+            // Only the alternate heard this one. It is not a lap.
+            alt(30 * S),
         ]);
-        events.push(Event::LapAdjusted {
-            race: race(),
-            crossing: LogRef(first + 2),
-            at: SourceTime::from_micros(22 * S + PRIMARY_OFFSET),
-        });
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![10 * S]);
+        assert_eq!(laps.timer, None);
+        assert!(laps.uncounted.is_empty());
+    }
+
+    #[test]
+    fn switched_to_an_alternate_the_whole_race_is_read_from_its_own_crossings() {
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            alt(10 * S + 20_000),
+            primary(20 * S),
+            alt(20 * S + 30_000),
+            // The primary dies here. The alternate heard the rest.
+            alt(30 * S + 10_000),
+            alt(40 * S),
+            count_from("alt"),
+        ]);
+        let laps = read(&events);
+        // The alternate's own times from the first lap on: nothing of the primary's.
+        assert_eq!(
+            times(&laps),
+            vec![10 * S + 10_000, 10 * S - 20_000, 10 * S - 10_000]
+        );
+        assert_eq!(laps.timer, Some(id("alt")));
+        // Laid on the primary's clock by the two starts.
+        assert_eq!(laps.hole_shot.unwrap().1, at(10 * S + 20_000));
+    }
+
+    #[test]
+    fn switching_back_counts_the_primary_again_and_nothing_is_lost() {
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            alt(11 * S),
+            primary(20 * S),
+            alt(22 * S),
+            alt(33 * S),
+            count_from("alt"),
+        ]);
+        assert_eq!(times(&read(&events)), vec![11 * S, 11 * S]);
+        events.push(count_from("oft"));
+        let back = read(&events);
+        assert_eq!(times(&back), vec![10 * S]);
+        assert_eq!(back.timer, None);
+        events.push(count_from("alt"));
+        assert_eq!(times(&read(&events)), vec![11 * S, 11 * S]);
+    }
+
+    #[test]
+    fn it_does_not_matter_where_in_the_log_the_switch_is() {
+        let passes = [primary(10 * S), alt(11 * S), primary(20 * S), alt(22 * S)];
+        let mut early = opening(timing());
+        early.push(count_from("alt"));
+        early.extend(passes.clone());
+        let mut late = opening(timing());
+        late.extend(passes);
+        late.push(count_from("alt"));
+        assert_eq!(times(&read(&early)), vec![11 * S]);
+        assert_eq!(times(&read(&late)), vec![11 * S]);
+    }
+
+    #[test]
+    fn a_switch_before_the_race_is_known_or_to_a_timer_it_does_not_have_changes_nothing() {
+        let mut events = vec![count_from("alt")];
+        events.extend(opening(timing()));
+        events.extend([primary(10 * S), alt(11 * S), primary(20 * S), alt(25 * S)]);
+        assert_eq!(times(&read(&events)), vec![10 * S]);
+        // A split gate's timer, and a timer nobody named.
+        events.extend([count_from("s1"), count_from("nobody")]);
+        assert_eq!(times(&read(&events)), vec![10 * S]);
+        assert!(!fold(&events).lap_timer_was_set(&race()));
+    }
+
+    #[test]
+    fn a_race_with_no_other_timers_cannot_be_switched() {
+        let mut events = vec![started(None)];
+        events.extend([primary(10 * S), primary(20 * S), count_from("alt")]);
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![10 * S]);
+        assert_eq!(laps.timer, None);
+    }
+
+    #[test]
+    fn the_second_alternate_can_be_the_one_counted() {
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            alt(11 * S),
+            alt2(12 * S),
+            alt2(24 * S),
+            count_from("alt2"),
+        ]);
         let laps = read(&events);
         assert_eq!(times(&laps), vec![12 * S]);
-        assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 2]);
+        assert_eq!(laps.timer, Some(id("alt2")));
+        assert_eq!(laps.hole_shot.unwrap().1, at(12 * S));
+    }
+
+    #[test]
+    fn an_alternates_lap_times_are_its_own_clocks_however_the_clocks_are_measured_later() {
+        let mut events = opening(timing());
+        events.extend([
+            alt(10 * S),
+            // Both clocks are measured again, each a little differently.
+            offset("alt", ALT_OFFSET + 7_000),
+            offset("oft", PRIMARY_OFFSET - 4_000),
+            alt(20 * S),
+            offset("alt", ALT_OFFSET - 9_000),
+            alt(30 * S),
+            count_from("alt"),
+        ]);
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![10 * S, 10 * S]);
+        assert_eq!(laps.hole_shot.unwrap().1, at(10 * S));
+    }
+
+    #[test]
+    fn the_primary_starting_again_does_not_touch_the_alternates_laps() {
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            alt(10 * S),
+            alt(20 * S),
+            // The primary loses power and comes back on a new clock.
+            session("oft", "second"),
+            offset("oft", 3 * S),
+            alt(30 * S),
+            alt(40 * S),
+            count_from("alt"),
+        ]);
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![10 * S, 10 * S, 10 * S]);
+        assert!(laps.intervals.iter().all(Lap::is_lap));
+    }
+
+    #[test]
+    fn an_alternate_that_starts_again_mid_race_has_no_lap_time_across_it() {
+        let mut events = opening(timing());
+        events.extend([
+            session("alt", "first"),
+            alt(10 * S),
+            alt(20 * S),
+            session("alt", "second"),
+            alt(30 * S),
+            alt(40 * S),
+            count_from("alt"),
+        ]);
+        let mut laps = fold(&events);
+        // The start was placed on the clock the alternate had then.
+        laps.starts.insert(
+            (race(), id("alt")),
+            (SourceTime::from_micros(ALT_OFFSET), 1),
+        );
+        let laps = laps.seat(&race(), &id("oft"), &seat0(), LapFilters::default());
+        let kinds: Vec<LapKind> = laps.intervals.iter().map(|lap| lap.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![LapKind::Lap, LapKind::TimerRestarted, LapKind::Lap]
+        );
+        assert_eq!(times(&laps), vec![10 * S, 10 * S]);
+    }
+
+    #[test]
+    fn a_ruling_on_one_timers_crossing_touches_only_that_timers_reading() {
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            primary(20 * S),
+            primary(30 * S),
+            alt(10 * S),
+            alt(20 * S),
+            alt(30 * S),
+        ]);
+        let alt_middle = LogRef(events.len() as u64 - 2);
+        events.push(Event::LapRemoved {
+            race: race(),
+            crossing: alt_middle,
+            reason: None,
+            note: None,
+        });
+        assert_eq!(times(&read(&events)), vec![10 * S, 10 * S]);
+        events.push(count_from("alt"));
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![20 * S]);
+        assert_eq!(laps.uncounted[0].crossing, alt_middle);
+        events.push(Event::LapRestored {
+            race: race(),
+            crossing: alt_middle,
+        });
+        assert_eq!(times(&read(&events)), vec![10 * S, 10 * S]);
+    }
+
+    #[test]
+    fn a_lap_put_in_by_hand_belongs_to_the_timer_that_was_counted_then() {
+        let insert = |director: i64| Event::LapInserted {
+            race: race(),
+            adapter: id("oft"),
+            seat: seat0(),
+            at: at(director),
+        };
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            primary(30 * S),
+            alt(10 * S),
+            alt(20 * S),
+            alt(30 * S),
+            // The primary missed the pass at 20. The marshal puts it in.
+            insert(20 * S),
+        ]);
+        assert_eq!(times(&read(&events)), vec![10 * S, 10 * S]);
+        // The alternate heard that pass itself: its reading is not given a second one.
+        events.push(count_from("alt"));
+        assert_eq!(times(&read(&events)), vec![10 * S, 10 * S]);
+        // One put in while the alternate is counted is the alternate's.
+        events.push(insert(40 * S));
+        assert_eq!(times(&read(&events)), vec![10 * S, 10 * S, 10 * S]);
+        events.push(count_from("oft"));
+        assert_eq!(times(&read(&events)), vec![10 * S, 10 * S]);
+    }
+
+    #[test]
+    fn a_moved_crossing_of_an_alternate_sits_where_the_marshal_put_it() {
+        let mut events = opening(timing());
+        events.extend([alt(10 * S), alt(20 * S), alt(30 * S), count_from("alt")]);
+        let middle = LogRef(events.len() as u64 - 3);
+        events.push(Event::LapAdjusted {
+            race: race(),
+            crossing: middle,
+            at: at(22 * S),
+        });
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![12 * S, 8 * S]);
+        assert_eq!(laps.intervals[0].ended_at, at(22 * S));
+    }
+
+    #[test]
+    fn the_lap_filters_work_inside_an_alternates_reading() {
+        let mut events = opening(timing());
+        events.extend([
+            alt(3 * S),
+            alt(10 * S),
+            alt(12 * S),
+            alt(20 * S),
+            count_from("alt"),
+        ]);
+        let filters = LapFilters {
+            min_lap_micros: Some(5 * S),
+            start_at: Some(at(5 * S)),
+            ..LapFilters::default()
+        };
+        let laps = fold_started_at(&events, 5 * S).seat(&race(), &id("oft"), &seat0(), filters);
+        assert_eq!(times(&laps), vec![10 * S]);
+        let why: Vec<Uncounted> = laps.uncounted.iter().map(|u| u.why).collect();
+        assert_eq!(why, vec![Uncounted::BeforeStart, Uncounted::UnderMinLap]);
+        assert_eq!(laps.uncounted[1].at, at(12 * S));
+    }
+
+    #[test]
+    fn timed_from_the_tone_an_alternates_first_crossing_ends_lap_one() {
+        let mut events = opening(timing());
+        events.extend([alt(12 * S), alt(22 * S), count_from("alt")]);
+        let filters = LapFilters {
+            start_at: Some(at(5 * S)),
+            first_lap: FirstLap::FromTone,
+            ..LapFilters::default()
+        };
+        assert_eq!(
+            times(&fold_started_at(&events, 5 * S).seat(&race(), &id("oft"), &seat0(), filters)),
+            vec![7 * S, 10 * S]
+        );
+    }
+
+    #[test]
+    fn an_alternate_the_start_was_never_placed_on_is_read_on_its_own_clock() {
+        let mut events = opening(timing());
+        events.extend([alt(3 * S), alt(13 * S), alt(23 * S), count_from("alt")]);
+        let mut laps = fold(&events);
+        laps.starts.remove(&(race(), id("alt")));
+        let filters = LapFilters {
+            start_at: Some(at(5 * S)),
+            first_lap: FirstLap::FromTone,
+            ..LapFilters::default()
+        };
+        let laps = laps.seat(&race(), &id("oft"), &seat0(), filters);
+        // No start to go by: the first crossing is the hole shot, and the laps stand.
+        assert_eq!(times(&laps), vec![10 * S, 10 * S]);
+        assert_eq!(laps.tone_at, None);
+        assert!(laps.uncounted.is_empty());
     }
 
     #[test]
     fn each_seat_gets_only_its_own_pilots_passes_from_the_alternate() {
         let mut events = opening(timing());
         events.extend([
-            primary(10 * S),
-            heard_on("oft", "seat-1", 0, 11 * S),
-            // Seat "1" on the alternate is seat-1 of the lineup.
-            heard_on("alt", "1", 0, 21 * S),
-            alt(22 * S),
+            heard_on("alt", "0", 0, 10 * S),
+            heard_on("alt", "1", 0, 11 * S),
+            heard_on("alt", "0", 0, 20 * S),
+            heard_on("alt", "1", 0, 23 * S),
+            count_from("alt"),
         ]);
-        let all = fold(&events);
+        let laps = fold(&events);
         let seat = |name: &str| {
-            all.seat(
+            times(&laps.seat(
                 &race(),
                 &id("oft"),
                 &SeatRef(name.into()),
                 LapFilters::default(),
-            )
+            ))
         };
-        assert_eq!(times(&seat("seat-0")), vec![12 * S]);
-        assert_eq!(times(&seat("seat-1")), vec![10 * S]);
+        assert_eq!(seat("seat-0"), vec![10 * S]);
+        assert_eq!(seat("seat-1"), vec![12 * S]);
+    }
+
+    #[test]
+    fn a_seat_of_the_alternate_that_stands_for_no_primary_seat_is_that_seats_own() {
+        let mut events = opening(timing());
+        events.extend([
+            heard_on("alt", "7", 0, 10 * S),
+            heard_on("alt", "7", 0, 20 * S),
+        ]);
+        let laps = fold(&events).seat(
+            &race(),
+            &id("alt"),
+            &SeatRef("7".into()),
+            LapFilters::default(),
+        );
+        assert_eq!(times(&laps), vec![10 * S]);
+        assert_eq!(laps.timer, None);
     }
 
     #[test]
     fn a_race_with_no_other_timers_reads_another_timers_passes_as_that_timers_own() {
-        // As it was before there were alternates: nothing is merged.
-        let mut events = opening(timing());
-        events.pop();
-        events.push(started(None));
-        events.extend([primary(10 * S), alt(15 * S), primary(20 * S)]);
-        let all = fold(&events);
-        assert_eq!(times(&read(&events)), vec![10 * S]);
-        assert!(read(&events).alternates.is_empty());
-        assert_eq!(all.seats(&race()).len(), 2);
+        let events = vec![started(None), alt(10 * S), alt(20 * S)];
+        assert!(times(&read(&events)).is_empty());
+        let own = fold(&events).seat(
+            &race(),
+            &id("alt"),
+            &SeatRef("0".into()),
+            LapFilters::default(),
+        );
+        assert_eq!(times(&own), vec![10 * S]);
     }
 
     #[test]
-    fn a_clock_measured_again_places_later_passes_by_the_new_measurement() {
+    fn any_timers_reading_can_be_looked_at_without_counting_it() {
         let mut events = opening(timing());
-        events.extend([primary(10 * S), alt(10 * S)]);
-        // The alternate's clock is found to be 2 ms further on than first thought. A
-        // pass it then stamps 20 s + old offset + 2 ms happened at 20 s.
-        events.push(offset("alt", ALT_OFFSET + 2_000));
-        events.push(Event::Pass(Pass {
-            adapter: id("alt"),
-            seat: SeatRef("0".into()),
-            at: SourceTime::from_micros(20 * S + ALT_OFFSET + 2_000),
-            sequence: None,
-            gate: GateIndex::LAP,
-            signal: None,
-            race: Some(race()),
-        }));
+        events.extend([primary(10 * S), primary(20 * S), alt(11 * S), alt(23 * S)]);
+        assert_eq!(times(&heard_by(&events, "alt")), vec![12 * S]);
+        assert_eq!(times(&heard_by(&events, "oft")), vec![10 * S]);
         assert_eq!(times(&read(&events)), vec![10 * S]);
+        events.push(count_from("alt"));
+        assert_eq!(times(&heard_by(&events, "oft")), vec![10 * S]);
+        assert_eq!(heard_by(&events, "oft").timer, None);
     }
 
-    fn session(adapter: &str, session: &str) -> Event {
-        Event::SessionStarted {
-            adapter: id(adapter),
-            session: SessionId(session.into()),
+    /// The log of a race whose primary was never measured: only the alternate's start is
+    /// placed as the race starts.
+    fn fold_with_a_dead_primary(events: &[Event]) -> RaceLaps {
+        let mut laps = RaceLaps::new();
+        for (offset, event) in events.iter().enumerate() {
+            laps.apply(offset as u64, event);
+            if matches!(event, Event::RaceStarted { .. }) {
+                let at = SourceTime::from_micros(ALT_OFFSET);
+                laps.note_start(&race(), &id("alt"), at, 0);
+            }
         }
+        laps
     }
 
     #[test]
-    fn while_the_primary_restarts_the_alternate_carries_on_on_the_old_clock() {
+    fn an_alternates_laps_do_not_change_when_the_primarys_start_is_placed_later() {
+        // The primary was dead at the start. The alternate has its own start.
+        let mut events = vec![offset("alt", ALT_OFFSET), started(Some(timing()))];
+        events.extend([alt(5 * S), alt(15 * S), alt(25 * S), count_from("alt")]);
+        let filters = LapFilters {
+            first_lap: FirstLap::FromTone,
+            ..LapFilters::default()
+        };
+        let read = |laps: &RaceLaps| laps.seat(&race(), &id("oft"), &seat0(), filters);
+        let mut laps = fold_with_a_dead_primary(&events);
+        let before = read(&laps);
+        // Timed from the tone, by the alternate's own start: lap 1 is five seconds.
+        assert_eq!(times(&before), vec![5 * S, 10 * S, 10 * S]);
+        // Hours later the primary is measured, and its start of the race is placed.
+        laps.note_start(
+            &race(),
+            &id("oft"),
+            SourceTime::from_micros(PRIMARY_OFFSET),
+            0,
+        );
+        let after = read(&laps);
+        assert_eq!(times(&after), times(&before));
+        // Only where the laps are shown moves: on to the primary's clock.
+        assert_eq!(after.tone_at, Some(at(0)));
+        assert_eq!(after.intervals[0].ended_at, at(5 * S));
+    }
+
+    #[test]
+    fn a_crossing_moved_or_put_in_before_the_clocks_were_tied_stays_where_it_was_put() {
+        let mut events = vec![offset("alt", ALT_OFFSET), started(Some(timing()))];
+        events.extend([
+            alt(5 * S),
+            alt(15 * S),
+            alt(25 * S),
+            alt(35 * S),
+            count_from("alt"),
+        ]);
+        let second = LogRef(events.len() as u64 - 4);
+        // With no tie to the primary the page shows the alternate's own clock, and that
+        // is the clock the marshal's times are on.
+        events.push(Event::LapAdjusted {
+            race: race(),
+            crossing: second,
+            at: SourceTime::from_micros(ALT_OFFSET + 16 * S),
+        });
+        events.push(Event::LapInserted {
+            race: race(),
+            adapter: id("oft"),
+            seat: seat0(),
+            at: SourceTime::from_micros(ALT_OFFSET + 45 * S),
+        });
+        let read =
+            |laps: &RaceLaps| laps.seat(&race(), &id("oft"), &seat0(), LapFilters::default());
+        let mut laps = fold_with_a_dead_primary(&events);
+        assert_eq!(times(&read(&laps)), vec![11 * S, 9 * S, 10 * S, 10 * S]);
+        laps.note_start(
+            &race(),
+            &id("oft"),
+            SourceTime::from_micros(PRIMARY_OFFSET),
+            0,
+        );
+        let after = read(&laps);
+        assert_eq!(times(&after), vec![11 * S, 9 * S, 10 * S, 10 * S]);
+        assert_eq!(after.intervals[0].ended_at, at(16 * S));
+        assert_eq!(after.intervals[3].ended_at, at(45 * S));
+    }
+
+    // --- Comparing the timers -------------------------------------------------------
+
+    #[test]
+    fn when_every_timer_heard_every_pass_nothing_was_missed() {
+        let mut events = opening(timing());
+        for pass in [10, 20, 30] {
+            events.extend([
+                primary(pass * S),
+                alt(pass * S + 40_000),
+                alt2(pass * S - 30_000),
+            ]);
+        }
+        let compared = compared(&events);
+        assert_eq!(compared.passes, 3);
+        assert_eq!(hits(&compared), vec![("oft", 3), ("alt", 3), ("alt2", 3)]);
+        assert!(compared.missed.is_empty());
+    }
+
+    #[test]
+    fn a_pass_only_another_timer_heard_is_listed_as_missed_and_is_not_a_lap() {
         let mut events = opening(timing());
         events.extend([
             primary(10 * S),
             alt(10 * S),
             primary(20 * S),
             alt(20 * S),
-            // The primary loses power and comes back. Its clock begins again.
-            session("oft", "second"),
             alt(30 * S),
-            alt(40 * S),
         ]);
-        let laps = read(&events);
-        // Nothing is lost and nothing is doubled: four crossings, three laps.
-        assert_eq!(times(&laps), vec![10 * S, 10 * S, 10 * S]);
-        assert!(
-            laps.intervals
-                .iter()
-                .all(|lap| lap.kind != LapKind::TimerRestarted)
+        let missed_ref = LogRef(events.len() as u64 - 1);
+        let compared = compared(&events);
+        assert_eq!(compared.passes, 3);
+        assert_eq!(hits(&compared), vec![("oft", 2), ("alt", 3), ("alt2", 0)]);
+        assert_eq!(
+            compared.missed,
+            vec![MissedPass {
+                crossing: missed_ref,
+                at: at(30 * S),
+                timer: id("alt"),
+            }]
         );
+        assert_eq!(times(&read(&events)), vec![10 * S]);
     }
 
     #[test]
-    fn once_the_restarted_primary_is_measured_both_timers_are_on_its_new_clock() {
-        let new_offset = 3 * S;
+    fn a_missed_pass_the_marshal_puts_in_is_no_longer_missed() {
         let mut events = opening(timing());
         events.extend([
             primary(10 * S),
             alt(10 * S),
-            session("oft", "second"),
             alt(20 * S),
-            offset("oft", new_offset),
+            primary(30 * S),
+            alt(30 * S),
         ]);
-        // On the new clock: the primary and the alternate hear the same pass at 30 s,
-        // then the primary alone at 40 s.
-        let on_new = |director: i64| {
-            Event::Pass(Pass {
-                adapter: id("oft"),
-                seat: SeatRef("seat-0".into()),
-                at: SourceTime::from_micros(director + new_offset),
-                sequence: None,
-                gate: GateIndex::LAP,
-                signal: None,
-                race: Some(race()),
-            })
-        };
-        events.extend([on_new(30 * S), alt(30 * S + 10_000), on_new(40 * S)]);
-        let laps = read(&events);
-        let kinds: Vec<LapKind> = laps.intervals.iter().map(|lap| lap.kind).collect();
-        // 10 → 20 is a lap on the old clock. 20 → 30 crosses the restart, so its time
-        // is not known. 30 → 40 is a lap on the new clock.
-        assert_eq!(
-            kinds,
-            vec![LapKind::Lap, LapKind::TimerRestarted, LapKind::Lap]
-        );
-        assert_eq!(times(&laps), vec![10 * S, 10 * S]);
-        // The alternate's 30 s pass is the primary's 30 s pass, on the new clock.
-        assert_eq!(laps.alternates.last().unwrap().used, AlternateUse::Seconded);
+        assert_eq!(compared(&events).missed.len(), 1);
+        events.push(Event::LapInserted {
+            race: race(),
+            adapter: id("oft"),
+            seat: seat0(),
+            at: at(20 * S),
+        });
+        let compared = compared(&events);
+        assert!(compared.missed.is_empty());
+        assert_eq!(compared.passes, 3);
+        // The primary still did not hear it: a person put it in.
+        assert_eq!(hits(&compared)[..2], [("oft", 2), ("alt", 3)]);
+        assert_eq!(times(&read(&events)), vec![10 * S, 10 * S]);
     }
 
     #[test]
-    fn an_alternate_that_restarts_gives_nothing_until_its_clock_is_measured_again() {
+    fn a_pass_the_marshal_took_out_is_not_one_the_timer_missed() {
+        let mut events = opening(timing());
+        events.extend([primary(10 * S), primary(20 * S), primary(30 * S)]);
+        let removed = LogRef(events.len() as u64 - 2);
+        events.extend([alt(10 * S), alt(20 * S), alt(30 * S)]);
+        events.push(Event::LapRemoved {
+            race: race(),
+            crossing: removed,
+            reason: None,
+            note: None,
+        });
+        let compared = compared(&events);
+        assert!(compared.missed.is_empty());
+        assert_eq!(compared.passes, 2);
+    }
+
+    #[test]
+    fn another_timers_false_trigger_under_the_minimum_lap_is_not_a_missed_pass() {
         let mut events = opening(timing());
         events.extend([
             primary(10 * S),
-            session("alt", "second"),
-            // Stamped on a clock nobody has measured: it cannot be placed.
-            Event::Pass(Pass {
-                adapter: id("alt"),
-                seat: SeatRef("0".into()),
-                at: SourceTime::from_micros(4 * S),
-                sequence: None,
-                gate: GateIndex::LAP,
-                signal: None,
-                race: Some(race()),
-            }),
-            offset("alt", ALT_OFFSET),
-            alt(30 * S),
+            alt(10 * S),
+            primary(20 * S),
+            alt(20 * S),
+            // The alternate fires again two seconds on. Its own reading filters that.
+            alt(22 * S),
         ]);
-        let laps = read(&events);
-        assert_eq!(times(&laps), vec![20 * S]);
-        assert_eq!(laps.alternates.len(), 1);
+        let filters = LapFilters {
+            min_lap_micros: Some(5 * S),
+            ..LapFilters::default()
+        };
+        assert!(compared_with(&events, filters).missed.is_empty());
+        // With no minimum lap it is a pass like any other, and the marshal is shown it.
+        assert_eq!(compared(&events).missed.len(), 1);
     }
 
     #[test]
-    fn a_crossing_from_an_alternate_before_the_start_is_left_out_like_any_other() {
+    fn a_minimum_lap_under_a_second_narrows_what_counts_as_the_same_pass() {
         let mut events = opening(timing());
-        events.extend([alt(4 * S), alt(10 * S), alt(20 * S)]);
+        events.extend([
+            primary(10 * S),
+            alt(10 * S),
+            alt(10 * S + 900_000),
+            alt(11 * S + 800_000),
+            alt(12 * S + 700_000),
+        ]);
         let filters = LapFilters {
-            start_at: Some(SourceTime::from_micros(5 * S + PRIMARY_OFFSET)),
+            min_lap_micros: Some(500_000),
             ..LapFilters::default()
         };
-        let laps = read_with(&events, filters);
-        assert_eq!(times(&laps), vec![10 * S]);
-        assert_eq!(laps.uncounted[0].why, Uncounted::BeforeStart);
-        assert_eq!(laps.alternates[0].used, AlternateUse::Uncounted);
+        // Whoop laps under a second: each of the alternate's later passes is its own.
+        let compared = compared_with(&events, filters);
+        assert_eq!(compared.missed.len(), 3);
+        assert_eq!(compared.passes, 4);
+        assert_eq!(hits(&compared)[..2], [("oft", 1), ("alt", 4)]);
     }
 
     #[test]
-    fn timed_from_the_tone_an_alternate_can_end_lap_one() {
+    fn there_is_no_comparison_against_a_counted_timer_that_started_again() {
         let mut events = opening(timing());
-        events.extend([alt(12 * S), primary(22 * S)]);
-        let filters = LapFilters {
-            start_at: Some(SourceTime::from_micros(5 * S + PRIMARY_OFFSET)),
-            first_lap: FirstLap::FromTone,
-            ..LapFilters::default()
-        };
-        assert_eq!(times(&read_with(&events, filters)), vec![7 * S, 10 * S]);
+        events.extend([
+            session("oft", "first"),
+            primary(10 * S),
+            alt(10 * S),
+            session("oft", "second"),
+            primary(20 * S),
+            alt(20 * S),
+        ]);
+        let laps = fold(&events);
+        // Its later crossings are on a clock nothing can be laid beside.
+        let none = laps.compare(&race(), &id("oft"), &seat0(), LapFilters::default());
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn two_alternates_that_heard_the_same_missed_pass_list_it_once() {
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            alt(20 * S),
+            alt2(20 * S + 50_000),
+            primary(30 * S),
+        ]);
+        let compared = compared(&events);
+        assert_eq!(compared.missed.len(), 1);
+        assert_eq!(compared.missed[0].timer, id("alt"));
+        assert_eq!(compared.passes, 3);
+        assert_eq!(hits(&compared), vec![("oft", 2), ("alt", 1), ("alt2", 1)]);
+    }
+
+    #[test]
+    fn with_an_alternate_counted_the_primary_is_the_one_compared_against_it() {
+        let mut events = opening(timing());
+        events.extend([
+            primary(10 * S),
+            alt(10 * S),
+            primary(20 * S),
+            alt(30 * S),
+            primary(30 * S),
+            count_from("alt"),
+        ]);
+        let compared = compared(&events);
+        assert_eq!(compared.passes, 3);
+        assert_eq!(compared.missed.len(), 1);
+        assert_eq!(compared.missed[0].timer, id("oft"));
+        assert_eq!(compared.missed[0].at, at(20 * S));
+        assert_eq!(hits(&compared)[..2], [("oft", 3), ("alt", 2)]);
+    }
+
+    #[test]
+    fn a_timer_whose_clock_cannot_be_laid_beside_the_primarys_is_left_out_of_the_comparison() {
+        let mut events = opening(timing());
+        events.extend([primary(10 * S), alt(10 * S), alt2(15 * S), primary(20 * S)]);
+        let mut laps = fold(&events);
+        laps.starts.remove(&(race(), id("alt2")));
+        let compared = laps
+            .compare(&race(), &id("oft"), &seat0(), LapFilters::default())
+            .unwrap();
+        assert_eq!(hits(&compared), vec![("oft", 2), ("alt", 1)]);
+        assert!(compared.missed.is_empty());
+    }
+
+    #[test]
+    fn there_is_nothing_to_compare_without_an_alternate_or_on_another_timers_seat() {
+        let events = vec![started(None), primary(10 * S), primary(20 * S)];
+        let none = fold(&events).compare(&race(), &id("oft"), &seat0(), LapFilters::default());
+        assert_eq!(none, None);
+        let mut events = opening(timing());
+        events.push(primary(10 * S));
+        let other = fold(&events).compare(
+            &race(),
+            &id("alt"),
+            &SeatRef("0".into()),
+            LapFilters::default(),
+        );
+        assert_eq!(other, None);
     }
 
     // --- Split gates --------------------------------------------------------------
@@ -2480,7 +2693,6 @@ mod timing_tests {
         events.extend([primary(10 * S), split("s1", 14 * S), split("s2", 17 * S)]);
         let laps = read(&events);
         assert_eq!(laps.lap_count(), 0);
-        assert!(laps.alternates.is_empty());
         assert_eq!(fold(&events).seats(&race()).len(), 1);
     }
 
@@ -2617,13 +2829,14 @@ mod timing_tests {
     }
 
     #[test]
-    fn a_lap_ended_by_an_alternate_has_its_splits_too() {
+    fn laps_read_from_an_alternate_have_their_splits_too() {
         let mut events = opening(timing());
         events.extend([
-            primary(10 * S),
+            alt(10 * S),
             split("s1", 14 * S),
             alt(20 * S),
             split("s1", 23 * S),
+            count_from("alt"),
         ]);
         let splits = splits_of(&events);
         assert_eq!(splits.len(), 2);

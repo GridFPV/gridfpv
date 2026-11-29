@@ -27,6 +27,10 @@ import {
   partsOf,
   profileInUse,
   removeSplit,
+  clockTrouble,
+  clockTroubleIn,
+  CLOCK_TROUBLE_MICROS,
+  timersIn,
   roleLabel,
   roleOf,
   roleValue,
@@ -39,8 +43,6 @@ import {
   splitCells,
   splitsInTheAir,
   splitsOfLap,
-  standInCount,
-  standInFor,
   topSpeeds,
   trapStretch,
   trapTrouble
@@ -409,7 +411,8 @@ const TIMING: RaceTimingView = {
   traps: [
     { name: 'Straight', from: 0, to: 1, distance_mm: 25_000 },
     { name: 'Home', from: 2, to: 0, distance_mm: 40_000 }
-  ]
+  ],
+  lap_timer: 'nh'
 };
 
 const lap = (
@@ -423,11 +426,8 @@ const lap = (
   speeds: speeds.map(([trap, mm_per_s]) => ({ trap, micros: 1, mm_per_s }))
 });
 
-type Seat = Pick<RaceSeatView, 'alternates' | 'splits'>;
-const seat = (splits: LapSplitsView[], alternates: Seat['alternates'] = []): Seat => ({
-  splits,
-  alternates
-});
+type Seat = Pick<RaceSeatView, 'splits'>;
+const seat = (splits: LapSplitsView[]): Seat => ({ splits });
 
 describe('a race’s speed unit', () => {
   it('is the one the race was started with, and km/h for a race with no other timers', () => {
@@ -667,23 +667,76 @@ describe('finding a lap’s splits', () => {
   });
 });
 
-describe('stand-ins', () => {
-  const heard = seat(
-    [],
-    [
-      { crossing: 5, at: 1, adapter: 'b1', used: 'Seconded' },
-      { crossing: 9, at: 2, adapter: 'b1', used: 'Counted' },
-      { crossing: 12, at: 3, adapter: 'b4', used: 'Uncounted' }
-    ]
-  );
+describe('a timer’s clock warning', () => {
+  const on = (clock_error_micros?: number) => ({ connected: true, clock_error_micros });
+  const TWO = { ...FIELD, alternates: ['b1'], splits: [] };
 
-  it('name the alternate only for a pass the primary missed', () => {
-    expect(standInFor(heard, 9)).toBe('b1');
-    expect(standInFor(heard, 5)).toBeUndefined();
-    expect(standInFor(heard, 12)).toBeUndefined();
-    expect(standInFor(heard, 77)).toBeUndefined();
-    expect(standInCount(heard)).toBe(1);
-    expect(standInCount(seat([]))).toBe(0);
+  it('warns at more than 5 ms, as a named threshold', () => {
+    expect(CLOCK_TROUBLE_MICROS).toBe(5_000);
+  });
+
+  it('says a connected timer’s clock is not measured yet', () => {
+    expect(clockTrouble(on())).toBe('Clock not measured yet.');
+    expect(clockTrouble({ connected: true })).toBe('Clock not measured yet.');
+  });
+
+  it('says nothing at or under the threshold', () => {
+    expect(clockTrouble(on(0))).toBeUndefined();
+    expect(clockTrouble(on(800))).toBeUndefined();
+    expect(clockTrouble(on(CLOCK_TROUBLE_MICROS))).toBeUndefined();
+  });
+
+  it('says how well the clock is known when that is worse than the threshold', () => {
+    expect(clockTrouble(on(CLOCK_TROUBLE_MICROS + 1))).toBe(
+      'Clock only known to within 6 ms. Split times and speeds may be off.'
+    );
+    expect(clockTrouble(on(12_000))).toBe(
+      'Clock only known to within 12 ms. Split times and speeds may be off.'
+    );
+    expect(clockTrouble(on(12_400))).toBe(
+      'Clock only known to within 13 ms. Split times and speeds may be off.'
+    );
+  });
+
+  it('says nothing for a timer that is not connected, or not known', () => {
+    expect(clockTrouble({ connected: false })).toBeUndefined();
+    expect(clockTrouble({ connected: false, clock_error_micros: 50_000 })).toBeUndefined();
+    expect(clockTrouble(undefined)).toBeUndefined();
+  });
+
+  it('lists every timer of a timing once: primary, alternates, split gates', () => {
+    expect(timersIn(undefined)).toEqual([]);
+    expect(timersIn(emptyProfile('x'))).toEqual([]);
+    expect(timersIn(oneTimer('nh'))).toEqual(['nh']);
+    expect(
+      timersIn({
+        ...TWO,
+        splits: [
+          { name: 'Far', timers: ['s1', 's2'] },
+          { name: 'Tree', timers: ['s1'] }
+        ]
+      })
+    ).toEqual(['nh', 'b1', 's1', 's2']);
+  });
+
+  it('warns about a timer that has a part in a timing with another timer', () => {
+    expect(clockTroubleIn(TWO, 'nh', on())).toBe('Clock not measured yet.');
+    expect(clockTroubleIn(TWO, 'b1', on(9_000))).toMatch(/^Clock only known to within 9 ms\./);
+    const split = { ...oneTimer('nh'), splits: [{ name: 'Far', timers: ['s1'] }] };
+    expect(clockTroubleIn(split, 's1', on())).toBe('Clock not measured yet.');
+    expect(clockTroubleIn(split, 'nh', on())).toBe('Clock not measured yet.');
+  });
+
+  it('does not warn about a timer alone: its lap times are on its own clock', () => {
+    expect(clockTroubleIn(oneTimer('nh'), 'nh', on())).toBeUndefined();
+    expect(clockTroubleIn(oneTimer('nh'), 'nh', on(90_000))).toBeUndefined();
+  });
+
+  it('does not warn about a timer with no part, a good clock, no timing, or no connection', () => {
+    expect(clockTroubleIn(TWO, 'other', on())).toBeUndefined();
+    expect(clockTroubleIn(TWO, 'b1', on(1_000))).toBeUndefined();
+    expect(clockTroubleIn(undefined, 'nh', on())).toBeUndefined();
+    expect(clockTroubleIn(TWO, 'b1', { connected: false })).toBeUndefined();
   });
 });
 

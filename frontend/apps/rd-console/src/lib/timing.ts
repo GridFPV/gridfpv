@@ -290,24 +290,6 @@ export function trapStretch(
   return `${gateName(timing, trap.from)} to ${gateName(timing, trap.to)}, ${formatMetres(trap.distance_mm)} m`;
 }
 
-/**
- * The alternate timer whose crossing stands in for a pass the primary missed, for the lap
- * (or hole shot) that `crossing` made. `undefined` for a pass the primary heard.
- */
-export function standInFor(
-  seat: Pick<RaceSeatView, 'alternates'>,
-  crossing: LogRef
-): AdapterId | undefined {
-  return seat.alternates.find(
-    (alternate) => alternate.crossing === crossing && alternate.used === 'Counted'
-  )?.adapter;
-}
-
-/** How many of a seat's passes were heard by an alternate only. */
-export function standInCount(seat: Pick<RaceSeatView, 'alternates'>): number {
-  return seat.alternates.filter((alternate) => alternate.used === 'Counted').length;
-}
-
 /** The split times and speeds of the lap that `crossing` ended. */
 export function splitsOfLap(
   seat: Pick<RaceSeatView, 'splits'>,
@@ -534,6 +516,54 @@ export function followTrouble(
     trouble: `${name} is not on the primary's channels.`,
     detail: status.follow_problem
   };
+}
+
+/**
+ * How far off a timer's clock may be before a console warns: 5 ms, in microseconds. Past
+ * this, a time measured between two timers (a split, a speed) is not to be trusted.
+ */
+export const CLOCK_TROUBLE_MICROS = 5_000;
+
+/**
+ * A short warning about a connected timer's clock, or `undefined` when there is nothing to
+ * say: it is not measured yet, or it is known only to worse than
+ * {@link CLOCK_TROUBLE_MICROS}. A timer that is not connected has the bigger problem, and
+ * says that instead.
+ */
+export function clockTrouble(
+  status: Pick<TimerStatus, 'connected' | 'clock_error_micros'> | undefined
+): string | undefined {
+  if (!status?.connected) return undefined;
+  const error = status.clock_error_micros;
+  if (error === undefined) return 'Clock not measured yet.';
+  if (error <= CLOCK_TROUBLE_MICROS) return undefined;
+  return `Clock only known to within ${Math.ceil(error / 1000)} ms. Split times and speeds may be off.`;
+}
+
+/** Every timer with a part in a timing: the primary, the alternates, then the split gates'. */
+export function timersIn(parts: TimingParts | undefined): AdapterId[] {
+  if (!parts) return [];
+  const all = [
+    ...(parts.primary === undefined ? [] : [parts.primary]),
+    ...parts.alternates,
+    ...parts.splits.flatMap((gate) => gate.timers)
+  ];
+  return [...new Set(all)];
+}
+
+/**
+ * The clock warning for one timer of a timing (see {@link clockTrouble}). Only for a timer
+ * that has a part in a timing with another timer in it: a timer alone times its laps on
+ * its own clock, so how far that clock is from the Director's does not matter.
+ */
+export function clockTroubleIn(
+  parts: TimingParts | undefined,
+  timer: AdapterId,
+  status: Pick<TimerStatus, 'connected' | 'clock_error_micros'> | undefined
+): string | undefined {
+  const timers = timersIn(parts);
+  if (timers.length < 2 || !timers.includes(timer)) return undefined;
+  return clockTrouble(status);
 }
 
 /**

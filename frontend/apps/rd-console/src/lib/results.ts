@@ -17,6 +17,7 @@ import type {
 import type { Names } from './names.js';
 import { bestLapRun, consecutiveLaps, holeShot, type LapRun } from './overlay.js';
 import { isHeat, phaseTree } from './phases.js';
+import { livePlace } from './run.js';
 import { lapTiming, topSpeeds, type SpeedCell, type SplitCell } from './timing.js';
 
 /** A phase the Results page can show, with its place in the tree spelled out. */
@@ -313,7 +314,7 @@ export function raceDetail(race: RaceView, names: Names, runLength?: number): Ra
         seat.pilot === undefined
           ? names.seat(seat.adapter, seat.seat, index)
           : names.pilot(seat.pilot),
-      place: seat.finish,
+      place: livePlace(race, seat),
       laps: counted.length,
       bestLapMicros: seat.best_lap_micros ?? fastest,
       bestRun,

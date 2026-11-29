@@ -24,7 +24,6 @@
   import type { LapRun } from '../lib/overlay.js';
   import type { PilotId } from '@gridfpv/types';
   import { cardLaps, runLapsLabel, type SeatRow } from '../lib/run.js';
-  import StandInMark from './StandInMark.svelte';
 
   let {
     row,
@@ -189,18 +188,11 @@
       {/if}
     </p>
   {/if}
-  {#if row.laps.length > 0 || row.holeShotStandIn !== undefined}
+  {#if row.laps.length > 0}
     <ol class="laps" aria-label="Laps for {row.seatName}">
-      {#if row.holeShotStandIn !== undefined && listed.hidden === 0}
-        <li data-lap="hs">
-          <span class="n">HS</span><StandInMark timer={row.holeShotStandIn} />
-        </li>
-      {/if}
       {#each listed.laps as shown (shown.lap.crossing)}
-        {@const standIn = row.standIns?.get(shown.lap.crossing)}
         <li class:best={shown.best} class:in-run={shown.inRun} data-lap={shown.number}>
-          <span class="n">{shown.number}</span>{formatMicros(shown.lap.micros)}{#if standIn}
-            <StandInMark timer={standIn} />{/if}
+          <span class="n">{shown.number}</span>{formatMicros(shown.lap.micros)}
         </li>
       {/each}
     </ol>

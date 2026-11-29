@@ -817,3 +817,53 @@ describe('Save to Setup', () => {
     expect(within(dialog()).getByLabelText('Save as')).toHaveValue('');
   });
 });
+
+describe('the clock warning beside a timer’s part', () => {
+  const WARNED = 'Clock only known to within 12 ms. Split times and speeds may be off.';
+  const partRow = (name: string) =>
+    within(card().getByRole('list', { name: 'Timer parts' })).getByRole('listitem', { name });
+  const mark = (name: string) => within(partRow(name)).queryByTestId('clock-warning');
+  const withClocks = (gate?: number, backup?: number, far?: number): TimerView[] => [
+    timerView(GATE.timer.id, 'Gate', 4, { clock_error_micros: gate }),
+    timerView(BACKUP.timer.id, 'Backup', 4, { clock_error_micros: backup }),
+    timerView(FAR.timer.id, 'Far Gate', 1, { clock_error_micros: far })
+  ];
+
+  it('marks each timer of the timing whose clock is unmeasured or poorly known, words in the tooltip', async () => {
+    await open({ timing: FIELD_PARTS, timers: withClocks(300, undefined, 12_000) });
+    expect(mark('Gate')).toBeNull();
+    expect(mark('Backup')).toHaveAttribute('title', 'Clock not measured yet.');
+    expect(mark('Far Gate')).toHaveAttribute('title', WARNED);
+    expect(mark('Far Gate')).toHaveAccessibleName(WARNED);
+    // A mark, not a sentence on the page.
+    expect(card().queryByText(/Clock/)).toBeNull();
+    expectNoRawIds();
+  });
+
+  it('marks nothing when every clock is known well enough', async () => {
+    await open({ timing: FIELD_PARTS, timers: withClocks(300, 5_000, 0) });
+    expect(card().queryByTestId('clock-warning')).toBeNull();
+  });
+
+  it('does not mark a timer that has no part in the timing', async () => {
+    const two: EventTiming = { ...only(GATE), alternates: [BACKUP.timer.id] };
+    await open({ timing: two, timers: withClocks(undefined, undefined, undefined) });
+    expect(mark('Gate')).not.toBeNull();
+    expect(mark('Backup')).not.toBeNull();
+    expect(mark('Far Gate')).toBeNull();
+  });
+
+  it('does not mark a timer that times the event alone', async () => {
+    await open({ timing: only(GATE), timers: withClocks(undefined, undefined, 90_000) });
+    expect(card().getByRole('list', { name: 'Timer parts' })).toBeVisible();
+    expect(card().queryByTestId('clock-warning')).toBeNull();
+  });
+
+  it('does not mark a timer that is not connected', async () => {
+    const down = withClocks(300, undefined, undefined);
+    down[1] = { ...down[1], status: { connected: false, seats: [] } };
+    await open({ timing: FIELD_PARTS, timers: down });
+    expect(mark('Backup')).toBeNull();
+    expect(mark('Far Gate')).not.toBeNull();
+  });
+});

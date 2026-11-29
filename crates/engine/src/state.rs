@@ -83,6 +83,10 @@ pub enum Refusal {
     PassWindowTooLong,
     #[error("that crossing is not part of race {0:?}")]
     NotACrossing(RaceId),
+    #[error("race {0:?} is not timed by that timer at the start/finish")]
+    NotALapTimer(RaceId),
+    #[error("race {0:?} is counted from that timer already")]
+    LapTimerUnchanged(RaceId),
     #[error("that seat is not in the lineup of race {0:?}")]
     SeatNotInRace(RaceId),
     #[error("pilot {pilot:?} is not in race {race:?}")]
@@ -170,6 +174,9 @@ pub struct EventState {
     /// with the run of that clock it was placed on (a timer that restarts begins its clock
     /// again).
     pub starts_on_timer: BTreeMap<(RaceId, AdapterId), (SourceTime, u32)>,
+    /// The timers that are away: each one that dropped its link and has not come back,
+    /// with when it dropped (server clock, microseconds).
+    pub away_since: BTreeMap<AdapterId, i64>,
     /// For a running first-to-N race whose pilots have all finished: when the last of them
     /// did, on the Director's clock. Cleared if a ruling takes a finish away.
     pub all_finished_at: BTreeMap<RaceId, i64>,
@@ -203,6 +210,11 @@ pub struct EventState {
     pub applied: u64,
 }
 
+/// How long a race's primary may be away before the race's laps go over to an
+/// alternate: three seconds, in microseconds. Long enough that a blip in the link is not
+/// a failure, short enough that the live lap counts are not left standing.
+pub const PRIMARY_AWAY_MICROS: i64 = 3_000_000;
+
 impl EventState {
     /// An empty state.
     pub fn new() -> Self {
@@ -220,6 +232,9 @@ impl EventState {
         self.laps.apply(offset, event);
         self.rulings.apply(event);
         self.check_ins.apply(offset, recorded_at, event);
+        if let Event::Pass(pass) = event {
+            self.away_since.remove(&pass.adapter);
+        }
         // A pass an alternate heard is a pass on the lineup's seat, for who is still flying.
         if let Event::Pass(pass) = event
             && pass.gate.is_lap_gate()
@@ -296,9 +311,20 @@ impl EventState {
                 ..
             } => {
                 self.clock_offsets.insert(adapter.clone(), *offset_micros);
+                self.away_since.remove(adapter);
                 // A timer measured after the start still places that start, if nothing
                 // had placed it yet.
                 self.place_starts();
+            }
+            Event::AdapterDisconnected { adapter } => {
+                if let Some(at) = recorded_at {
+                    self.away_since.entry(adapter.clone()).or_insert(at);
+                }
+            }
+            // A timer that says anything is not away, whatever this log last heard: the
+            // word that it came back may have gone to another event's log.
+            Event::AdapterConnected { adapter } | Event::SeatSeen { adapter, .. } => {
+                self.away_since.remove(adapter);
             }
             Event::SessionStarted { adapter, .. } => {
                 // The timer started up: its clock began again, so the old offset is for a
@@ -738,12 +764,15 @@ impl EventState {
                 let Some(offset) = self.clock_offsets.get(adapter) else {
                     continue;
                 };
-                self.starts_on_timer
+                let placed = *self
+                    .starts_on_timer
                     .entry((race.setup.race.clone(), adapter.clone()))
                     .or_insert((
                         SourceTime::from_micros(started_at + offset),
                         self.laps.clock_run(adapter),
                     ));
+                self.laps
+                    .note_start(&race.setup.race, adapter, placed.0, placed.1);
             }
         }
     }
@@ -822,6 +851,19 @@ impl EventState {
                             ));
                         }
                     }
+                    if let Some((at, timer)) = self.switch_due(race)
+                        && at <= now
+                        && end.is_none_or(|end| at < end)
+                    {
+                        out.push((
+                            at,
+                            Event::LapTimerSet {
+                                race: race.setup.race.clone(),
+                                timer,
+                                auto: true,
+                            },
+                        ));
+                    }
                     if let Some(end) = end.filter(|at| *at <= now) {
                         out.push((
                             end,
@@ -834,7 +876,41 @@ impl EventState {
                 _ => {}
             }
         }
+        out.sort_by_key(|(at, _)| *at);
         out
+    }
+
+    /// When a running race's laps go over to an alternate by themselves, and which one.
+    ///
+    /// - The primary's link dropped **during this race** and has been down for
+    ///   [`PRIMARY_AWAY_MICROS`]. A primary that was already away at the start is the
+    ///   director's to deal with: this log may simply not have heard it come back.
+    /// - The alternate is known to be there: its start of this race was placed on its
+    ///   clock (so it was measured, and its laps can be read), and its link is not down.
+    /// - Nobody, and nothing, has set the race's lap timer yet: it happens once, and from
+    ///   then on the choice is a person's.
+    fn switch_due(&self, race: &Race) -> Option<(i64, AdapterId)> {
+        let timing = race.setup.timing.as_ref()?;
+        let id = &race.setup.race;
+        if self.laps.lap_timer_was_set(id) {
+            return None;
+        }
+        let started = race.started_at?;
+        let away = *self.away_since.get(&timing.primary)?;
+        if away < started {
+            return None;
+        }
+        let timer = timing
+            .alternates
+            .iter()
+            .map(|source| &source.adapter)
+            .find(|adapter| {
+                !self.away_since.contains_key(*adapter)
+                    && self
+                        .starts_on_timer
+                        .contains_key(&(id.clone(), (*adapter).clone()))
+            })?;
+        Some((away + PRIMARY_AWAY_MICROS, timer.clone()))
     }
 
     /// The next moment [`EventState::due`] will have something new, if any.
@@ -848,10 +924,8 @@ impl EventState {
                         .started_at
                         .and_then(|started| self.runs_out(race, started));
                     let idle = self.idle_seats(race).into_iter().map(|(at, _, _)| at).min();
-                    match (end, idle) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    }
+                    let switch = self.switch_due(race).map(|(at, _)| at);
+                    [end, idle, switch].into_iter().flatten().min()
                 }
                 _ => None,
             })
@@ -1161,6 +1235,24 @@ impl EventState {
                 self.open_race(race)?;
                 if !self.laps.is_crossing_of(race, crossing) {
                     return Err(Refusal::NotACrossing(race.clone()));
+                }
+                Ok(())
+            }
+            Event::LapTimerSet { race, timer, .. } => {
+                let found = self.open_race(race)?;
+                let timed = found.setup.timing.as_ref().is_some_and(|timing| {
+                    &timing.primary == timer
+                        || timing.alternates.iter().any(|a| &a.adapter == timer)
+                });
+                if !timed {
+                    return Err(Refusal::NotALapTimer(race.clone()));
+                }
+                let now = self
+                    .laps
+                    .lap_timer(race)
+                    .or(found.setup.timing.as_ref().map(|timing| &timing.primary));
+                if now == Some(timer) {
+                    return Err(Refusal::LapTimerUnchanged(race.clone()));
                 }
                 Ok(())
             }
@@ -3171,6 +3263,377 @@ mod tests {
         director.now = 219 * S;
         director.catch_up();
         assert!(stints_of(&director, "seat-0")[0].1);
+        assert_eq!(director.replayed(), director.state);
+    }
+
+    /// An open race on `oft`, told its alternates as the Director starts it, at time 0.
+    fn race_with_alternates(alternates: &[&str]) -> Director {
+        use gridfpv_events::{RaceTiming, SeatPair, TimingSource};
+        let mut format = format(EndCondition::Open, 0);
+        format.ranking = None;
+        let mut director = Director::default();
+        director
+            .record(Event::PhaseDefined {
+                def: PhaseDef {
+                    id: pid("heat"),
+                    label: "Practice".into(),
+                    parent: None,
+                    kind: PhaseKind::Heat {
+                        lineup: vec![HeatSeat {
+                            adapter: oft(),
+                            seat: SeatRef("seat-0".into()),
+                            source: SeatSource::Open,
+                        }],
+                    },
+                    format: Some(format),
+                    false_start_limit: None,
+                    display_hint: None,
+                    class: None,
+                },
+            })
+            .unwrap();
+        director.append(
+            0,
+            Event::RaceStarted {
+                setup: RaceSetup {
+                    race: rid("heat#1"),
+                    heat: pid("heat"),
+                    lineup: vec![LineupEntry {
+                        adapter: oft(),
+                        seat: SeatRef("seat-0".into()),
+                        pilot: None,
+                    }],
+                    owner: StartOwner::Grid,
+                    timing: Some(RaceTiming {
+                        primary: oft(),
+                        alternates: alternates
+                            .iter()
+                            .map(|name| TimingSource {
+                                adapter: AdapterId((*name).into()),
+                                gate: GateIndex::LAP,
+                                seats: vec![SeatPair {
+                                    seat: SeatRef("seat-0".into()),
+                                    theirs: SeatRef("0".into()),
+                                }],
+                            })
+                            .collect(),
+                        splits: Vec::new(),
+                        traps: Vec::new(),
+                        speed_unit: Default::default(),
+                    }),
+                },
+            },
+        );
+        // Each alternate is connected and measured, so its start of the race is placed.
+        for name in alternates {
+            director.append(
+                0,
+                Event::ClockOffset {
+                    adapter: AdapterId((*name).into()),
+                    offset_micros: 0,
+                    error_micros: 500,
+                },
+            );
+        }
+        director
+    }
+
+    fn away(director: &mut Director, adapter: &str, at: i64) {
+        director.append(
+            at,
+            Event::AdapterDisconnected {
+                adapter: AdapterId(adapter.into()),
+            },
+        );
+    }
+
+    fn back(director: &mut Director, adapter: &str, at: i64) {
+        director.append(
+            at,
+            Event::AdapterConnected {
+                adapter: AdapterId(adapter.into()),
+            },
+        );
+    }
+
+    /// Every lap timer switch in the log: the timer, whether Grid did it, and when.
+    fn switches(director: &Director) -> Vec<(String, bool, i64)> {
+        director
+            .log
+            .iter()
+            .filter_map(|(at, event)| match event {
+                Event::LapTimerSet { timer, auto, .. } => {
+                    Some((timer.0.clone(), *auto, at.unwrap()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn count_from(director: &mut Director, timer: &str) -> Result<(), Refusal> {
+        director.record(Event::LapTimerSet {
+            race: rid("heat#1"),
+            timer: AdapterId(timer.into()),
+            auto: false,
+        })
+    }
+
+    #[test]
+    fn a_primary_away_for_three_seconds_mid_race_hands_the_laps_to_the_alternate() {
+        let mut director = race_with_alternates(&["alt"]);
+        away(&mut director, "oft", 20 * S);
+        assert_eq!(director.state.next_due(), Some(23 * S));
+        director.now = 22 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+        director.now = 40 * S;
+        director.catch_up();
+        // Stamped with the moment it fell due, however late anyone looked.
+        assert_eq!(switches(&director), vec![("alt".to_owned(), true, 23 * S)]);
+        let race = rid("heat#1");
+        assert_eq!(
+            director.state.laps.lap_timer(&race),
+            Some(&AdapterId("alt".into()))
+        );
+        assert!(director.state.laps.lap_timer_is_auto(&race));
+        // Once is all: nothing more falls due, and looking again adds nothing.
+        assert_eq!(director.state.next_due(), None);
+        director.now = 100 * S;
+        director.catch_up();
+        assert_eq!(switches(&director).len(), 1);
+        assert_eq!(director.replayed(), director.state);
+    }
+
+    #[test]
+    fn a_primary_that_is_back_inside_three_seconds_keeps_the_laps() {
+        let mut director = race_with_alternates(&["alt"]);
+        away(&mut director, "oft", 20 * S);
+        back(&mut director, "oft", 22 * S);
+        assert_eq!(director.state.next_due(), None);
+        director.now = 60 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+        // It drops again: the three seconds start again from there.
+        away(&mut director, "oft", 70 * S);
+        assert_eq!(director.state.next_due(), Some(73 * S));
+    }
+
+    #[test]
+    fn the_laps_go_to_the_first_alternate_that_is_still_there() {
+        let mut director = race_with_alternates(&["alt", "alt2"]);
+        away(&mut director, "alt", 5 * S);
+        away(&mut director, "oft", 20 * S);
+        director.now = 30 * S;
+        director.catch_up();
+        assert_eq!(switches(&director), vec![("alt2".to_owned(), true, 23 * S)]);
+    }
+
+    #[test]
+    fn with_every_alternate_away_too_nothing_is_switched_until_one_is_back() {
+        let mut director = race_with_alternates(&["alt"]);
+        away(&mut director, "alt", 5 * S);
+        away(&mut director, "oft", 20 * S);
+        assert_eq!(director.state.next_due(), None);
+        director.now = 30 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+        back(&mut director, "alt", 31 * S);
+        director.now = 32 * S;
+        director.catch_up();
+        // The primary has been away long enough already.
+        assert_eq!(switches(&director), vec![("alt".to_owned(), true, 23 * S)]);
+    }
+
+    #[test]
+    fn a_primary_that_was_already_away_at_the_start_is_left_to_the_director() {
+        // This log heard the primary drop long ago. It may have come back while another
+        // event was open, so that is no reason to take a race away from it.
+        let mut director = Director::default();
+        away(&mut director, "oft", -60 * S);
+        let started = race_with_alternates(&["alt"]);
+        for (at, event) in started.log {
+            director.append(at.unwrap_or(0), event);
+        }
+        assert_eq!(director.state.next_due(), None);
+        director.now = 60 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+    }
+
+    #[test]
+    fn an_alternate_nobody_has_heard_from_is_not_switched_to() {
+        use gridfpv_events::{SeatPair, TimingSource};
+        // The alternate is named by the race and was never connected or measured.
+        let mut director = race_with_alternates(&[]);
+        let mut log = std::mem::take(&mut director.log);
+        for (_, event) in &mut log {
+            if let Event::RaceStarted { setup } = event {
+                setup.timing.as_mut().unwrap().alternates = vec![TimingSource {
+                    adapter: AdapterId("alt".into()),
+                    gate: GateIndex::LAP,
+                    seats: vec![SeatPair {
+                        seat: SeatRef("seat-0".into()),
+                        theirs: SeatRef("0".into()),
+                    }],
+                }];
+            }
+        }
+        let mut director = Director::default();
+        for (at, event) in log {
+            director.append(at.unwrap_or(0), event);
+        }
+        away(&mut director, "oft", 20 * S);
+        assert_eq!(director.state.next_due(), None);
+        director.now = 60 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+    }
+
+    #[test]
+    fn a_timer_that_says_anything_is_not_away_whatever_the_log_last_heard() {
+        let mut director = race_with_alternates(&["alt"]);
+        away(&mut director, "oft", 20 * S);
+        // No word that it connected again reached this log, but it is plainly there.
+        director.now = 21 * S;
+        director.cross("seat-0", 21 * S);
+        assert_eq!(director.state.next_due(), None);
+        director.now = 60 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+    }
+
+    #[test]
+    fn once_a_person_has_chosen_the_lap_timer_grid_never_switches_it() {
+        let mut director = race_with_alternates(&["alt"]);
+        count_from(&mut director, "alt").unwrap();
+        count_from(&mut director, "oft").unwrap();
+        away(&mut director, "oft", 20 * S);
+        assert_eq!(director.state.next_due(), None);
+        director.now = 60 * S;
+        director.catch_up();
+        assert!(switches(&director).iter().all(|(_, auto, _)| !auto));
+        assert_eq!(director.state.laps.lap_timer(&rid("heat#1")), None);
+    }
+
+    #[test]
+    fn a_person_can_switch_back_after_grid_switched_and_grid_leaves_it_there() {
+        let mut director = race_with_alternates(&["alt"]);
+        away(&mut director, "oft", 20 * S);
+        director.now = 30 * S;
+        director.catch_up();
+        count_from(&mut director, "oft").unwrap();
+        let race = rid("heat#1");
+        assert_eq!(director.state.laps.lap_timer(&race), None);
+        assert!(!director.state.laps.lap_timer_is_auto(&race));
+        director.now = 90 * S;
+        director.catch_up();
+        assert_eq!(switches(&director).len(), 2);
+    }
+
+    #[test]
+    fn a_race_that_stops_before_the_three_seconds_are_up_is_not_switched() {
+        let mut director = race_with_alternates(&["alt"]);
+        away(&mut director, "oft", 20 * S);
+        director.append(
+            21 * S,
+            Event::RaceStopped {
+                race: rid("heat#1"),
+            },
+        );
+        director.now = 60 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+    }
+
+    #[test]
+    fn a_race_with_no_alternate_has_nowhere_to_switch_to() {
+        let mut director = race_with_alternates(&[]);
+        away(&mut director, "oft", 20 * S);
+        assert_eq!(director.state.next_due(), None);
+        director.now = 60 * S;
+        director.catch_up();
+        assert!(switches(&director).is_empty());
+    }
+
+    #[test]
+    fn the_lap_timer_can_only_be_set_to_a_timer_at_the_races_start_finish_and_must_change() {
+        let mut director = race_with_alternates(&["alt"]);
+        assert_eq!(
+            count_from(&mut director, "oft"),
+            Err(Refusal::LapTimerUnchanged(rid("heat#1")))
+        );
+        assert_eq!(
+            count_from(&mut director, "somewhere"),
+            Err(Refusal::NotALapTimer(rid("heat#1")))
+        );
+        count_from(&mut director, "alt").unwrap();
+        assert_eq!(
+            count_from(&mut director, "alt"),
+            Err(Refusal::LapTimerUnchanged(rid("heat#1")))
+        );
+        count_from(&mut director, "oft").unwrap();
+        // A race with no alternates has only its primary.
+        let mut plain = race_with_alternates(&[]);
+        assert_eq!(
+            count_from(&mut plain, "alt"),
+            Err(Refusal::NotALapTimer(rid("heat#1")))
+        );
+        assert!(matches!(
+            plain.record(Event::LapTimerSet {
+                race: rid("nope"),
+                timer: oft(),
+                auto: false,
+            }),
+            Err(Refusal::Race(RaceError::UnknownRace(_)))
+        ));
+    }
+
+    #[test]
+    fn switched_to_the_alternate_its_crossings_are_the_laps_on_the_races_clock() {
+        let mut director = race_with_alternates(&["alt"]);
+        // The two clocks are a thousand seconds apart, measured before any pass: the
+        // alternate's is the Director's, the primary's a thousand seconds ahead.
+        director.append(
+            0,
+            Event::ClockOffset {
+                adapter: oft(),
+                offset_micros: 1_000 * S,
+                error_micros: 500,
+            },
+        );
+        for at in [10, 21, 33] {
+            director.append(
+                at * S,
+                Event::Pass(Pass {
+                    adapter: AdapterId("alt".into()),
+                    seat: SeatRef("0".into()),
+                    at: SourceTime::from_micros(at * S),
+                    sequence: None,
+                    gate: GateIndex::LAP,
+                    signal: None,
+                    race: Some(rid("heat#1")),
+                }),
+            );
+        }
+        let read = |director: &Director| {
+            let race = director.state.races.get(&rid("heat#1")).unwrap();
+            director.state.laps.seat(
+                &rid("heat#1"),
+                &oft(),
+                &SeatRef("seat-0".into()),
+                director.state.filters_for(race, &oft()),
+            )
+        };
+        assert_eq!(read(&director).lap_count(), 0);
+        count_from(&mut director, "alt").unwrap();
+        let laps = read(&director);
+        let times: Vec<i64> = laps.laps().map(|lap| lap.micros()).collect();
+        assert_eq!(times, vec![11 * S, 12 * S]);
+        // On the primary's clock, where the race's start is.
+        assert_eq!(
+            laps.hole_shot.unwrap().1,
+            SourceTime::from_micros(1_010 * S)
+        );
         assert_eq!(director.replayed(), director.state);
     }
 

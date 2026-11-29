@@ -6,7 +6,6 @@
  */
 import { expect } from 'vitest';
 import type {
-  AlternateCrossingView,
   LapSplitsView,
   LapView,
   Pilot,
@@ -66,15 +65,21 @@ export const timing = (
     { name: 'Home', from: 2, to: 0, distance_mm: 40_000 }
   ],
   speed_unit: unit,
+  lap_timer: MAIN,
+  heard: [
+    { timer: MAIN, heard: 5, passes: 6 },
+    { timer: BACKUP, heard: 6, passes: 6 },
+    { timer: SPARE, heard: 0, passes: 6 }
+  ],
   ...over
 });
 
 /**
  * The same timing as a visitor is given it: a spectator's or pilot's race view names no
- * alternate timer.
+ * alternate timer and no hit rate.
  */
 export const visitorTiming = (unit: SpeedUnit = 'Kmh'): RaceTimingView =>
-  timing(unit, { alternates: [] });
+  timing(unit, { alternates: [], heard: undefined });
 
 /** A counted lap from `from` to `to`, in seconds on the Director's clock. */
 export const flownLap = (
@@ -109,13 +114,6 @@ export const lapSplits = (
   speeds: speeds.map(([trap, mm_per_s]) => ({ trap, micros: 1, mm_per_s }))
 });
 
-const heard = (
-  crossing: number,
-  at: number,
-  used: AlternateCrossingView['used'],
-  adapter = BACKUP
-): AlternateCrossingView => ({ crossing, at: at * S, adapter, used });
-
 /**
  * Ace, on the main timer's first seat, finishing first.
  *
@@ -129,7 +127,9 @@ const heard = (
  *   once the race is stopped or saved, Ace's top speed there is lap 1's 72.0 km/h and the
  *   fastest through Straight is Bee's 79.2 km/h.
  *
- * The alternates stood in for the hole shot and lap 2. No Results page shows that.
+ * Backup heard the same passes (its own crossings 40 to 42) and one more at 25 s (crossing
+ * 30) that Main has no crossing for: a missed pass, not a lap. Spare heard one crossing
+ * (13) it did not count. No Results page shows any of that.
  */
 export const ace = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
   raceSeat(0, 'p-1a', {
@@ -141,11 +141,19 @@ export const ace = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
     laps: [flownLap(11, 1, 11), flownLap(12, 11, 19)],
     best_lap_micros: 8 * S,
     total_micros: 18 * S,
-    alternates: [
-      heard(10, 1, 'Counted'),
-      heard(11, 11, 'Seconded'),
-      heard(12, 19, 'Counted'),
-      heard(13, 19.2, 'Uncounted', SPARE)
+    missed: [{ crossing: 30, at: 25 * S, timer: BACKUP }],
+    other_timers: [
+      {
+        timer: BACKUP,
+        hole_shot: { crossing: 40, at: 1 * S },
+        laps: [flownLap(41, 1, 11), flownLap(42, 11, 19), flownLap(30, 19, 25)],
+        uncounted: []
+      },
+      {
+        timer: SPARE,
+        laps: [],
+        uncounted: [{ crossing: 13, at: 19.2 * S, why: 'UnderMinLap' }]
+      }
     ],
     splits: [
       lapSplits(
@@ -181,17 +189,29 @@ export const bee = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
     laps: [flownLap(21, 2, 11)],
     best_lap_micros: 9 * S,
     total_micros: 9 * S,
-    alternates: [heard(20, 2, 'Seconded'), heard(21, 11, 'Seconded')],
+    other_timers: [
+      {
+        timer: BACKUP,
+        hole_shot: { crossing: 50, at: 2 * S },
+        laps: [flownLap(51, 2, 11)],
+        uncounted: []
+      }
+    ],
     splits: [lapSplits(21, 2, [], [[0, 22_000]])],
     ...over
   });
 
 /** A seat as a visitor is given it: the same laps, splits and speeds, and no alternate. */
-export const forVisitor = (seat: RaceSeatView): RaceSeatView => ({ ...seat, alternates: [] });
+export const forVisitor = (seat: RaceSeatView): RaceSeatView => ({
+  ...seat,
+  missed: [],
+  other_timers: []
+});
 
 /** A seat as one timer gives it: nothing an alternate, a split gate or a trap gave. */
 export const onOneTimer = (seat: RaceSeatView): RaceSeatView => ({
   ...seat,
-  alternates: [],
+  missed: [],
+  other_timers: [],
   splits: []
 });

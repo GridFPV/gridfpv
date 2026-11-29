@@ -16,8 +16,9 @@ export type RaceTiming = {
  */
 primary: AdapterId, 
 /**
- * The **alternates**: other timers at the start/finish, first choice first. A pass
- * the primary did not hear counts from the first alternate that heard it.
+ * The **alternates**: other timers at the start/finish, first choice first. They
+ * listen to the whole race. Their crossings count only when the race's laps are
+ * switched to one of them ([`Event::LapTimerSet`]).
  */
 alternates?: Array<TimingSource>, 
 /**

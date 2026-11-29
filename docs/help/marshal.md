@@ -25,13 +25,21 @@ The video is the same for every seat. It is one recording of the whole race.
 
 ### More than one timer
 
-A race timed by a primary and an alternate has a **timer** box above the seats. It starts
-on the primary. Pick the alternate to see **its** signal for the seat, under the same
-laps. A line under the pilot says how many passes that timer heard.
+A race's laps come from **one** timer at the start/finish. That is the primary, unless
+the race was switched to an alternate.
 
-The laps are the same whichever timer you look at. A lap that only the alternate heard
-says **from** and that timer's name. Check it on the alternate's trace, and remove it if
-it is not a real pass.
+A race timed by a primary and an alternate has a **timer** box above the seats. It starts
+on the timer the laps are counted from, which is marked. Pick another timer to see what
+**it** heard: its laps and its signal. You can look, but you cannot change those laps.
+
+- **Count from**: counts the whole race from the timer you are looking at. Use it when the
+  primary stopped or went deaf. The laps are then that timer's own, from the first lap.
+  You can switch back.
+- If the primary **dropped out** during the race, Grid switches to the alternate by itself
+  and the page says so. Switch back if the primary was fine after all.
+- Next to the timer box is how many passes each timer heard, like **Gate 58/60**.
+- **Missed**: a pass another timer heard and the counted timer did not. It is not a lap.
+  Check it on that timer's trace. Press **Add** to make it a lap.
 
 Split times and speeds are not on this page. They are shown on the Run page.
 

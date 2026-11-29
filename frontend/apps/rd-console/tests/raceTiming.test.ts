@@ -1,12 +1,11 @@
 /**
  * A race on more than one timer, as the Run and Marshal pages show it (docs/primitives.md
- * §12.1): the lap an alternate timer stood in for, split times, speeds, and the fastest pass
- * through each trap. And the other half of the promise: a race on one timer shows none of it.
+ * §12.1): split times, speeds, and the fastest pass through each trap. What an alternate
+ * timer heard is the Marshal page's to look at, and is on no Run page card or table. And the other half of the promise: a race on one timer shows none of it.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import type {
-  AlternateCrossingView,
   EventMeta,
   EventView,
   LapSplitsView,
@@ -18,11 +17,16 @@ import type {
   SeatSignal,
   SpeedUnit
 } from '@gridfpv/types';
-import { lapRows, traceMarks } from '../src/lib/marshal.js';
+import { lapRows, seatAsHeardBy, traceMarks } from '../src/lib/marshal.js';
 import { buildNames } from '../src/lib/names.js';
+import { overlayRows } from '../src/lib/overlay.js';
+import { raceDetail } from '../src/lib/results.js';
 import {
   allLapRows,
   filterLapRows,
+  finishOrder,
+  lapTimerNotice,
+  livePlace,
   lapColumns,
   lapInTheAir,
   raceSeatRows,
@@ -88,6 +92,7 @@ const timing = (unit: SpeedUnit = 'Kmh', over: Partial<RaceTimingView> = {}): Ra
     { name: 'Home', from: 2, to: 0, distance_mm: 40_000 }
   ],
   speed_unit: unit,
+  lap_timer: MAIN,
   ...over
 });
 
@@ -117,24 +122,18 @@ const lapSplits = (
   speeds: speeds.map(([trap, mm_per_s]) => ({ trap, micros: 1, mm_per_s }))
 });
 
-const heard = (
-  crossing: number,
-  at: number,
-  used: AlternateCrossingView['used'],
-  adapter = BACKUP
-): AlternateCrossingView => ({ crossing, at: at * S, adapter, used });
-
 /**
  * Ace, on the main timer's first seat.
  *
- * - The hole shot (crossing 10): only Backup heard it.
- * - Lap 1 (crossing 11, 10 s): both timers heard it. Both split gates, Straight at 20 m/s
- *   (72.0 km/h, 44.7 mph) and Home at 10 m/s (36.0 km/h, 22.4 mph).
- * - Lap 2 (crossing 12, 8 s, the best): only Backup heard it. The Far end gate missed the
- *   pilot, so there is no Far end split and no Straight speed. Home at 15 m/s (54.0 km/h,
- *   33.6 mph).
+ * - The hole shot (crossing 10).
+ * - Lap 1 (crossing 11, 10 s). Both split gates, Straight at 20 m/s (72.0 km/h, 44.7 mph)
+ *   and Home at 10 m/s (36.0 km/h, 22.4 mph).
+ * - Lap 2 (crossing 12, 8 s, the best). The Far end gate missed the pilot, so there is no
+ *   Far end split and no Straight speed. Home at 15 m/s (54.0 km/h, 33.6 mph).
  * - The lap in the air: Far end at 2.5 s, Straight at 25 m/s (90.0 km/h, 55.9 mph).
- * - Crossing 13 from Spare did not count.
+ * - Backup heard the same passes (its own crossings 40 to 42) and one more at 25 s
+ *   (crossing 30) that Main has no crossing for: a missed pass, not a lap.
+ * - Spare heard one crossing (13) that it did not count.
  */
 const ace = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
   raceSeat(0, 'p-1a', {
@@ -145,11 +144,19 @@ const ace = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
     laps: [flownLap(11, 1, 11), flownLap(12, 11, 19)],
     best_lap_micros: 8 * S,
     total_micros: 18 * S,
-    alternates: [
-      heard(10, 1, 'Counted'),
-      heard(11, 11, 'Seconded'),
-      heard(12, 19, 'Counted'),
-      heard(13, 19.2, 'Uncounted', SPARE)
+    missed: [{ crossing: 30, at: 25 * S, timer: BACKUP }],
+    other_timers: [
+      {
+        timer: BACKUP,
+        hole_shot: { crossing: 40, at: 1 * S },
+        laps: [flownLap(41, 1, 11), flownLap(42, 11, 19), flownLap(30, 19, 25)],
+        uncounted: []
+      },
+      {
+        timer: SPARE,
+        laps: [],
+        uncounted: [{ crossing: 13, at: 19.2 * S, why: 'UnderMinLap' }]
+      }
     ],
     splits: [
       lapSplits(
@@ -170,7 +177,7 @@ const ace = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
     ...over
   });
 
-/** Bee, on the second seat: one lap the primary heard, Straight at 22 m/s (79.2 km/h). */
+/** Bee, on the second seat: one lap that Backup heard too, Straight at 22 m/s (79.2 km/h). */
 const bee = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
   raceSeat(1, 'p-2b', {
     adapter: MAIN,
@@ -179,7 +186,14 @@ const bee = (over: Partial<RaceSeatView> = {}): RaceSeatView =>
     hole_shot: { crossing: 20, at: 2 * S },
     laps: [flownLap(21, 2, 11)],
     best_lap_micros: 9 * S,
-    alternates: [heard(20, 2, 'Seconded'), heard(21, 11, 'Seconded')],
+    other_timers: [
+      {
+        timer: BACKUP,
+        hole_shot: { crossing: 50, at: 2 * S },
+        laps: [flownLap(51, 2, 11)],
+        uncounted: []
+      }
+    ],
     splits: [lapSplits(21, 2, [], [[0, 22_000]])],
     ...over
   });
@@ -193,10 +207,11 @@ const timedRace = (unit: SpeedUnit = 'Kmh', over: Partial<RaceView> = {}): RaceV
   });
 
 /** The same two seats and laps on one timer: nothing an alternate, split gate or trap gave. */
+const alone = { missed: [], other_timers: [], splits: [] };
 const plainRace = (over: Partial<RaceView> = {}): RaceView =>
   race(HEAT, 1, 'Running', {
     started_at: 0,
-    seats: [ace({ alternates: [], splits: [] }), bee({ alternates: [], splits: [] })],
+    seats: [ace(alone), bee(alone)],
     ...over
   });
 
@@ -362,33 +377,26 @@ describe('a seat card’s split and speed line once the race is over', () => {
 describe('a seat row of the Run page', () => {
   it('adds nothing for a race on one timer', () => {
     for (const row of raceSeatRows(plainRace(), names)) {
-      expect(row).not.toHaveProperty('standIns');
-      expect(row).not.toHaveProperty('holeShotStandIn');
       expect(row).not.toHaveProperty('timing');
     }
   });
 
-  it('names the alternate that stood in, for the hole shot and for a lap, by the timer’s name', () => {
+  it('counts the laps of the counted timer only: what the alternates heard adds no lap', () => {
     const [first, second] = raceSeatRows(timedRace(), names);
-    expect(first.holeShotStandIn).toBe('Backup');
-    expect([...(first.standIns ?? [])]).toEqual([[12, 'Backup']]);
+    expect(first.laps.map((lap) => lap.crossing)).toEqual([11, 12]);
     expect(first.timing?.split?.name).toBe('Far end');
-    // Bee's passes were all heard by the primary: seconded crossings mark nothing.
-    expect(second).not.toHaveProperty('standIns');
-    expect(second).not.toHaveProperty('holeShotStandIn');
+    expect(second.laps.map((lap) => lap.crossing)).toEqual([21]);
     expect(second.timing).toEqual({
       last: [{ trap: 0, name: 'Straight', text: '79.2 km/h', mmPerS: 22_000 }]
     });
+    // The same rows as with no alternate at all.
+    const without = timedRace('Kmh', {
+      seats: [ace({ missed: [], other_timers: [] }), bee({ other_timers: [] })]
+    });
+    expect(raceSeatRows(timedRace(), names)).toEqual(raceSeatRows(without, names));
   });
 
-  it('a crossing an alternate gave that did not count marks nothing', () => {
-    const seat = ace({ alternates: [heard(12, 19, 'Uncounted'), heard(10, 1, 'Seconded')] });
-    const [row] = raceSeatRows(timedRace('Kmh', { seats: [seat] }), names);
-    expect(row).not.toHaveProperty('standIns');
-    expect(row).not.toHaveProperty('holeShotStandIn');
-  });
-
-  it('on an open seat a pilot has taken, marks their laps but not the seat’s hole shot', () => {
+  it('on an open seat a pilot has taken, shows the laps and speeds of their stint', () => {
     const open = ace({
       pilot: undefined,
       holder: 'p-3c',
@@ -396,8 +404,7 @@ describe('a seat row of the Run page', () => {
     });
     const [row] = raceSeatRows(timedRace('Kmh', { seats: [open] }), names);
     expect(row.who).toBe('Cat');
-    expect(row).not.toHaveProperty('holeShotStandIn');
-    expect([...(row.standIns ?? [])]).toEqual([[12, 'Backup']]);
+    expect(row.laps.map((lap) => lap.crossing)).toEqual([12]);
     // The last lap of the stint is crossing 12: its speed.
     expect(row.timing?.last.map((cell) => cell.text)).toEqual(['54.0 km/h']);
     // The lap in the air names no pilot: the pilot before Cat left it there. Not Cat's.
@@ -453,13 +460,6 @@ describe('a seat row of the Run page', () => {
       last: [{ trap: 0, name: 'Straight', text: '79.2 km/h', mmPerS: 22_000 }]
     });
   });
-
-  it('names a timer that is no longer in the directory as unknown, never by its id', () => {
-    const gone = buildNames(PHASES, PILOTS, [timerView(MAIN, 'Main', 2)]);
-    const [row] = raceSeatRows(timedRace(), gone);
-    expect(row.holeShotStandIn).toBe('Unknown timer');
-    expect([...(row.standIns ?? [])]).toEqual([[12, 'Unknown timer']]);
-  });
 });
 
 describe('the All laps rows and columns', () => {
@@ -469,7 +469,6 @@ describe('the All laps rows and columns', () => {
     for (const row of allLapRows(plain, names)) {
       expect(row.splits).toEqual([]);
       expect(row.speeds).toEqual([]);
-      expect(row).not.toHaveProperty('standIn');
     }
   });
 
@@ -487,7 +486,7 @@ describe('the All laps rows and columns', () => {
     });
   });
 
-  it('give each lap its own splits, speeds and stand-in', () => {
+  it('give each lap its own splits and speeds', () => {
     const rows = allLapRows(timedRace('Mph'), names);
     expect(rows.map((row) => `${row.who} ${row.number}`)).toEqual(['Ace 1', 'Ace 2', 'Bee 1']);
     expect(rows[0].splits.map((cell) => [cell.name, cell.micros, cell.sectorMicros])).toEqual([
@@ -498,16 +497,13 @@ describe('the All laps rows and columns', () => {
       ['Straight', '44.7 mph'],
       ['Home', '22.4 mph']
     ]);
-    expect(rows[0]).not.toHaveProperty('standIn');
     // The Far end gate missed lap 2: the Tree sector is measured from the lap's start.
     expect(rows[1].splits.map((cell) => [cell.name, cell.micros, cell.sectorMicros])).toEqual([
       ['Tree', 6.5 * S, 6.5 * S]
     ]);
     expect(rows[1].speeds.map((cell) => cell.text)).toEqual(['33.6 mph']);
-    expect(rows[1].standIn).toBe('Backup');
     expect(rows[2].splits).toEqual([]);
     expect(rows[2].speeds.map((cell) => cell.text)).toEqual(['49.2 mph']);
-    expect(rows[2]).not.toHaveProperty('standIn');
   });
 
   it('never list the lap in the air, and keep the splits when put fastest first', () => {
@@ -515,7 +511,6 @@ describe('the All laps rows and columns', () => {
     expect(rows).toHaveLength(3);
     const fastest = filterLapRows(rows, { order: 'fastest' });
     expect(fastest[0].micros).toBe(8 * S);
-    expect(fastest[0].standIn).toBe('Backup');
     expect(fastest[0].splits[0].name).toBe('Tree');
   });
 
@@ -630,46 +625,19 @@ describe('the fastest through each trap, in words', () => {
 });
 
 describe('a marshal’s lap rows', () => {
-  it('carry no stand-in for a seat no alternate stood in on', () => {
-    for (const row of lapRows(plainRace().seats[0])) expect(row).not.toHaveProperty('standIn');
-    for (const row of lapRows(bee())) expect(row).not.toHaveProperty('standIn');
-  });
-
-  it('name the alternate whose crossing a hole shot or a lap is, and no other', () => {
+  it('are the counted timer’s crossings, and no other timer’s', () => {
     expect(lapRows(ace())).toEqual([
-      { kind: 'holeshot', crossing: 10, at: 1 * S, best: false, standIn: BACKUP },
+      { kind: 'holeshot', crossing: 10, at: 1 * S, best: false },
       { kind: 'lap', crossing: 11, at: 11 * S, number: 1, micros: 10 * S, best: false },
-      {
-        kind: 'lap',
-        crossing: 12,
-        at: 19 * S,
-        number: 2,
-        micros: 8 * S,
-        best: true,
-        standIn: BACKUP
-      }
+      { kind: 'lap', crossing: 12, at: 19 * S, number: 2, micros: 8 * S, best: true }
     ]);
+    expect(lapRows(ace())).toEqual(lapRows(plainRace().seats[0]));
   });
 
-  it('give a crossing an alternate seconded, or one that did not count, no row of its own', () => {
+  it('give a missed pass, or a crossing another timer did not count, no row and no mark', () => {
     const rows = lapRows(ace());
-    expect(rows.map((row) => row.crossing)).toEqual([10, 11, 12]);
-    expect(rows.some((row) => row.crossing === 13)).toBe(false);
-    // The trace has the same marks it always had.
+    expect(rows.some((row) => row.crossing === 30 || row.crossing === 13)).toBe(false);
     expect(traceMarks(ace()).map((mark) => mark.text)).toEqual(['HS', '1', '2']);
-  });
-
-  it('mark a restart an alternate stood in for too', () => {
-    const seat = ace({
-      laps: [flownLap(11, 1, 11), { ...flownLap(12, 11, 19), restart: true }]
-    });
-    expect(lapRows(seat).at(-1)).toEqual({
-      kind: 'restart',
-      crossing: 12,
-      at: 19 * S,
-      best: false,
-      standIn: BACKUP
-    });
   });
 });
 
@@ -685,12 +653,10 @@ describe('RunSeatCard in a race on more than one timer', () => {
     return screen.getByRole('listitem', { name: /^Seat \d, / });
   };
   const line = (item: HTMLElement) => item.querySelector('[data-stat="timing"]');
-  const marks = (item: HTMLElement) => [...item.querySelectorAll('[data-standin]')];
 
-  it('a race on one timer has no split line and no mark', () => {
+  it('a race on one timer has no split line', () => {
     const item = card(plainRace());
     expect(line(item)).toBeNull();
-    expect(marks(item)).toEqual([]);
     const laps = within(item).getByRole('list', { name: 'Laps for Seat 1' });
     expect([...laps.children].map((lap) => (lap as HTMLElement).dataset.lap)).toEqual(['1', '2']);
     expect([...laps.children].map(words)).toEqual(['110.000', '28.000']);
@@ -748,56 +714,19 @@ describe('RunSeatCard in a race on more than one timer', () => {
     expect(line(item)).toBeNull();
   });
 
-  it('marks the hole shot and the lap an alternate stood in for, naming the timer in the tooltip', () => {
+  it('lists the counted timer’s laps and says nothing of the alternates', () => {
     const item = card(timedRace());
     const laps = within(item).getByRole('list', { name: 'Laps for Seat 1' });
-    expect([...laps.children].map((lap) => (lap as HTMLElement).dataset.lap)).toEqual([
-      'hs',
-      '1',
-      '2'
-    ]);
-    expect([...laps.children].map(words)).toEqual(['HSAlt', '110.000', '28.000Alt']);
-    expect(marks(item)).toHaveLength(2);
-    for (const mark of marks(item)) {
-      expect(mark).toHaveTextContent(/^Alt$/);
-      expect(mark).toHaveAttribute('title', 'Heard by Backup only');
-    }
-    // Lap 1 was seconded by Backup: the primary heard it, so it has no mark.
-    expect(laps.querySelector('[data-lap="1"] [data-standin]')).toBeNull();
-    // The best lap is still marked best.
+    expect([...laps.children].map((lap) => (lap as HTMLElement).dataset.lap)).toEqual(['1', '2']);
+    expect([...laps.children].map(words)).toEqual(['110.000', '28.000']);
     expect(laps.querySelector('[data-lap="2"]')).toHaveClass('best');
-  });
-
-  it('a seat whose passes the primary all heard has no mark, whatever the alternates seconded', () => {
-    const item = card(timedRace(), 1);
-    expect(marks(item)).toEqual([]);
-    expect(item).not.toHaveTextContent('Alt');
-    expect(item).not.toHaveTextContent('HS');
-  });
-
-  it('shows a stood-in hole shot before the first lap is done', () => {
-    const seat = ace({ laps: [], splits: [], alternates: [heard(10, 1, 'Counted')] });
-    const item = card(timedRace('Kmh', { seats: [seat] }));
-    const laps = within(item).getByRole('list', { name: 'Laps for Seat 1' });
-    expect([...laps.children].map(words)).toEqual(['HSAlt']);
-    expect(marks(item)[0]).toHaveAttribute('title', 'Heard by Backup only');
-  });
-
-  it('lets the hole shot go with the old laps once the card is full', () => {
-    const many = Array.from({ length: 12 }, (_, i) => flownLap(100 + i, 1 + i * 10, 11 + i * 10));
-    const seat = ace({ laps: many, splits: [], alternates: [heard(10, 1, 'Counted')] });
-    const item = card(timedRace('Kmh', { seats: [seat] }));
-    const laps = within(item).getByRole('list', { name: 'Laps for Seat 1' });
-    expect(laps.children).toHaveLength(9);
-    expect(laps.querySelector('[data-lap="hs"]')).toBeNull();
-    expect(marks(item)).toEqual([]);
-  });
-
-  it('names the second alternate when that is the one that stood in', () => {
-    const seat = ace({ alternates: [heard(12, 19, 'Counted', SPARE)] });
-    const item = card(timedRace('Kmh', { seats: [seat] }));
-    expect(marks(item)).toHaveLength(1);
-    expect(marks(item)[0]).toHaveAttribute('title', 'Heard by Spare only');
+    for (const word of ['Alt', 'HS', 'Backup', 'Spare', 'heard']) {
+      expect(item).not.toHaveTextContent(word);
+    }
+    const html = item.innerHTML;
+    cleanup();
+    const without = card(timedRace('Kmh', { seats: [ace({ missed: [], other_timers: [] })] }));
+    expect(without.innerHTML).toBe(html);
   });
 
   it('never shows a timer’s id', () => {
@@ -824,7 +753,7 @@ describe('RunAllLaps in a race on more than one timer', () => {
       .slice(1)
       .map((row) => [...row.querySelectorAll('td')].map(words).join(' | '));
 
-  it('a race on one timer has the four columns it always had, and no mark', async () => {
+  it('a race on one timer has the four columns it always had', async () => {
     const table = await openTable(plainRace());
     expect(headers(table)).toEqual(['Seat', 'Pilot', 'Lap', 'Time']);
     expect(body(table)).toEqual([
@@ -833,17 +762,16 @@ describe('RunAllLaps in a race on more than one timer', () => {
       'Seat 2 | Bee | 1 | 9.000'
     ]);
     expect(table.querySelector('[data-col]')).toBeNull();
-    expect(table.querySelector('[data-standin]')).toBeNull();
   });
 
-  it('a race with alternates only has no new column, and still marks the stand-in', async () => {
+  it('a race with alternates only has no new column and no mark', async () => {
     const table = await openTable(
       timedRace('Kmh', { timing: timing('Kmh', { splits: [], traps: [] }) })
     );
     expect(headers(table)).toEqual(['Seat', 'Pilot', 'Lap', 'Time']);
     expect(body(table)).toEqual([
       'Seat 1 | Ace | 1 | 10.000',
-      'Seat 1 | Ace | 2 | 8.000Alt',
+      'Seat 1 | Ace | 2 | 8.000',
       'Seat 2 | Bee | 1 | 9.000'
     ]);
   });
@@ -873,7 +801,7 @@ describe('RunAllLaps in a race on more than one timer', () => {
     const table = await openTable(timedRace());
     expect(body(table)).toEqual([
       'Seat 1 | Ace | 1 | 10.000 | 3.000 | 7.000 | 72.0 km/h | — | 36.0 km/h',
-      'Seat 1 | Ace | 2 | 8.000Alt | — | 6.500 | — | — | 54.0 km/h',
+      'Seat 1 | Ace | 2 | 8.000 | — | 6.500 | — | — | 54.0 km/h',
       'Seat 2 | Bee | 1 | 9.000 | — | — | 79.2 km/h | — | —'
     ]);
     // The lap in the air (Far end 2.500, 90.0 km/h) is not a row.
@@ -916,25 +844,16 @@ describe('RunAllLaps in a race on more than one timer', () => {
     const table = await openTable(timedRace('Mph'));
     expect(body(table)).toEqual([
       'Seat 1 | Ace | 1 | 10.000 | 3.000 | 7.000 | 44.7 mph | — | 22.4 mph',
-      'Seat 1 | Ace | 2 | 8.000Alt | — | 6.500 | — | — | 33.6 mph',
+      'Seat 1 | Ace | 2 | 8.000 | — | 6.500 | — | — | 33.6 mph',
       'Seat 2 | Bee | 1 | 9.000 | — | — | 49.2 mph | — | —'
     ]);
     expect(table).not.toHaveTextContent('km/h');
   });
 
-  it('marks only the lap an alternate stood in for, naming the timer in the tooltip', async () => {
-    const table = await openTable(timedRace());
-    const marks = [...table.querySelectorAll('[data-standin]')];
-    expect(marks).toHaveLength(1);
-    expect(marks[0]).toHaveTextContent(/^Alt$/);
-    expect(marks[0]).toHaveAttribute('title', 'Heard by Backup only');
-    expect(marks[0].closest('tr')).toHaveTextContent('8.000');
-  });
-
-  it('keeps the splits and the mark with their lap when put fastest first or narrowed', async () => {
+  it('keeps the splits with their lap when put fastest first or narrowed', async () => {
     const table = await openTable(timedRace());
     await fireEvent.change(screen.getByLabelText('Order'), { target: { value: 'fastest' } });
-    expect(body(table)[0]).toBe('Seat 1 | Ace | 2 | 8.000Alt | — | 6.500 | — | — | 54.0 km/h');
+    expect(body(table)[0]).toBe('Seat 1 | Ace | 2 | 8.000 | — | 6.500 | — | — | 54.0 km/h');
     await fireEvent.change(screen.getByLabelText('Pilot'), { target: { value: 'p-2b' } });
     expect(body(screen.getByRole('table', { name: 'All laps' }))).toEqual([
       'Seat 2 | Bee | 1 | 9.000 | — | — | 79.2 km/h | — | —'
@@ -971,6 +890,7 @@ describe('MarshalSeat in a race on more than one timer', () => {
     [...row.querySelectorAll('th, td')].slice(0, 3).map(words).join(' | ');
   const saved = (unit: SpeedUnit = 'Kmh', over: Partial<RaceView> = {}) =>
     timedRace(unit, { state: 'Saved', stopped_at: 30 * S, ...over });
+  const on = () => saved();
 
   it('a race on one timer has the rows it always had', () => {
     const { item, rows } = seatOf(plainRace({ state: 'Saved' }));
@@ -979,32 +899,64 @@ describe('MarshalSeat in a race on more than one timer', () => {
       'Lap 1 | 10.000 | 10.000 s',
       'Lap 2 | 8.000 Best | 18.000 s'
     ]);
-    expect(item.querySelector('[data-standin]')).toBeNull();
     expect(item.querySelector('[data-row-timing]')).toBeNull();
-    expect(item).not.toHaveTextContent('from ');
+    expect(within(item).queryByRole('list', { name: /^Missed passes/ })).toBeNull();
+    expect(item).not.toHaveTextContent('heard by');
     expect(item).not.toHaveTextContent('km/h');
   });
 
-  it('says which timer a stood-in hole shot and lap came from, and nothing for a seconded lap', () => {
-    const { rows } = seatOf(saved());
-    expect(rows).toHaveLength(3);
-    expect(words(rows[0].querySelector('th'))).toBe('Hole shot from Backup');
-    expect(words(rows[1].querySelector('th'))).toBe('Lap 1');
-    expect(words(rows[2].querySelector('th'))).toBe('Lap 2 from Backup');
-    const marks = [...document.body.querySelectorAll('[data-standin]')];
-    expect(marks.map((mark) => mark.getAttribute('title'))).toEqual([
-      'Heard by Backup only',
-      'Heard by Backup only'
-    ]);
-    expect(rows[1].querySelector('[data-standin]')).toBeNull();
-  });
-
-  it('gives an alternate’s seconded or uncounted crossing no row and no place in the list of crossings that do not count', () => {
+  it('lists the counted timer’s laps: another timer’s crossings are not rows', () => {
     const { item, rows } = seatOf(saved());
-    // Crossings 11 (seconded) and 13 (uncounted, from Spare) add nothing.
-    expect(rows).toHaveLength(3);
+    expect(rows.map(cells)).toEqual([
+      'Hole shot | Starts lap 1 | 0.000 s',
+      'Lap 1 | 10.000 | 10.000 s',
+      'Lap 2 | 8.000 Best | 18.000 s'
+    ]);
+    // Spare's crossing that did not count is Spare's: not in this seat's list.
     expect(item).not.toHaveTextContent('Spare');
     expect(within(item).queryByRole('list', { name: /do not count/ })).toBeNull();
+  });
+
+  it('lists a missed pass under the laps, with the timer that heard it and an Add button', async () => {
+    const { act, item } = seatOf(saved());
+    const missed = within(item).getByRole('list', { name: 'Missed passes of Ace' });
+    expect([...missed.children].map(words)).toEqual(['24.000 s heard by Backup Add']);
+    const add = within(missed).getByRole('button', {
+      name: 'Add the pass of Ace at 24.000 s as a lap'
+    });
+    expect(add).toHaveAttribute('title', 'Add this pass as a lap.');
+    await fireEvent.click(add);
+    expect(act).toHaveBeenCalledTimes(1);
+    expect(act).toHaveBeenCalledWith({
+      Record: { LapInserted: { race: on().race, adapter: MAIN, seat: '0', at: 25 * S } }
+    });
+  });
+
+  it('lists missed passes in time order, each by its own timer', () => {
+    const seat = ace({
+      missed: [
+        { crossing: 31, at: 27 * S, timer: SPARE },
+        { crossing: 30, at: 25 * S, timer: BACKUP }
+      ]
+    });
+    const { item } = seatOf(saved('Kmh', { seats: [seat] }));
+    const missed = within(item).getByRole('list', { name: 'Missed passes of Ace' });
+    expect([...missed.children].map(words)).toEqual([
+      '24.000 s heard by Backup Add',
+      '26.000 s heard by Spare Add'
+    ]);
+  });
+
+  it('a race that cannot be ruled on keeps the missed pass and disables Add', () => {
+    const { act, item } = seatOf(saved('Kmh', { locked: true }), 0, false);
+    const add = within(item).getByRole('button', { name: /^Add the pass of Ace/ });
+    expect(add).toBeDisabled();
+    expect(act).not.toHaveBeenCalled();
+  });
+
+  it('a seat with no missed pass has no such list', () => {
+    const { item } = seatOf(saved(), 1);
+    expect(within(item).queryByRole('list', { name: /^Missed passes/ })).toBeNull();
   });
 
   /** Nothing of a split or a speed is on the page: not in words, not in a tooltip. */
@@ -1028,9 +980,9 @@ describe('MarshalSeat in a race on more than one timer', () => {
     expect(on.seats[0].splits.length).toBeGreaterThan(0);
     const { rows } = seatOf(on);
     expect(rows.map(cells)).toEqual([
-      'Hole shot from Backup | Starts lap 1 | 0.000 s',
+      'Hole shot | Starts lap 1 | 0.000 s',
       'Lap 1 | 10.000 | 10.000 s',
-      'Lap 2 from Backup | 8.000 Best | 18.000 s'
+      'Lap 2 | 8.000 Best | 18.000 s'
     ]);
     expectNoSplitsOrSpeeds();
     // The Time cell holds the lap time, and the Best badge on the best lap, and no more.
@@ -1061,7 +1013,7 @@ describe('MarshalSeat in a race on more than one timer', () => {
     expectNoSplitsOrSpeeds();
   });
 
-  it('a seat no alternate stood in on has no mark', () => {
+  it('shows the other seat’s rows with no split', () => {
     const on = saved('Kmh', { seats: [ace(), bee({ splits: [] })] });
     const { rows } = seatOf(on, 1);
     expect(rows.map(cells)).toEqual([
@@ -1069,10 +1021,9 @@ describe('MarshalSeat in a race on more than one timer', () => {
       'Lap 1 | 9.000 Best | 9.000 s'
     ]);
     expect(document.body.querySelector('[data-row-timing]')).toBeNull();
-    expect(document.body.querySelector('[data-standin]')).toBeNull();
   });
 
-  it('removes a stood-in lap with the same ruling as any other lap', async () => {
+  it('removes a lap by its own crossing', async () => {
     const { act, rows } = seatOf(saved());
     await fireEvent.click(within(rows[2]).getByRole('button', { name: 'Remove lap 2 of Ace' }));
     await fireEvent.click(screen.getByRole('button', { name: 'False detection' }));
@@ -1084,7 +1035,7 @@ describe('MarshalSeat in a race on more than one timer', () => {
     });
   });
 
-  it('removes a stood-in hole shot, and marks a stood-in lap as a restart, by its own crossing', async () => {
+  it('removes the hole shot, and marks a lap as a restart, by its own crossing', async () => {
     const { act, rows } = seatOf(saved());
     await fireEvent.click(
       within(rows[0]).getByRole('button', { name: 'Remove the hole shot of Ace' })
@@ -1101,71 +1052,99 @@ describe('MarshalSeat in a race on more than one timer', () => {
     });
   });
 
-  it('shows the marks, and still no splits, read-only on a race that cannot be ruled on', () => {
+  it('shows no splits and no ruling on a race that cannot be ruled on', () => {
     const { rows, item } = seatOf(saved(), 0, false);
-    expect(words(rows[0].querySelector('th'))).toBe('Hole shot from Backup');
-    expect(words(rows[2].querySelector('th'))).toBe('Lap 2 from Backup');
-    expect(item.querySelectorAll('[data-standin]')).toHaveLength(2);
+    expect(rows).toHaveLength(3);
     expectNoSplitsOrSpeeds();
     expect(within(item).queryByRole('button', { name: /^Remove/ })).toBeNull();
   });
 
-  it('says nothing of who heard the seat when it is looked at through its own timer', () => {
-    seatOf(saved());
-    expect(screen.queryByTestId('heard-by')).toBeNull();
+  it('is not marked look-only when it shows the counted timer', () => {
+    const { item } = seatOf(saved());
+    expect(screen.queryByTestId('look-only')).toBeNull();
+    expect(item).not.toHaveClass('look-only');
   });
 
-  it('looked at through an alternate, says what that timer heard on the seat, by its name', () => {
+  /** The seat as another timer heard it, the way the Marshal page hands it over. */
+  const lookAt = (timer: string, signals: { signal?: SeatSignal; ownSignal?: SeatSignal } = {}) => {
     const on = saved();
+    const act = vi.fn(async () => true);
     render(MarshalSeat, {
       race: on,
-      seat: on.seats[0],
+      seat: seatAsHeardBy(on.seats[0], timer),
+      index: 0,
+      names,
+      signalState: 'ready',
+      heardBy: timer,
+      lookOnly: true,
+      editable: false,
+      busy: false,
+      act,
+      ...signals
+    });
+    const item = screen.getByRole('listitem', { name: 'Seat 1, Ace' });
+    const table = within(item).queryByRole('table', { name: 'Laps for Ace' });
+    const rows = table ? within(table).getAllByRole('row').slice(1) : [];
+    return { act, item, rows: rows.map(cells) };
+  };
+
+  it('looked at through another timer, shows that timer’s own laps, muted, with nothing to rule on', () => {
+    const { act, item, rows } = lookAt(BACKUP);
+    // Backup heard the pass at 25 s that Main missed: a lap of its own here.
+    expect(rows).toEqual([
+      'Hole shot | Starts lap 1 | 0.000 s',
+      'Lap 1 | 10.000 | 10.000 s',
+      'Lap 2 | 8.000 | 18.000 s',
+      'Lap 3 | 6.000 Best | 24.000 s'
+    ]);
+    expect(item).toHaveClass('look-only');
+    const note = screen.getByTestId('look-only');
+    expect(words(note)).toBe('Backup · look only');
+    expect(note).toHaveAttribute('title', 'These laps do not count. Nothing here can be changed.');
+    // The head says what this timer has: no place and no total, which are the counted timer's.
+    expect(item.querySelector('[data-stat="place"]')).toBeNull();
+    expect(words(item.querySelector('[data-stat="laps"]'))).toBe('3 laps');
+    expect(item).not.toHaveTextContent('total');
+    // Look-only: no ruling of any kind, no add, and no missed pass to add.
+    for (const name of [/^Remove/, /^Mark/, /^Add/, /^Move/, /^Restore/, /^Count/, /alse start/]) {
+      expect(within(item).queryByRole('button', { name })).toBeNull();
+    }
+    expect(within(item).queryByRole('form')).toBeNull();
+    expect(within(item).queryByRole('list', { name: /^Missed passes/ })).toBeNull();
+    expect(act).not.toHaveBeenCalled();
+    expectNoRawIds();
+  });
+
+  it('looked at through a timer that counted nothing, lists what it did not count, with no button', () => {
+    const { item, rows } = lookAt(SPARE);
+    expect(rows).toEqual([]);
+    expect(item).toHaveTextContent('No laps.');
+    const uncounted = within(item).getByRole('list', {
+      name: 'Crossings of Ace that do not count'
+    });
+    expect(uncounted.children).toHaveLength(1);
+    expect(within(uncounted).queryByRole('button', { name: /^(Count|Restore)/ })).toBeNull();
+    expect(words(screen.getByTestId('look-only'))).toBe('Spare · look only');
+  });
+
+  it('looked at through a timer that heard nothing on the seat, shows no laps', () => {
+    const on = saved('Kmh', { seats: [ace({ other_timers: [] })] });
+    render(MarshalSeat, {
+      race: on,
+      seat: seatAsHeardBy(on.seats[0], BACKUP),
       index: 0,
       names,
       signalState: 'ready',
       heardBy: BACKUP,
-      editable: true,
+      lookOnly: true,
+      editable: false,
       busy: false,
       act: vi.fn(async () => true)
     });
-    // Backup heard crossings 10, 11 and 12; 10 and 12 counted on their own.
-    expect(screen.getByTestId('heard-by')).toHaveTextContent(
-      /^Backup: 3 heard, 2 counted on its own$/
-    );
-    // The laps are the same ones, with the same marks.
-    const rows = within(screen.getByRole('table', { name: 'Laps for Ace' }))
-      .getAllByRole('row')
-      .slice(1);
-    expect(rows.map(cells)).toEqual([
-      'Hole shot from Backup | Starts lap 1 | 0.000 s',
-      'Lap 1 | 10.000 | 10.000 s',
-      'Lap 2 from Backup | 8.000 Best | 18.000 s'
-    ]);
-    expectNoRawIds();
+    expect(screen.getByRole('listitem', { name: 'Seat 1, Ace' })).toHaveTextContent('No laps.');
   });
 
-  it('looked at through an alternate, still names the seat’s own timer and keeps its lap times', () => {
-    const on = saved();
-    const through = (signals: { signal?: SeatSignal; ownSignal?: SeatSignal }) => {
-      cleanup();
-      render(MarshalSeat, {
-        race: on,
-        seat: on.seats[0],
-        index: 0,
-        names,
-        signalState: 'ready',
-        heardBy: BACKUP,
-        editable: true,
-        busy: false,
-        act: vi.fn(async () => true),
-        ...signals
-      });
-      const item = screen.getByRole('listitem', { name: 'Seat 1, Ace' });
-      const rows = within(within(item).getByRole('table', { name: 'Laps for Ace' }))
-        .getAllByRole('row')
-        .slice(1);
-      return { item, rows: rows.map(cells) };
-    };
+  it('looked at through another timer, still names the seat’s own timer and reads times from its start', () => {
     // The race started at 0.5 s on Main's clock. Backup's signal says 0.75 s.
     const own: SeatSignal = {
       adapter: MAIN,
@@ -1183,42 +1162,26 @@ describe('MarshalSeat in a race on more than one timer', () => {
       thresholds: []
     };
     const fromOwnStart = [
-      'Hole shot from Backup | Starts lap 1 | 0.500 s',
+      'Hole shot | Starts lap 1 | 0.500 s',
       'Lap 1 | 10.000 | 10.500 s',
-      'Lap 2 from Backup | 8.000 Best | 18.500 s'
+      'Lap 2 | 8.000 | 18.500 s',
+      'Lap 3 | 6.000 Best | 24.500 s'
     ];
-    const both = through({ signal: alternate, ownSignal: own });
+    const both = lookAt(BACKUP, { signal: alternate, ownSignal: own });
     expect(both.rows).toEqual(fromOwnStart);
-    // The header is the seat's own timer; Backup is named only as whose signal is shown.
+    // The header is the seat's own timer; Backup is named only as whose data is shown.
     expect(both.item).toHaveTextContent('Seat 1 · Main');
     expect(both.item).not.toHaveTextContent('Seat 1 · Backup');
-    expect(within(both.item).getByLabelText('Seconds into the race, for Ace')).toBeVisible();
 
     // The alternate logged no signal for the seat: the times are still from Main's start.
-    const none = through({ ownSignal: own });
+    cleanup();
+    const none = lookAt(BACKUP, { ownSignal: own });
     expect(none.rows).toEqual(fromOwnStart);
     expect(none.item).toHaveTextContent('Seat 1 · Main');
     expect(within(none.item).getByTestId('no-signal')).toHaveTextContent(
       /^Backup logged no signal for this seat, so there is no trace\.$/
     );
-    expect(within(none.item).getByLabelText('Seconds into the race, for Ace')).toBeVisible();
     expectNoRawIds();
-  });
-
-  it('looked at through an alternate that counted nothing, says only how many it heard', () => {
-    const on = saved();
-    render(MarshalSeat, {
-      race: on,
-      seat: on.seats[0],
-      index: 0,
-      names,
-      signalState: 'ready',
-      heardBy: SPARE,
-      editable: true,
-      busy: false,
-      act: vi.fn(async () => true)
-    });
-    expect(screen.getByTestId('heard-by')).toHaveTextContent(/^Spare: 1 heard$/);
   });
 
   it('never shows a timer’s id', () => {
@@ -1247,12 +1210,11 @@ describe('the Run page with a race on more than one timer', () => {
     });
   const traps = () => screen.queryByRole('list', { name: 'Fastest through each trap' });
 
-  it('a race on one timer shows no trap line, no split line, no mark and no new column', async () => {
+  it('a race on one timer shows no trap line, no split line and no new column', async () => {
     await open(viewOf(plainRace()));
     expect(screen.getByRole('listitem', { name: 'Seat 1, Ace' })).toBeVisible();
     expect(traps()).toBeNull();
     expect(document.body.querySelector('[data-stat="timing"]')).toBeNull();
-    expect(document.body.querySelector('[data-standin]')).toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: /^All laps/ }));
     const table = screen.getByRole('table', { name: 'All laps' });
     expect(within(table).getAllByRole('columnheader')).toHaveLength(4);
@@ -1266,7 +1228,6 @@ describe('the Run page with a race on more than one timer', () => {
     expect(screen.getByRole('listitem', { name: 'Seat 1, Ace' })).toBeVisible();
     expect(traps()).toBeNull();
     expect(document.body.querySelector('[data-stat="timing"]')).toBeNull();
-    expect(document.body.querySelector('[data-standin]')).toBeNull();
   });
 
   it('shows the fastest through each trap: the trap, the speed, the callsign', async () => {
@@ -1308,20 +1269,17 @@ describe('the Run page with a race on more than one timer', () => {
     expect(traps()).toBeNull();
   });
 
-  it('shows each seat card’s line and marks, and the splits in All laps, with no id anywhere', async () => {
+  it('shows each seat card’s line, and the splits in All laps, with no id anywhere', async () => {
     await open(viewOf(timedRace()));
     const aceCard = screen.getByRole('listitem', { name: 'Seat 1, Ace' });
     expect(words(aceCard.querySelector('[data-stat="timing"]'))).toBe(
       'Far end 2.500 90.0 km/h Last 54.0 km/h'
     );
-    expect(aceCard.querySelectorAll('[data-standin]')).toHaveLength(2);
     const beeCard = screen.getByRole('listitem', { name: 'Seat 2, Bee' });
     expect(words(beeCard.querySelector('[data-stat="timing"]'))).toBe('Last 79.2 km/h');
-    expect(beeCard.querySelector('[data-standin]')).toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: /^All laps/ }));
     const table = screen.getByRole('table', { name: 'All laps' });
     expect(within(table).getAllByRole('columnheader')).toHaveLength(9);
-    expect(table.querySelectorAll('[data-standin]')).toHaveLength(1);
     expectNoRawIds();
   });
 
@@ -1367,7 +1325,7 @@ describe('the Marshal page with a race on more than one timer', () => {
   }
   const saved = (on: RaceView) => ({ ...on, state: 'Saved' as const, stopped_at: 30 * S });
 
-  it('marks the stood-in rows and shows no split or speed, by name only', async () => {
+  it('shows the counted timer’s rows and no split or speed, by name only', async () => {
     const on = saved(timedRace());
     await open(eventView({ phases: PHASES, races: [on] }), on.race);
     const item = await screen.findByRole('listitem', { name: 'Seat 1, Ace' });
@@ -1375,11 +1333,10 @@ describe('the Marshal page with a race on more than one timer', () => {
       .getAllByRole('row')
       .slice(1);
     expect(rows.map((row) => words(row.querySelector('th')))).toEqual([
-      'Hole shot from Backup',
+      'Hole shot',
       'Lap 1',
-      'Lap 2 from Backup'
+      'Lap 2'
     ]);
-    expect(item.querySelectorAll('[data-standin]')).toHaveLength(2);
     // Split times and speeds are the Run page's; none is marshalled.
     const review = item.closest('main') ?? document.body;
     expect(review.querySelector('[data-row-timing]')).toBeNull();
@@ -1390,7 +1347,7 @@ describe('the Marshal page with a race on more than one timer', () => {
     expectNoRawIds();
   });
 
-  it('sends a ruling on a stood-in lap as it sends any other', async () => {
+  it('sends a ruling on a lap of a race with alternates as on any other', async () => {
     const on = saved(timedRace());
     const { session } = await open(eventView({ phases: PHASES, races: [on] }), on.race);
     const item = await screen.findByRole('listitem', { name: 'Seat 1, Ace' });
@@ -1403,13 +1360,153 @@ describe('the Marshal page with a race on more than one timer', () => {
     );
   });
 
-  it('a race on one timer shows no mark and no split', async () => {
+  it('a race on one timer shows no timer picker and no split', async () => {
     const on = saved(plainRace());
     await open(eventView({ phases: PHASES, races: [on] }), on.race);
     await screen.findByRole('listitem', { name: 'Seat 1, Ace' });
-    expect(document.body.querySelector('[data-standin]')).toBeNull();
+    expect(screen.queryByLabelText('Timer to look at')).toBeNull();
     expect(document.body.querySelector('[data-row-timing]')).toBeNull();
     expect(document.body).not.toHaveTextContent('km/h');
     expectNoRawIds();
+  });
+});
+
+// ── Which timer counts, and who leads on the track ──────────────────────────
+
+describe('the place a race shows for a seat', () => {
+  const seat = { finish: 2, track_position: 1 };
+
+  it('is the place on the track while the race is running', () => {
+    expect(livePlace({ state: 'Running' }, seat)).toBe(1);
+  });
+
+  it('is the scored place while running when the Director gives no track position', () => {
+    expect(livePlace({ state: 'Running' }, { finish: 2 })).toBe(2);
+    expect(livePlace({ state: 'Running' }, {})).toBeUndefined();
+  });
+
+  it('is always the scored place once the race is not running', () => {
+    for (const state of ['Staging', 'Stopped', 'Saved', 'Discarded'] as const) {
+      expect(livePlace({ state }, seat), state).toBe(2);
+      expect(livePlace({ state }, { track_position: 1 }), state).toBeUndefined();
+    }
+  });
+
+  const swapped = (state: RaceView['state']) =>
+    timedRace('Kmh', {
+      state,
+      seats: [ace({ track_position: 2 }), bee({ track_position: 1 })]
+    });
+
+  it('is what a Run page seat row carries', () => {
+    expect(raceSeatRows(swapped('Running'), names).map((row) => row.place)).toEqual([2, 1]);
+    expect(raceSeatRows(swapped('Saved'), names).map((row) => row.place)).toEqual([1, 2]);
+    expect(raceSeatRows(timedRace(), names).map((row) => row.place)).toEqual([1, 2]);
+  });
+
+  it('orders the live leaderboard rows, and a saved race keeps its finishing order', () => {
+    const order = (on: RaceView) => overlayRows(on, names).map((row) => `${row.place} ${row.name}`);
+    expect(order(swapped('Running'))).toEqual(['1 Bee', '2 Ace']);
+    expect(order(swapped('Stopped'))).toEqual(['1 Ace', '2 Bee']);
+    expect(order(swapped('Saved'))).toEqual(['1 Ace', '2 Bee']);
+  });
+
+  it('orders a race’s lap detail the same way', () => {
+    const order = (on: RaceView) => raceDetail(on, names).map((row) => `${row.place} ${row.name}`);
+    expect(order(swapped('Running'))).toEqual(['1 Bee', '2 Ace']);
+    expect(order(swapped('Saved'))).toEqual(['1 Ace', '2 Bee']);
+  });
+
+  it('leaves an earlier race’s one-line summary on the scored places', () => {
+    expect(finishOrder(swapped('Saved')).map((entry) => entry.pilot)).toEqual(['p-1a', 'p-2b']);
+  });
+});
+
+describe('the notice that laps are not counted from the primary', () => {
+  it('is not there for a race on one timer, or counted from its primary', () => {
+    expect(lapTimerNotice(undefined, names)).toBeUndefined();
+    expect(lapTimerNotice(plainRace(), names)).toBeUndefined();
+    expect(lapTimerNotice(timedRace(), names)).toBeUndefined();
+    // The flag alone says nothing: the laps are the primary's.
+    const flagged = timedRace('Kmh', { timing: timing('Kmh', { lap_timer_auto: true }) });
+    expect(lapTimerNotice(flagged, names)).toBeUndefined();
+  });
+
+  it('names the counted timer, and the primary too when Grid switched by itself', () => {
+    const byHand = timedRace('Kmh', { timing: timing('Kmh', { lap_timer: BACKUP }) });
+    expect(lapTimerNotice(byHand, names)).toBe('Laps are counted from Backup.');
+    const auto = timedRace('Kmh', {
+      timing: timing('Kmh', { lap_timer: SPARE, lap_timer_auto: true })
+    });
+    expect(lapTimerNotice(auto, names)).toBe('Main dropped out. Laps are counted from Spare.');
+  });
+});
+
+describe('the Run page when a race is not counted from its primary', () => {
+  async function open(on: RaceView, current = true) {
+    const { live } = await openLive(
+      eventView({ phases: PHASES, races: [on], ...(current ? { current_race: on.race } : {}) }),
+      { listPilots: vi.fn(async () => PILOTS), listTimers: vi.fn(async () => TIMERS) },
+      EVENT.id
+    );
+    render(RunPage, { live, heat: HEAT, onrun: vi.fn() });
+    await screen.findByRole('listitem', { name: 'Seat 1, Ace' });
+  }
+  const notice = () => screen.queryByTestId('lap-timer-notice');
+
+  it('says nothing for a race counted from its primary, or on one timer', async () => {
+    await open(timedRace());
+    expect(notice()).toBeNull();
+    cleanup();
+    await open(plainRace());
+    expect(notice()).toBeNull();
+  });
+
+  it('says in one line which timer the laps are counted from, with where to change it as the tooltip', async () => {
+    await open(timedRace('Kmh', { timing: timing('Kmh', { lap_timer: BACKUP }) }));
+    expect(words(notice())).toBe('Laps are counted from Backup.');
+    expect(notice()).toHaveAttribute('title', 'Change it in Marshal.');
+    expect(within(notice()!).getByRole('alert')).toBeVisible();
+    expectNoRawIds();
+  });
+
+  it('says the primary dropped out when Grid switched by itself', async () => {
+    await open(
+      timedRace('Kmh', { timing: timing('Kmh', { lap_timer: BACKUP, lap_timer_auto: true }) })
+    );
+    expect(words(notice())).toBe('Main dropped out. Laps are counted from Backup.');
+    expectNoRawIds();
+  });
+
+  it('still says it once the race is stopped and waits to be saved', async () => {
+    await open(
+      timedRace('Kmh', {
+        state: 'Stopped',
+        stopped_at: 30 * S,
+        timing: timing('Kmh', { lap_timer: BACKUP })
+      })
+    );
+    expect(words(notice())).toBe('Laps are counted from Backup.');
+  });
+
+  it('says nothing about a saved race that is no longer on the timer', async () => {
+    const done = timedRace('Kmh', {
+      state: 'Saved',
+      stopped_at: 30 * S,
+      timing: timing('Kmh', { lap_timer: BACKUP })
+    });
+    await open(done, false);
+    expect(notice()).toBeNull();
+  });
+
+  it('shows each seat’s place on the track while the race runs, and the scored place after', async () => {
+    const seats = [ace({ track_position: 2 }), bee({ track_position: 1 })];
+    const place = (name: string) =>
+      words(screen.getByRole('listitem', { name }).querySelector('[data-stat="place"]'));
+    await open(timedRace('Kmh', { seats }));
+    expect([place('Seat 1, Ace'), place('Seat 2, Bee')]).toEqual(['P2', 'P1']);
+    cleanup();
+    await open(timedRace('Kmh', { seats, state: 'Stopped', stopped_at: 30 * S }));
+    expect([place('Seat 1, Ace'), place('Seat 2, Bee')]).toEqual(['P1', 'P2']);
   });
 });

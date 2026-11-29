@@ -2,6 +2,7 @@
 import type { AdapterId } from "./AdapterId";
 import type { SpeedTrap } from "./SpeedTrap";
 import type { SpeedUnit } from "./SpeedUnit";
+import type { TimerHitsView } from "./TimerHitsView";
 
 /**
  * The other timers that time a race, as a console needs them: what to call each split
@@ -27,4 +28,18 @@ traps: Array<SpeedTrap>,
 /**
  * The unit to show this race's speeds in.
  */
-speed_unit: SpeedUnit, };
+speed_unit: SpeedUnit, 
+/**
+ * The timer this race's laps are counted from: the primary, or an alternate the race
+ * was switched to.
+ */
+lap_timer: AdapterId, 
+/**
+ * Grid itself switched the race to `lap_timer`, because the primary went away.
+ */
+lap_timer_auto?: boolean, 
+/**
+ * How many of the race's passes each timer at the start/finish heard, the primary
+ * first. Empty for a race with no alternates.
+ */
+heard?: Array<TimerHitsView>, };

@@ -1543,14 +1543,14 @@ What that changed (built 2026-11-18):
   and a sheet of them to print, four or six to a page, with each pilot's callsign, QR code
   and code. The browser prints it, or saves it as a PDF.
 
-### 12.1 More than one timer (Built 2026-11-28, the event owns its timing 2026-11-29. Direction is not built)
+### 12.1 More than one timer (Built 2026-11-28, the event owns its timing 2026-11-29, one timer counts per race 2026-11-29. Direction is not built)
 
 A director with several timers gives each one a **part**. Four things were wanted. Three
 are built.
 
 - **Primary and alternates** (built). Two or more timers at the **same gate**, the
-  start/finish. One is the **primary**. When it misses a pass, or stops, an
-  **alternate's** pass stands in.
+  start/finish. One is the **primary**. An **alternate** is the backup: it listens to
+  every race, and a race's laps are counted from it when the primary fails.
 - **Splits** (built). Timers at **other gates** round the course. A pass there is not a
   lap. It gives split times, and shows a pilot's progress during a lap.
 - **Speed trap** (built). **Two gates and the distance between them.** Speed is that
@@ -1660,35 +1660,65 @@ another.
   Timers page. Nothing is written while the primary's own channels are not known, so a
   primary that is switched off never switches the other timers' seats off.
 
-#### Which pass counts
+#### Which timer counts
 
-- **Both heard it:** the **primary's** time is used. The alternate's crossing is the same
-  pass heard twice and adds nothing.
-- **Only an alternate heard it:** it **counts**, with the alternate's time, and the
-  Marshal page **marks the lap** with the alternate's name (agreed 2026-11-28). The
-  marshal can remove it like any lap.
-- **Same pass or not:** two crossings at the gate from two timers are the same pass when
-  they are less than **one second** apart, or less than the race's **minimum lap** apart
-  when that is longer. Nothing closer than a minimum lap could be two laps anyway. So an
-  alternate that fires early, or twice, never pushes the primary's crossing out.
-- The wider, minimum-lap window only holds against a crossing that **really counts**, where
-  it is now. A false trigger that was filtered out, or that the marshal removed, is
-  matched within one second only. So it cannot take a real pass, heard by the alternate
-  alone, down with it. This holds between two alternates as well, when the primary is
-  quiet.
-- The one-second match goes by **when each was heard**. Moving a crossing in Marshal does
-  not turn the alternate's copy of it into a second lap.
-- A crossing the marshal **moved or ruled on** is theirs. It is never weighed against
-  another timer's.
-- Removing the primary's crossing does not remove an alternate's crossing more than a
-  second away from it. That one was a different crossing, and now it counts.
-- A pass the marshal **removed** is not put back by the alternate that also heard it. A
-  lap the marshal **put in by hand** is not doubled by it either.
-- With two alternates, the first in the list is used before the second.
+**A race's laps come from one timer** (agreed 2026-11-29, after the first build). That is
+the primary, unless the race is switched to an alternate. Two timers' crossings are never
+mixed into one pilot's laps.
 
-**There is no switch-over.** A primary that goes quiet needs nothing done: every pass is
-then heard by an alternate only, so every pass counts from it. When the primary comes
-back, its passes are used again.
+The first build did mix them: a pass only the alternate heard counted as a lap. It took a
+page of rules to say when two crossings were the same pass, two reviews found lost and
+doubled laps in it, and no other race software we looked at does it (RotorHazard and
+FPVTrackside have split gates only). So it was taken out. The alternate is there for when
+the primary **fails**, not for when it misses one pass.
+
+- **An alternate listens to the whole race.** Every crossing it hears is kept. None of
+  them is a lap while the primary is the timer counted.
+- **Switching counts the whole race from the alternate**, from the start, on the
+  alternate's own clock. It is not joined on to the primary's laps part-way. If the
+  primary dies on lap 3, the alternate heard laps 1 to 5 itself, and those are the laps.
+  So there is no seam where a pass could be lost or counted twice.
+- **It can be switched back.** Both timers' crossings are kept, so the race is simply
+  read from the other one again.
+- **Grid switches by itself once.** When the primary's link **drops during a running
+  race** and has been down for **three seconds**, the race goes to the first alternate
+  that is there: its link is up and its clock was measured for this race. The race then
+  says Grid did this. After that, or once a person has set it, Grid never switches that
+  race again: the choice is a person's.
+- A primary that was **already away when the race started** is not switched by Grid. The
+  director can see it is off before starting, and changes the event's primary.
+- **A person can switch at any time** on the Marshal page, in either direction, until the
+  race is locked.
+- A primary that is **connected but deaf** cannot be seen by Grid. That one is always the
+  marshal's call.
+- **Rulings stay with the timer they were made on.** Removing or moving one timer's
+  crossing changes nothing in the other timer's reading. A lap put in by hand belongs to
+  the timer that was counted when it was put in.
+- The lap filters (minimum lap, the start, the stretch after the start) work inside the
+  one timer's crossings, the same as for a race with one timer.
+
+**The alternate's times.** Each timer's start of the race is placed on its own clock once
+and never moved. An alternate's laps are read on its **own clock**, against its **own
+start**. So a lap time from the alternate is exactly what the alternate measured, and it
+does not depend on the primary at all. The laps are then **shown** on the primary's clock,
+moved by the gap between the two starts: one fixed amount for the whole race. If the
+primary's start is only placed later (it was dead at the start and measured afterwards),
+where the laps are shown moves and the laps themselves do not. Where the alternate's own
+start was never placed (its clock was never measured), its laps are still read, with the
+first crossing as the hole shot.
+
+**Missed passes.** A pass an alternate counted, with no crossing of the counted timer
+within **one second** of it (or within the minimum lap, when that is shorter), is shown
+to the marshal as a pass the counted timer **missed**. It is not a lap. The marshal can add it as one with one click. A pass the
+marshal already removed, or put in by hand, is not listed.
+
+**How many each timer heard.** A race shows, for each timer at the start/finish, how many
+of the race's passes it heard. The passes are the crossings that count plus the missed
+ones. This tells the director whether a timer can be trusted. Nothing is scored on it.
+
+In the code: the switch is the `LapTimerSet` fact. `RaceLaps::seat` reads the counted
+timer, `RaceLaps::seat_heard_by` reads any one timer, and `RaceLaps::compare` gives the
+missed passes and the counts (`crates/engine/src/laps.rs`).
 
 #### Splits and speed
 
@@ -1717,32 +1747,41 @@ back, its passes are used again.
   in its tooltip. The **pilot and spectator page** has the same top speeds, and its
   **Lap times** box lists every lap's split times and speeds. A pilot's own races show
   their top speeds.
+- **Who leads on the track** (built 2026-11-29). While a race with split gates is
+  running, each pilot has a **track position**: who has passed the most gates (the
+  start/finish and the split gates), and among those level, who got there first. Live
+  pages show the order by it, so a pass at a split gate moves a pilot up before the lap
+  ends. It is for showing only. The place in the race is still worked out from laps.
 - **Splits are not marshalled** (agreed 2026-11-29). The Marshal page shows the primary
   and the alternates only. It has no split times or speeds on it.
 
 #### The Marshal page: which timer to look at
 
 A race with alternates has a **timer picker** on the Marshal page (agreed 2026-11-29). It
-opens on the primary. Picking an alternate shows **that timer's signal** for the seat,
-under the same crossings, and how many passes it heard. The alternate's trace is moved
-onto the primary's clock so the two line up. The laps do not change with the picker: they
-are the race's laps, and an alternate only fills in what the primary missed.
+opens on the timer the laps are counted from, and marks it. Picking another timer shows
+**that timer's** laps and signal for each seat, to look at only. Its trace is moved onto
+the primary's clock so the two line up. **Count from** switches the race to the timer
+being looked at. The page also shows how many passes each timer heard, the passes the
+counted timer missed, and a notice when Grid switched the race itself.
 
 #### Two clocks
 
-A pass's time is on its own timer's clock (§3.3). To compare passes from two timers, Grid
-puts the other timer's pass onto the **primary's clock**, through the offset it already
-measures for each timer (`ClockOffset`, §8). Lap times stay on one clock, the primary's.
+A pass's time is on its own timer's clock (§3.3). Lap times always stay on one clock:
+the clock of the timer that heard the laps.
 
-- A timer whose clock was never measured cannot be an alternate or a split gate: its
-  passes cannot be placed, and they are left out.
-- While the primary restarts, an alternate's passes carry on on the primary's old clock,
-  so no lap is lost. Once the restarted primary is measured again, both are on its new
-  clock.
-- How good the number is depends on how well the two clocks are tied. Matching an
-  alternate's pass needs about a tenth of a second and is safe. A speed over a short
+- An **alternate's** crossings are laid beside the primary's by the gap between the two
+  timers' starts of the race (see "Which timer counts"). That gap is fixed for the race.
+- A **split** pass is put on the primary's clock through the offset Grid measures for
+  each timer (`ClockOffset`, §8), as it stands when the pass comes in. A split timer
+  whose clock was never measured gives no splits.
+- A timer that **restarts** mid-race begins a new clock. Its own laps have no lap time
+  across the restart. The other timers' laps are not touched.
+- How good a split or a speed is depends on how well the two clocks are tied. Telling
+  whether two timers heard the same pass needs about a tenth of a second and is safe. A speed over a short
   stretch needs a few thousandths: at 90 km/h a drone covers 5 m in 0.2 s, so an error
-  of 0.01 s is 5% of the speed. The Timers page shows how well each clock is known.
+  of 0.01 s is 5% of the speed. The Timers page shows how well each clock is known, and
+  a timer with a part in the event's timing gets a **warning** when its clock is not
+  measured yet or is known only to worse than 5 thousandths of a second.
   **Still to measure on real timers:** how tight the tie is on a wired network.
 
 #### Not built, and known limits
@@ -1760,11 +1799,17 @@ measures for each timer (`ClockOffset`, §8). Lap times stay on one clock, the p
   (see above). A false pass at a split gate leaves that lap with a wrong split time. No
   ranking uses it.
 - An alternate whose clock was not measured for a race has no trace on the Marshal page
-  for that race.
-- **A primary that restarts mid-race** is not measured again for about a second. Two or
-  more passes inside that second can be counted twice, once from each timer, because the
-  two cannot be compared until the new clock is measured. The marshal removes the extra.
-  The lap in the air at that moment can also show a split from before the restart.
+  for that race, and is left out of the missed passes and the counts. Its laps can still
+  be looked at and counted.
+- **A primary that restarts mid-race** has no lap time across the restart, like any
+  timer. Switch the race to the alternate to get every lap timed. The lap in the air at
+  that moment can show a split from before the restart.
+- **Nothing is switched when the primary is connected but deaf**, when it was away
+  before the race started, or when it drops out with no alternate there. The marshal
+  switches the race.
+- **A race whose counted timer restarted** has no missed passes and no counts: its later
+  crossings are on a clock nothing can be laid beside. Look at the other timer and switch
+  to it.
 - **Open practice:** a pass an alternate heard keeps a checked-in pilot on their seat, the
   same as a pass the primary heard.
 - A heat made before 2026-11-29 names its timer, so it is timed by that timer alone. Make
