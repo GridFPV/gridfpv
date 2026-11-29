@@ -361,9 +361,21 @@ fn open_event(registry: &EventRegistry) -> Result<EventId, ProtocolError> {
 /// The open event's snapshot for a visitor.
 fn open_view(registry: &EventRegistry) -> Result<EventView, ProtocolError> {
     let id = open_event(registry)?;
-    crate::control::with_event(registry, &id, |session| {
+    let mut view = crate::control::with_event(registry, &id, |session| {
         Ok(for_visitors(EventView::build(session.state(), session.now)))
-    })
+    })?;
+    // The log may still name a timer that has been removed. Nobody is shown one.
+    let known: Vec<gridfpv_events::AdapterId> = registry
+        .timers()
+        .records()
+        .into_iter()
+        .map(|timer| timer.id)
+        .collect();
+    view.timing = view.timing.map(|timing| gridfpv_events::EventTiming {
+        primary: timing.primary.filter(|primary| known.contains(primary)),
+        ..timing
+    });
+    Ok(view)
 }
 
 /// `GET /public/event` — which event is open.

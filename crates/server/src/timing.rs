@@ -406,6 +406,88 @@ fn timed_by_event(state: &gridfpv_engine::state::EventState, setup: &RaceSetup) 
         })
 }
 
+/// Why a race of a heat timed by the event's timing cannot be started now, in a sentence a
+/// director reads. `None` when it can, and for a heat on a named timer or the Bench.
+///
+/// The engine swaps the event's primary in for the heat's seats, but it knows nothing of
+/// the timers there are. So the two things only the Director can see are checked here: the
+/// primary is still a timer, and it has the seats the heat uses.
+pub fn start_trouble(
+    registry: &EventRegistry,
+    state: &gridfpv_engine::state::EventState,
+    setup: &RaceSetup,
+) -> Option<String> {
+    let def = state.tree.get(&setup.heat)?;
+    let PhaseKind::Heat { lineup } = &def.kind else {
+        return None;
+    };
+    let timing = state.timing.as_ref()?;
+    let primary = timing.primary.as_ref()?;
+    let wanted: Vec<SeatRef> = lineup
+        .iter()
+        .filter(|seat| seat.adapter.is_event_timing())
+        .filter_map(|seat| timing.primary_seat(&seat.seat))
+        .map(|(_, seat)| seat)
+        .filter(|seat| {
+            setup
+                .lineup
+                .iter()
+                .any(|entry| &entry.adapter == primary && &entry.seat == seat)
+        })
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let Some(timer) = registry.timers().get(primary) else {
+        return Some(format!(
+            "{} is timed by the event's timing, and its primary timer has been removed. Pick the event's timing again on the Details page.",
+            def.label
+        ));
+    };
+    // A timer that has listed no seats (it has not connected since the Director started)
+    // cannot be asked. The race starts, as a race on a named timer that is off does.
+    let has = registry.timers().status(primary).seats;
+    if has.is_empty() {
+        return None;
+    }
+    let missing = wanted.iter().filter(|seat| !has.contains(seat)).count();
+    (missing > 0).then(|| {
+        format!(
+            "{} uses {} more {} than {} has. {} has {}.",
+            def.label,
+            missing,
+            if missing == 1 { "seat" } else { "seats" },
+            timer.name,
+            timer.name,
+            has.len()
+        )
+    })
+}
+
+/// A timer was removed: take it out of every event's own timing, as it is taken out of
+/// every saved profile. An alternate moves up when the primary is the one removed. The
+/// engine works a heat out from the event's timing as the log has it, so the change is
+/// recorded, not only hidden from the pages.
+pub fn forget_timer_in_events(registry: &EventRegistry) {
+    let known = known_timers(registry);
+    for event in registry.list() {
+        let Ok(Some(timing)) = crate::control::with_event(registry, &event.id, |session| {
+            Ok(session.state().timing.clone())
+        }) else {
+            continue;
+        };
+        let left = known_only(&timing, &known);
+        if left != timing
+            && let Err(e) = record_timing(registry, &event.id, left)
+        {
+            eprintln!(
+                "WARNING: the removed timer could not be taken out of the timing of {}: {}",
+                event.name, e.message
+            );
+        }
+    }
+}
+
 /// The other timers of a race that is starting now: the event's alternates, split gates
 /// and speed traps, when the heat is timed by the event's timing.
 pub fn race_timing_now(
@@ -1120,5 +1202,241 @@ mod tests {
             profiles: Vec::new(),
         };
         assert!(saved.in_use().is_none());
+    }
+
+    // --- The event's own timing ---------------------------------------------------------
+
+    fn event_timing() -> EventTiming {
+        full().checked(&known()).unwrap().parts()
+    }
+
+    #[test]
+    fn a_profile_and_an_events_timing_are_copies_of_each_other_without_the_name() {
+        let profile = full().checked(&known()).unwrap();
+        let parts = profile.parts();
+        assert_eq!(parts.primary, profile.primary);
+        assert_eq!(parts.alternates, profile.alternates);
+        assert_eq!(parts.splits, profile.splits);
+        assert_eq!(parts.traps, profile.traps);
+        assert_eq!(parts.speed_unit, SpeedUnit::Mph);
+        assert!(parts.seats.is_empty());
+        let back = TimingProfileRequest::of("Club night", &parts);
+        assert_eq!(back, profile);
+    }
+
+    #[test]
+    fn an_events_timing_with_every_timer_still_there_is_left_as_it_is() {
+        let mut timing = event_timing();
+        timing.seats = vec![seat("red"), seat("blue")];
+        assert_eq!(known_only(&timing, &known()), timing);
+    }
+
+    #[test]
+    fn a_removed_alternate_or_split_timer_drops_out_of_an_events_timing() {
+        let timing = event_timing();
+        // b1 (the alternate) and b2 (the first split gate's only timer) are gone.
+        let left = known_only(&timing, &[id("nh"), id("b3")]);
+        assert_eq!(left.primary, Some(id("nh")));
+        assert!(left.alternates.is_empty());
+        assert_eq!(left.splits, vec![split("Back straight", &["b3"])]);
+        // The trap ran from gate 1 to gate 2. Gate 1 is gone, so the trap is too.
+        assert!(left.traps.is_empty());
+        assert_eq!(left.speed_unit, SpeedUnit::Mph);
+    }
+
+    #[test]
+    fn a_removed_primary_hands_an_events_timing_to_the_first_alternate_and_drops_its_seat_names() {
+        let mut timing = event_timing();
+        timing.seats = vec![seat("red"), seat("blue")];
+        let left = known_only(&timing, &[id("b1"), id("b2"), id("b3")]);
+        assert_eq!(left.primary, Some(id("b1")));
+        assert!(left.alternates.is_empty());
+        assert_eq!(left.splits.len(), 2);
+        // The seat names were the old primary's.
+        assert!(left.seats.is_empty());
+    }
+
+    #[test]
+    fn an_events_timing_whose_every_start_finish_timer_is_gone_names_nothing() {
+        let left = known_only(&event_timing(), &[id("b2"), id("b3")]);
+        assert_eq!(left.primary, None);
+        assert!(left.alternates.is_empty());
+        assert!(left.splits.is_empty());
+        assert!(left.traps.is_empty());
+        // The unit is the event's choice and is kept.
+        assert_eq!(left.speed_unit, SpeedUnit::Mph);
+    }
+
+    fn registry_with(timers: &[&str]) -> (EventRegistry, Vec<AdapterId>) {
+        let registry = EventRegistry::new(None).unwrap();
+        let ids = timers
+            .iter()
+            .map(|name| {
+                registry
+                    .timers()
+                    .create(&crate::timers::CreateTimerRequest {
+                        name: (*name).into(),
+                        kind: TimerKind::Oft,
+                        address: "127.0.0.1:9".into(),
+                        own_id: None,
+                    })
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        (registry, ids)
+    }
+
+    fn timing_of(registry: &EventRegistry, event: &EventId) -> Option<EventTiming> {
+        crate::control::with_event(registry, event, |session| {
+            Ok(session.state().timing.clone())
+        })
+        .unwrap()
+    }
+
+    fn new_event(registry: &EventRegistry, name: &str) -> EventId {
+        registry
+            .create(&crate::events::CreateEventRequest::named(name))
+            .unwrap()
+            .id
+    }
+
+    #[tokio::test]
+    async fn setting_an_events_timing_checks_it_and_tidies_it() {
+        let (registry, ids) = registry_with(&["Gate", "Far"]);
+        let event = new_event(&registry, "Race day");
+        let timing = EventTiming {
+            primary: Some(ids[0].clone()),
+            splits: vec![ProfileSplit {
+                name: "  ".into(),
+                timers: vec![ids[1].clone()],
+            }],
+            traps: vec![trap(0, 1, 30_000)],
+            ..Default::default()
+        };
+        set_event_timing(&registry, &event, &timing).unwrap();
+        let set = timing_of(&registry, &event).unwrap();
+        assert_eq!(set.splits[0].name, "Split 1");
+        assert_eq!(set.traps[0].name, "Speed 1");
+        // The primary numbers its seats (it has listed none), so no seat names are kept.
+        assert!(set.seats.is_empty());
+
+        // A timing that does not hold together is refused and the old one stands.
+        let bad = EventTiming {
+            primary: Some(ids[0].clone()),
+            alternates: vec![AdapterId("nobody".into())],
+            ..Default::default()
+        };
+        let refused = set_event_timing(&registry, &event, &bad).unwrap_err();
+        assert_eq!(refused.code, crate::error::ErrorCode::BadRequest);
+        assert_eq!(
+            refused.message,
+            "A timer in this profile is not on the Timers page."
+        );
+        assert_eq!(timing_of(&registry, &event).unwrap(), set);
+        // An event that is not there.
+        let none = set_event_timing(&registry, &EventId("nope".into()), &timing).unwrap_err();
+        assert_eq!(none.code, crate::error::ErrorCode::UnknownScope);
+    }
+
+    #[tokio::test]
+    async fn a_primary_that_names_its_seats_has_them_kept_with_the_events_timing() {
+        let (registry, ids) = registry_with(&["Sim", "Gate"]);
+        registry.timers().report(&ids[0], |status| {
+            status.seats = vec![seat("red"), seat("blue")];
+        });
+        registry.timers().report(&ids[1], |status| {
+            status.seats = vec![seat("0"), seat("1")];
+        });
+        let event = new_event(&registry, "Sim night");
+        let on = |primary: &AdapterId| EventTiming {
+            primary: Some(primary.clone()),
+            // Whatever a console sends here is not trusted: the Director fills it in.
+            seats: vec![seat("made-up")],
+            ..Default::default()
+        };
+        set_event_timing(&registry, &event, &on(&ids[0])).unwrap();
+        assert_eq!(
+            timing_of(&registry, &event).unwrap().seats,
+            vec![seat("red"), seat("blue")]
+        );
+        // A timer that numbers its seats needs no list.
+        set_event_timing(&registry, &event, &on(&ids[1])).unwrap();
+        assert!(timing_of(&registry, &event).unwrap().seats.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_new_event_starts_with_a_copy_only_when_a_profile_is_marked_for_it() {
+        let (registry, ids) = registry_with(&["Gate", "Backup"]);
+        // No profile at all.
+        let bare = new_event(&registry, "Bare");
+        start_with_default(&registry, &bare);
+        assert_eq!(timing_of(&registry, &bare), None);
+
+        let saved = registry
+            .library()
+            .create_timing(TimingProfileRequest {
+                name: "Field".into(),
+                primary: Some(ids[0].clone()),
+                alternates: vec![ids[1].clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        let first = new_event(&registry, "First");
+        start_with_default(&registry, &first);
+        assert_eq!(timing_of(&registry, &first).unwrap(), saved.timing.parts());
+        // Changing the saved profile afterwards changes no event.
+        registry
+            .library()
+            .update_timing(
+                &saved.id,
+                TimingProfileRequest {
+                    name: "Field".into(),
+                    primary: Some(ids[1].clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            timing_of(&registry, &first).unwrap().primary,
+            Some(ids[0].clone())
+        );
+        // With no profile marked, a new event starts with none.
+        registry.library().use_timing(None).unwrap();
+        let later = new_event(&registry, "Later");
+        start_with_default(&registry, &later);
+        assert_eq!(timing_of(&registry, &later), None);
+    }
+
+    #[tokio::test]
+    async fn only_the_open_events_timing_is_the_one_the_timers_follow() {
+        let (registry, ids) = registry_with(&["Gate", "Backup"]);
+        let one = new_event(&registry, "One");
+        let two = new_event(&registry, "Two");
+        let on = |primary: &AdapterId| EventTiming {
+            primary: Some(primary.clone()),
+            ..Default::default()
+        };
+        set_event_timing(&registry, &one, &on(&ids[0])).unwrap();
+        set_event_timing(&registry, &two, &on(&ids[1])).unwrap();
+        // No event is open.
+        assert_eq!(open_events_timing(&registry), None);
+        registry.set_active(&one).unwrap();
+        assert_eq!(
+            open_events_timing(&registry).unwrap().primary,
+            Some(ids[0].clone())
+        );
+        registry.set_active(&two).unwrap();
+        assert_eq!(
+            open_events_timing(&registry).unwrap().primary,
+            Some(ids[1].clone())
+        );
+        // A timer that is removed is not followed, though the event's log still names it.
+        registry.timers().delete(&ids[1]).unwrap();
+        assert_eq!(open_events_timing(&registry).unwrap().primary, None);
+        assert_eq!(
+            timing_of(&registry, &two).unwrap().primary,
+            Some(ids[1].clone())
+        );
     }
 }

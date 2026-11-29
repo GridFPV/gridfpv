@@ -452,10 +452,13 @@ export interface TrapBest {
  */
 export function fastestThroughTraps(race: Pick<RaceView, 'timing' | 'seats'>): TrapBest[] {
   const traps = race.timing?.traps ?? [];
+  // A race that names no trap has no speed to show, whatever its seats carry.
+  if (traps.length === 0) return [];
   const best = new Map<number, TrapBest>();
   race.seats.forEach((seat, index) => {
     for (const lap of seat.splits) {
       for (const speed of lap.speeds) {
+        if (traps[speed.trap] === undefined) continue;
         const held = best.get(speed.trap);
         if (held && held.mmPerS >= speed.mm_per_s) continue;
         best.set(speed.trap, {
@@ -501,4 +504,33 @@ export function followTrouble(
     trouble: `${name} is not on the primary's channels.`,
     detail: status.follow_problem
   };
+}
+
+/**
+ * A seat's fastest pass through each trap of a race, in the order the traps were set up,
+ * in the race's own unit. A trap the seat never flew through is left out. Empty for a race
+ * with no traps.
+ */
+export function topSpeeds(
+  race: Pick<RaceView, 'timing'>,
+  seat: Pick<RaceSeatView, 'splits'>
+): SpeedCell[] {
+  const unit = speedUnitOf(race);
+  return (race.timing?.traps ?? []).flatMap((trap, index) => {
+    const best = seatBestSpeed(seat, index);
+    return best === undefined
+      ? []
+      : [{ trap: index, name: trap.name, text: formatSpeed(best, unit), mmPerS: best }];
+  });
+}
+
+/**
+ * A lap's splits and speeds in one line of words, for a tooltip: "Far end 5.817 · Back
+ * straight 62.1 mph". Empty for a lap with none. `time` formats a lap time.
+ */
+export function lapTimingWords(timing: LapTiming, time: (micros: number) => string): string {
+  return [
+    ...timing.splits.map((cell) => `${cell.name} ${time(cell.micros)}`),
+    ...timing.speeds.map((cell) => `${cell.name} ${cell.text}`)
+  ].join(' · ');
 }

@@ -1197,6 +1197,8 @@ pub async fn delete_timer(
     if let Err(e) = registry.library().forget_timer(&timer_id) {
         eprintln!("WARNING: the removed timer's profiles could not be cleared: {e}");
     }
+    // And out of every event's own timing, so no heat is flown on a timer that is gone.
+    crate::timing::forget_timer_in_events(&registry);
     Ok(StatusCode::OK)
 }
 
@@ -3520,6 +3522,265 @@ mod tests {
         assert_eq!(listed["event"]["alternates"], serde_json::json!([]));
         let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
         assert_eq!(state["timing"]["alternates"], serde_json::json!([]));
+    }
+
+    /// An event with a heat timed by the event's timing, on seat numbers `seats`.
+    async fn event_timed_heat(registry: &EventRegistry, seats: &[u32]) -> String {
+        let (_, made) = call(
+            registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let event = made["id"].as_str().unwrap().to_owned();
+        let lineup: Vec<_> = seats
+            .iter()
+            .map(|seat| {
+                serde_json::json!({
+                    "adapter": "event-timing", "seat": seat.to_string(), "source": "Open",
+                })
+            })
+            .collect();
+        let heat = serde_json::json!({"Record": {"PhaseDefined": {"def": {
+            "id": "heat", "label": "Heat 1", "kind": {"Heat": {"lineup": lineup}},
+        }}}});
+        let (status, said) = call(
+            registry,
+            "POST",
+            &format!("/events/{event}/commands"),
+            Some(heat),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        event
+    }
+
+    /// The lineup the next race of the heat would be flown on, as the snapshot gives it.
+    async fn seated_on(registry: &EventRegistry, event: &str) -> Vec<(String, String)> {
+        let (_, state) = call(registry, "GET", &format!("/events/{event}/state"), None).await;
+        state["phases"][0]["lineup"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seat| {
+                (
+                    seat["adapter"].as_str().unwrap().to_owned(),
+                    seat["seat"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    async fn start(registry: &EventRegistry, event: &str) -> (StatusCode, serde_json::Value) {
+        call(
+            registry,
+            "POST",
+            &format!("/events/{event}/commands"),
+            Some(serde_json::json!({"StartRace": {"heat": "heat"}})),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn removing_the_primary_moves_every_events_heats_to_the_alternate() {
+        let (registry, gate, backup) = two_timers();
+        let body = serde_json::json!({"name": "Field", "primary": gate, "alternates": [backup]});
+        call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        // Two events, both with the copy. Only one is open.
+        let open = event_timed_heat(&registry, &[0]).await;
+        let closed = event_timed_heat(&registry, &[0]).await;
+        registry
+            .set_active(&crate::events::EventId(open.clone()))
+            .unwrap();
+        assert_eq!(
+            seated_on(&registry, &open).await,
+            vec![(gate.0.clone(), "0".into())]
+        );
+
+        let (status, _) = call(&registry, "DELETE", &format!("/timers/{}", gate.0), None).await;
+        assert_eq!(status, StatusCode::OK);
+        // Not only hidden from the pages: the heat itself is on the backup now, in the
+        // open event and in the one that is not open.
+        for event in [&open, &closed] {
+            assert_eq!(
+                seated_on(&registry, event).await,
+                vec![(backup.0.clone(), "0".into())],
+                "{event}"
+            );
+            let id = crate::events::EventId(event.clone());
+            let logged = crate::control::with_event(&registry, &id, |session| {
+                Ok(session.state().timing.clone())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(logged.primary, Some(backup.clone()));
+            assert!(logged.alternates.is_empty());
+        }
+        // And the race is started on it.
+        let (status, said) = start(&registry, &open).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let (_, state) = call(&registry, "GET", &format!("/events/{open}/state"), None).await;
+        assert_eq!(
+            state["races"][0]["seats"][0]["adapter"],
+            serde_json::json!(backup)
+        );
+
+        // The last timer at the start/finish goes too: the heat cannot be started, and
+        // the reason is a sentence.
+        let (status, _) = call(&registry, "DELETE", &format!("/timers/{}", backup.0), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, said) = start(&registry, &closed).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        assert!(
+            said["message"]
+                .as_str()
+                .unwrap()
+                .contains("no primary timer"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_heat_is_not_started_on_a_primary_that_is_gone_or_has_too_few_seats() {
+        let (registry, gate, backup) = two_timers();
+        let event = event_timed_heat(&registry, &[0, 1, 2]).await;
+        let id = crate::events::EventId(event.clone());
+        let on = |primary: &AdapterId| gridfpv_events::EventTiming {
+            primary: Some(primary.clone()),
+            ..Default::default()
+        };
+        crate::timing::set_event_timing(&registry, &id, &on(&gate)).unwrap();
+
+        // The gate has two seats. The heat uses three.
+        registry.timers().report(&gate, |status| {
+            status.seats = vec![SeatRef("0".into()), SeatRef("1".into())];
+        });
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        assert_eq!(
+            said["message"],
+            "Heat 1 uses 1 more seat than Gate has. Gate has 2."
+        );
+        // Nothing was logged: no race.
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["races"], serde_json::json!([]));
+
+        // The event's timing names a timer this Director does not have, as an event
+        // brought in from another computer does. No id is in the sentence.
+        crate::timing::set_event_timing(&registry, &id, &on(&backup)).unwrap();
+        registry.timers().delete(&backup).unwrap();
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        let message = said["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Heat 1 is timed by the event's timing"),
+            "{message}"
+        );
+        assert!(message.contains("has been removed"), "{message}");
+        assert!(!message.contains(&backup.0), "{message}");
+
+        // A primary with the seats (or one that has listed none yet) starts the race.
+        crate::timing::set_event_timing(&registry, &id, &on(&gate)).unwrap();
+        registry.timers().report(&gate, |status| {
+            status.seats = (0..4).map(|n| SeatRef(n.to_string())).collect();
+        });
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_heat_on_a_named_timer_is_not_held_to_the_events_timing() {
+        let (registry, gate, backup) = two_timers();
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let event = made["id"].as_str().unwrap().to_owned();
+        let id = crate::events::EventId(event.clone());
+        crate::timing::set_event_timing(
+            &registry,
+            &id,
+            &gridfpv_events::EventTiming {
+                primary: Some(gate.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // The gate has one seat. The heat is on the backup by name, on its seat 3.
+        registry.timers().report(&gate, |status| {
+            status.seats = vec![SeatRef("0".into())];
+        });
+        let heat = serde_json::json!({"Record": {"PhaseDefined": {"def": {
+            "id": "heat", "label": "Heat 1",
+            "kind": {"Heat": {"lineup": [{"adapter": backup, "seat": "3", "source": "Open"}]}},
+        }}}});
+        call(
+            &registry,
+            "POST",
+            &format!("/events/{event}/commands"),
+            Some(heat),
+        )
+        .await;
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_heat_defined_and_started_in_one_go_is_told_its_other_timers() {
+        use gridfpv_events::{Command, Event, HeatSeat, PhaseDef, PhaseId, PhaseKind, SeatSource};
+        let (registry, gate, backup) = two_timers();
+        let body = serde_json::json!({"name": "Field", "primary": gate, "alternates": [backup]});
+        call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let id = crate::events::EventId(made["id"].as_str().unwrap().to_owned());
+        let heat = PhaseDef {
+            id: PhaseId("heat".into()),
+            label: "Heat 1".into(),
+            parent: None,
+            kind: PhaseKind::Heat {
+                lineup: vec![HeatSeat {
+                    adapter: AdapterId::event_timing(),
+                    seat: SeatRef("0".into()),
+                    source: SeatSource::Open,
+                }],
+            },
+            format: None,
+            false_start_limit: None,
+            display_hint: None,
+            class: None,
+        };
+        // One batch: the heat does not exist until the first command is checked.
+        let started = crate::control::with_event(&registry, &id, |session| {
+            session.commands(vec![
+                Command::Record(Box::new(Event::PhaseDefined { def: heat })),
+                Command::StartRace {
+                    heat: PhaseId("heat".into()),
+                },
+            ])?;
+            Ok(session
+                .state()
+                .races
+                .iter()
+                .next()
+                .map(|race| race.setup.clone()))
+        })
+        .unwrap()
+        .expect("the race was started");
+        assert_eq!(started.lineup[0].adapter, gate);
+        let timing = started.timing.expect("the race names its alternate");
+        assert_eq!(timing.primary, gate);
+        assert_eq!(timing.alternates[0].adapter, backup);
+        assert_eq!(timing.alternates[0].seats[0].theirs, SeatRef("0".into()));
     }
 
     #[test]

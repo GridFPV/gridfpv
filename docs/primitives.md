@@ -1623,7 +1623,13 @@ Each heat has a **Timed by** choice (agreed 2026-11-29):
 A heat cannot carry a whole timing of its own. If the course changes, the event's timing
 changes.
 
-A heat timed by the event's timing cannot be started while the event has no primary.
+A heat timed by the event's timing cannot be started while the event has no primary. It
+is also refused, with the reason, when the primary has **fewer seats** than the heat uses
+(a six-seat heat after a swap to a four-seat backup), or when the primary is a timer this
+Director does not have (an event brought in from another computer).
+
+A pilot **keeps their seat number** from one heat to the next across a change of primary,
+and so keeps their channel.
 
 **A race keeps the timers it was flown on.** When a race starts, the timers that time it
 are written into the race (`RaceTiming` on `RaceSetup`). Changing the event's timing later
@@ -1663,6 +1669,11 @@ another.
   they are less than **one second** apart, or less than the race's **minimum lap** apart
   when that is longer. Nothing closer than a minimum lap could be two laps anyway. So an
   alternate that fires early, or twice, never pushes the primary's crossing out.
+- The wider, minimum-lap window only holds against a primary crossing that **stands**. A
+  false trigger that was filtered out, or that the marshal removed, is matched within one
+  second only. So it cannot take a real pass, heard by the alternate alone, down with it.
+- The two are matched by **when each was heard**. Moving a crossing in Marshal does not
+  turn the alternate's copy of it into a second lap.
 - A pass the marshal **removed** is not put back by the alternate that also heard it. A
   lap the marshal **put in by hand** is not doubled by it either.
 - With two alternates, the first in the list is used before the second.
@@ -1680,11 +1691,20 @@ back, its passes are used again.
 - A split time is from the start of the lap. Pages also show the time since the gate
   before it.
 - **No ranking rule uses splits or speeds.** They are shown, not scored.
+- A speed above **500 km/h** is not shown. It comes from two clocks being a hair out of
+  step over a short stretch, not from a drone.
+- A first lap timed **from the tone** has no speed from the start/finish: the drone was
+  standing on the pad, not flying through the gate.
 - A speed is worked out inside one lap. The start/finish as the first gate is the lap's
   start; as the second, the lap's end.
 - Shown on the **Run** page as they happen. The Run page names the fastest through each
   trap. Spectators get the same split times and speeds; which timer heard a pass is the
   marshal's business only.
+- Shown after the race too (built 2026-11-29). The **Results** page has each pilot's top
+  speed through every trap, the fastest through each trap, and a lap's splits and speeds
+  in its tooltip. The **pilot and spectator page** has the same top speeds, and its
+  **Lap times** box lists every lap's split times and speeds. A pilot's own races show
+  their top speeds.
 - **Splits are not marshalled** (agreed 2026-11-29). The Marshal page shows the primary
   and the alternates only. It has no split times or speeds on it.
 
@@ -1729,11 +1749,16 @@ measures for each timer (`ClockOffset`, §8). Lap times stay on one clock, the p
   ranking uses it.
 - An alternate whose clock was not measured for a race has no trace on the Marshal page
   for that race.
+- **A primary that restarts mid-race** is not measured again for about a second. Two or
+  more passes inside that second can be counted twice, once from each timer, because the
+  two cannot be compared until the new clock is measured. The marshal removes the extra.
+  The lap in the air at that moment can also show a split from before the restart.
+- **Open practice:** a pass an alternate heard keeps a checked-in pilot on their seat, the
+  same as a pass the primary heard.
 - A heat made before 2026-11-29 names its timer, so it is timed by that timer alone. Make
   the heat again to put it on the event's timing.
 - **A trap that runs across the start/finish** (last split gate of one lap to the first
   of the next) gives nothing. Use the start/finish as one end.
-- **Results pages do not list speeds** yet. The Run page does.
 - A following timer's channels are set only on an OFT timer. Another kind says "set them
   to match" and is left alone.
 - The distance is the straight line between the gates. A drone that does not fly straight

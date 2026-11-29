@@ -174,16 +174,31 @@ impl CheckIns {
             }
             Event::Pass(pass) if pass.gate == GateIndex::LAP => {
                 let Some(race) = &pass.race else { return };
-                let open = self
-                    .stints
-                    .get_mut(&(race.clone(), pass.adapter.clone(), pass.seat.clone()))
-                    .and_then(|stints| stints.last_mut())
-                    .filter(|stint| stint.is_open());
-                if let (Some(stint), Some(at)) = (open, recorded_at) {
-                    stint.active_at = Some(at);
-                }
+                self.seat_active(race, &pass.adapter, &pass.seat, recorded_at);
             }
             _ => {}
+        }
+    }
+
+    /// A seat was just heard from: whoever holds it is still flying, so the wait before
+    /// an idle seat is dropped starts again. Called for a pass on the seat's own timer,
+    /// and for a pass an alternate timer heard for it (`docs/primitives.md` §12.1): a
+    /// primary that has gone quiet must not get every pilot dropped as idle while the
+    /// alternate is counting their laps.
+    pub fn seat_active(
+        &mut self,
+        race: &RaceId,
+        adapter: &AdapterId,
+        seat: &SeatRef,
+        recorded_at: Option<i64>,
+    ) {
+        let open = self
+            .stints
+            .get_mut(&(race.clone(), adapter.clone(), seat.clone()))
+            .and_then(|stints| stints.last_mut())
+            .filter(|stint| stint.is_open());
+        if let (Some(stint), Some(at)) = (open, recorded_at) {
+            stint.active_at = Some(at);
         }
     }
 

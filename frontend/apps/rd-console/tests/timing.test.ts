@@ -18,6 +18,7 @@ import {
   hasSplitsOrTraps,
   isEmpty,
   lapTiming,
+  lapTimingWords,
   latestSpeed,
   latestSplit,
   newSplitName,
@@ -39,6 +40,7 @@ import {
   splitsOfLap,
   standInCount,
   standInFor,
+  topSpeeds,
   trapStretch,
   trapTrouble
 } from '../src/lib/timing.js';
@@ -691,6 +693,147 @@ describe('the fastest through each trap', () => {
     expect(fastestThroughTraps(tie)[0].seat).toBe(0);
     expect(fastestThroughTraps({ timing: TIMING, seats: [] })).toEqual([]);
     expect(fastestThroughTraps({ seats: [seat([]) as RaceSeatView] })).toEqual([]);
+    // A race that names no trap has no fastest, whatever speeds its seats carry: a
+    // speed with no trap behind it has no name and no stretch to show.
+    const carried = [seat([lap(10, [], [[0, 15_000]])]) as RaceSeatView];
+    expect(fastestThroughTraps({ seats: carried })).toEqual([]);
+    expect(fastestThroughTraps({ timing: { ...TIMING, traps: [] }, seats: carried })).toEqual([]);
+    // A speed that names a trap the race does not have is left out; the others stay.
+    const stray = [
+      seat([
+        lap(
+          10,
+          [],
+          [
+            [0, 15_000],
+            [9, 99_000]
+          ]
+        )
+      ]) as RaceSeatView
+    ];
+    expect(fastestThroughTraps({ timing: TIMING, seats: stray }).map((best) => best.trap)).toEqual([
+      0
+    ]);
+  });
+});
+
+describe('a seat’s top speed through each trap', () => {
+  /** Three traps, so one can sit unflown between two that are flown. */
+  const THREE: RaceTimingView = {
+    ...TIMING,
+    speed_unit: 'Kmh',
+    traps: [
+      { name: 'Straight', from: 0, to: 1, distance_mm: 25_000 },
+      { name: 'Back', from: 1, to: 2, distance_mm: 12_500 },
+      { name: 'Home', from: 2, to: 0, distance_mm: 40_000 }
+    ]
+  };
+
+  it('is the best pass over every lap, the lap in the air included', () => {
+    const flown = seat([
+      lap(
+        10,
+        [],
+        [
+          [0, 15_000],
+          [2, 12_000]
+        ]
+      ),
+      lap(
+        20,
+        [],
+        [
+          [0, 18_000],
+          [2, 9_000]
+        ]
+      ),
+      lap(undefined, [], [[0, 20_000]])
+    ]);
+    expect(topSpeeds({ timing: THREE }, flown)).toEqual([
+      { trap: 0, name: 'Straight', text: '72.0 km/h', mmPerS: 20_000 },
+      { trap: 2, name: 'Home', text: '43.2 km/h', mmPerS: 12_000 }
+    ]);
+    // Without the lap in the air, the best finished lap stands.
+    expect(topSpeeds({ timing: THREE }, seat(flown.splits.slice(0, 2)))[0].mmPerS).toBe(18_000);
+  });
+
+  it('is in the order the traps were set up, whatever order the speeds came in', () => {
+    const flown = seat([
+      lap(
+        10,
+        [],
+        [
+          [2, 9_000],
+          [1, 5_000]
+        ]
+      ),
+      lap(20, [], [[0, 18_000]])
+    ]);
+    expect(topSpeeds({ timing: THREE }, flown).map((cell) => [cell.trap, cell.name])).toEqual([
+      [0, 'Straight'],
+      [1, 'Back'],
+      [2, 'Home']
+    ]);
+  });
+
+  it('leaves out a trap the seat never flew through, and keeps the others’ numbers', () => {
+    const flown = seat([lap(10, [], [[2, 9_000]])]);
+    expect(topSpeeds({ timing: THREE }, flown)).toEqual([
+      { trap: 2, name: 'Home', text: '32.4 km/h', mmPerS: 9_000 }
+    ]);
+    expect(topSpeeds({ timing: THREE }, seat([]))).toEqual([]);
+    expect(topSpeeds({ timing: THREE }, seat([lap(10, [[1, 3_000_000]])]))).toEqual([]);
+  });
+
+  it('is empty for a race that names no timing or no trap, whatever the seat carries', () => {
+    const flown = seat([lap(10, [], [[0, 15_000]])]);
+    expect(topSpeeds({}, flown)).toEqual([]);
+    expect(topSpeeds({ timing: { ...THREE, traps: [] } }, flown)).toEqual([]);
+  });
+
+  it('is in the race’s own unit', () => {
+    const flown = seat([lap(10, [], [[0, 10_000]])]);
+    expect(topSpeeds({ timing: THREE }, flown)[0].text).toBe('36.0 km/h');
+    expect(topSpeeds({ timing: { ...THREE, speed_unit: 'Mph' } }, flown)[0].text).toBe('22.4 mph');
+  });
+});
+
+describe('a lap’s splits and speeds in words', () => {
+  const time = (micros: number): string => `${micros / 1_000_000}s`;
+  const flown = seat([
+    lap(
+      10,
+      [
+        [2, 7_000_000],
+        [1, 3_000_000]
+      ],
+      [
+        [1, 20_000],
+        [0, 10_000]
+      ]
+    ),
+    lap(20, [[1, 4_000_000]]),
+    lap(30, [], [[0, 10_000]])
+  ]);
+
+  it('are the splits in course order, then the speeds, each by name', () => {
+    // The time is from the start of the lap, not the sector. TIMING asks for miles an hour.
+    expect(lapTimingWords(lapTiming({ timing: TIMING }, flown, 10), time)).toBe(
+      'Far end 3s · Tree 7s · Straight 22.4 mph · Home 44.7 mph'
+    );
+  });
+
+  it('are only the splits, or only the speeds, when that is all the lap has', () => {
+    expect(lapTimingWords(lapTiming({ timing: TIMING }, flown, 20), time)).toBe('Far end 4s');
+    expect(lapTimingWords(lapTiming({ timing: TIMING }, flown, 30), time)).toBe(
+      'Straight 22.4 mph'
+    );
+  });
+
+  it('are empty for a lap with neither', () => {
+    expect(lapTimingWords({ splits: [], speeds: [] }, time)).toBe('');
+    expect(lapTimingWords(lapTiming({ timing: TIMING }, flown, 99), time)).toBe('');
+    expect(lapTimingWords(lapTiming({}, flown, 10), time)).toBe('');
   });
 });
 

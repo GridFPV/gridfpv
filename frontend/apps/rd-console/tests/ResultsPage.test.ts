@@ -6,7 +6,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/svelte';
 import { fireEvent } from '@testing-library/dom';
-import type { Class, EventView, Format, Pilot } from '@gridfpv/types';
+import type { Class, EventView, Format, Pilot, RaceView } from '@gridfpv/types';
 import ResultsPage from '../src/screens/ResultsPage.svelte';
 import type { LiveSession } from '../src/lib/eventLive.svelte.js';
 import {
@@ -22,6 +22,20 @@ import {
   TWO_MINUTE_QUALI
 } from './competition.js';
 import { openLive } from './support.js';
+import {
+  TIMED_RAW,
+  TIMED_TIMERS,
+  ace,
+  bee,
+  expectNoRaw,
+  flownLap,
+  forVisitor,
+  lapSplits,
+  onOneTimer,
+  timing,
+  visitorTiming,
+  words
+} from './timingFixtures.js';
 
 const PILOTS: Pilot[] = [
   { id: 'p-1a', callsign: 'Ace', vtx_types: [] },
@@ -397,5 +411,288 @@ describe('class standings', () => {
     expect(titles[0]).toBe('Phase results');
     expect(titles.slice(1)).toHaveLength(2);
     expect(titles.slice(1).every((title) => title?.endsWith(' standings'))).toBe(true);
+  });
+});
+
+describe('ResultsPage: an opened race with split gates and speed traps', () => {
+  const HEAT = 'quali-x9z1';
+  const RAW = [...TIMED_RAW, HEAT, '#1'];
+  const BEST_2: Format = {
+    ...TWO_MINUTE_QUALI,
+    name: 'Best 2 in a row',
+    ranking: { sort: [{ BestConsecutive: 2 }] }
+  };
+  const timedRace = (over: Partial<RaceView> = {}): RaceView =>
+    race(HEAT, 1, 'Saved', { timing: timing(), seats: [ace(), bee()], ...over });
+
+  /** Open the page on the heat and then its one race. */
+  async function openRace(shown: RaceView, format: Format = FIRST_TO_3) {
+    const view = eventView({
+      phases: [
+        heat(HEAT, 'Qualifying Heat 1', ['p-1a', 'p-2b'], {
+          format,
+          ranking: [placed('p-1a', 1, { laps: 2 }), placed('p-2b', 2, { laps: 1 })]
+        })
+      ],
+      races: [shown]
+    });
+    await open(view, { listTimers: vi.fn(async () => TIMED_TIMERS) });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open Qualifying Heat 1 race 1' }));
+    const section = screen.getByRole('region', { name: 'Qualifying Heat 1 race 1' });
+    const table = within(section).getByRole('table', {
+      name: 'Pilots of Qualifying Heat 1 race 1'
+    });
+    return { section, table };
+  }
+  const traps = () => screen.queryByRole('list', { name: 'Fastest through each trap' });
+  /** A pilot's lap chips: each one's words and its tooltip (`null` for none). */
+  const chips = (callsign: string): [string, string | null][] =>
+    within(screen.getByRole('list', { name: `Laps of ${callsign}` }))
+      .getAllByRole('listitem')
+      .map((chip) => [words(chip), chip.getAttribute('title')]);
+
+  it('a race on one timer has the columns it always had, and no trap line', async () => {
+    const { section, table } = await openRace(
+      race(HEAT, 1, 'Saved', { seats: [onOneTimer(ace()), onOneTimer(bee())] })
+    );
+    expect(rowsOf(table)).toEqual([
+      'Place | Pilot | Laps | Best lap | Total | Every lap',
+      '1 | Ace | 2 | 8.000 | 18.000 | HS 1.000L1 10.000L2 8.000',
+      '2 | Bee | 1 | 9.000 | 9.000 | HS 2.000L1 9.000'
+    ]);
+    expect(section.querySelector('[data-top-speed]')).toBeNull();
+    expect(traps()).toBeNull();
+    expect(section).not.toHaveTextContent('km/h');
+    expect(section).not.toHaveTextContent('mph');
+    // A lap's tooltip says only what marks it.
+    expect(chips('Ace')).toEqual([
+      ['HS 1.000', null],
+      ['L1 10.000', null],
+      ['L2 8.000', 'Best lap']
+    ]);
+    expectNoRaw(RAW);
+  });
+
+  it('has a column for each trap, flown or not, with each pilot’s top speed or a dash', async () => {
+    const { table } = await openRace(timedRace());
+    expect(rowsOf(table)).toEqual([
+      'Place | Pilot | Laps | Best lap | Total | Straight | Back | Home | Every lap',
+      // Ace's top speed through Straight is on the lap that was in the air.
+      '1 | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000',
+      '2 | Bee | 1 | 9.000 | 9.000 | 79.2 km/h | – | – | HS 2.000L1 9.000'
+    ]);
+    const ace1 = within(table).getByRole('row', { name: /Ace/ });
+    expect([...ace1.querySelectorAll('[data-top-speed]')].map(words)).toEqual([
+      '90.0 km/h',
+      '–',
+      '54.0 km/h'
+    ]);
+    const bee1 = within(table).getByRole('row', { name: /Bee/ });
+    expect([...bee1.querySelectorAll('[data-top-speed]')].map(words)).toEqual([
+      '79.2 km/h',
+      '–',
+      '–'
+    ]);
+  });
+
+  it('says what each trap measures in its column’s tooltip', async () => {
+    const { table } = await openRace(timedRace());
+    const headers = within(table).getAllByRole('columnheader');
+    expect(
+      headers.map((header) => [words(header), header.getAttribute('title')]).slice(5, 8)
+    ).toEqual([
+      ['Straight', 'Top speed: Start/finish to Far end, 25 m'],
+      ['Back', 'Top speed: Far end to Tree, 12.5 m'],
+      ['Home', 'Top speed: Tree to Start/finish, 40 m']
+    ]);
+  });
+
+  it('puts each lap’s splits and speeds in its chip’s tooltip, after what marks it', async () => {
+    await openRace(timedRace());
+    expect(chips('Ace')).toEqual([
+      // The hole shot has no split and no mark: no tooltip at all.
+      ['HS 1.000', null],
+      // Not the best lap: the splits and speeds alone.
+      ['L1 10.000', 'Far end 3.000 · Tree 7.000 · Straight 72.0 km/h · Home 36.0 km/h'],
+      ['L2 8.000', 'Best lap · Tree 6.500 · Home 54.0 km/h']
+    ]);
+    expect(chips('Bee')).toEqual([
+      ['HS 2.000', null],
+      ['L1 9.000', 'Best lap · Straight 79.2 km/h']
+    ]);
+    // The lap in the air is no chip, and its split is in no tooltip.
+    expect(document.body.querySelector('[title*="2.500"]')).toBeNull();
+    expectNoRaw(RAW);
+  });
+
+  it('a lap with no split data and no mark has no tooltip, between laps that have one', async () => {
+    const seat = ace({
+      laps: [flownLap(11, 1, 11), flownLap(16, 11, 20), flownLap(12, 20, 28)]
+    });
+    await openRace(timedRace({ seats: [seat, bee()] }));
+    expect(chips('Ace')).toEqual([
+      ['HS 1.000', null],
+      ['L1 10.000', 'Far end 3.000 · Tree 7.000 · Straight 72.0 km/h · Home 36.0 km/h'],
+      ['L2 9.000', null],
+      ['L3 8.000', 'Best lap · Tree 6.500 · Home 54.0 km/h']
+    ]);
+  });
+
+  it('says a lap is part of the best run, then its splits and speeds', async () => {
+    const { table } = await openRace(timedRace(), BEST_2);
+    expect(rowsOf(table)[0]).toBe(
+      'Place | Pilot | Laps | Best 2 in a row | Best lap | Total | Straight | Back | Home | Every lap'
+    );
+    expect(rowsOf(table)[1]).toBe(
+      '1 | Ace | 2 | 18.000 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
+    );
+    expect(chips('Ace')).toEqual([
+      ['HS 1.000', null],
+      [
+        'L1 10.000',
+        'Part of the best run · Far end 3.000 · Tree 7.000 · Straight 72.0 km/h · Home 36.0 km/h'
+      ],
+      ['L2 8.000', 'Part of the best run · Tree 6.500 · Home 54.0 km/h']
+    ]);
+    // Bee has one lap: too few for a run of two.
+    expect(chips('Bee')[1]).toEqual(['L1 9.000', 'Best lap · Straight 79.2 km/h']);
+  });
+
+  it('leaves a restart out of the chips, each lap after it keeping its own splits', async () => {
+    const restarted = ace({
+      laps: [
+        flownLap(11, 1, 11),
+        flownLap(14, 11, 11, { restart: true }),
+        flownLap(15, 11, 11, { timer_restarted: true }),
+        flownLap(12, 11, 19)
+      ],
+      splits: [
+        lapSplits(14, 11, [[1, 1.25]], [[1, 41_000]]),
+        ...ace().splits,
+        lapSplits(15, 11, [[1, 1.75]])
+      ]
+    });
+    await openRace(timedRace({ seats: [restarted, bee()] }));
+    expect(chips('Ace')).toEqual([
+      ['HS 1.000', null],
+      ['L1 10.000', 'Far end 3.000 · Tree 7.000 · Straight 72.0 km/h · Home 36.0 km/h'],
+      ['L2 8.000', 'Best lap · Tree 6.500 · Home 54.0 km/h']
+    ]);
+  });
+
+  it('names the fastest through each trap above the table', async () => {
+    const { section, table } = await openRace(timedRace());
+    const lines = within(traps()!).getAllByRole('listitem');
+    expect(lines.map(words)).toEqual(['Straight 90.0 km/h Ace', 'Home 54.0 km/h Ace']);
+    expect(lines.map((line) => line.getAttribute('title'))).toEqual([
+      'Start/finish to Far end, 25 m',
+      'Tree to Start/finish, 40 m'
+    ]);
+    expect(section).toContainElement(traps());
+    expect(traps()!.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('with traps nobody has been through, has the columns, all dashes, and no line above', async () => {
+    const { table } = await openRace(
+      timedRace({ seats: [ace({ splits: [lapSplits(11, 1, [[1, 3]])] }), bee({ splits: [] })] })
+    );
+    expect(traps()).toBeNull();
+    expect(rowsOf(table)).toEqual([
+      'Place | Pilot | Laps | Best lap | Total | Straight | Back | Home | Every lap',
+      '1 | Ace | 2 | 8.000 | 18.000 | – | – | – | HS 1.000L1 10.000L2 8.000',
+      '2 | Bee | 1 | 9.000 | 9.000 | – | – | – | HS 2.000L1 9.000'
+    ]);
+    expect(chips('Ace')).toEqual([
+      ['HS 1.000', null],
+      ['L1 10.000', 'Far end 3.000'],
+      ['L2 8.000', 'Best lap']
+    ]);
+  });
+
+  it('with split gates and no trap, has no trap column and still tells the splits', async () => {
+    const splitsOnly = (seat: ReturnType<typeof ace>) => ({
+      ...seat,
+      splits: seat.splits.map((lap) => ({ ...lap, speeds: [] }))
+    });
+    const { section, table } = await openRace(
+      timedRace({
+        timing: timing('Kmh', { traps: [] }),
+        seats: [splitsOnly(ace()), splitsOnly(bee())]
+      })
+    );
+    expect(rowsOf(table)[0]).toBe('Place | Pilot | Laps | Best lap | Total | Every lap');
+    expect(section.querySelector('[data-top-speed]')).toBeNull();
+    expect(traps()).toBeNull();
+    expect(chips('Ace')).toEqual([
+      ['HS 1.000', null],
+      ['L1 10.000', 'Far end 3.000 · Tree 7.000'],
+      ['L2 8.000', 'Best lap · Tree 6.500']
+    ]);
+  });
+
+  it('shows miles an hour everywhere when the race asks for them', async () => {
+    const { section, table } = await openRace(timedRace({ timing: timing('Mph') }));
+    expect(rowsOf(table).slice(1)).toEqual([
+      '1 | Ace | 2 | 8.000 | 18.000 | 55.9 mph | – | 33.6 mph | HS 1.000L1 10.000L2 8.000',
+      '2 | Bee | 1 | 9.000 | 9.000 | 49.2 mph | – | – | HS 2.000L1 9.000'
+    ]);
+    expect(within(traps()!).getAllByRole('listitem').map(words)).toEqual([
+      'Straight 55.9 mph Ace',
+      'Home 33.6 mph Ace'
+    ]);
+    expect(chips('Ace')[1][1]).toBe(
+      'Far end 3.000 · Tree 7.000 · Straight 44.7 mph · Home 22.4 mph'
+    );
+    expect(section).not.toHaveTextContent('km/h');
+    expect(section.querySelector('[title*="km/h"]')).toBeNull();
+  });
+
+  it('keeps the finishing order, each pilot’s speeds and tooltips going with them', async () => {
+    const { table } = await openRace(
+      timedRace({ seats: [ace({ finish: 2 }), bee({ finish: 1 })] })
+    );
+    expect(rowsOf(table).slice(1)).toEqual([
+      '1 | Bee | 1 | 9.000 | 9.000 | 79.2 km/h | – | – | HS 2.000L1 9.000',
+      '2 | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
+    ]);
+    expect(chips('Bee')[1]).toEqual(['L1 9.000', 'Best lap · Straight 79.2 km/h']);
+  });
+
+  it('does not need the alternates: a race that names none reads the same', async () => {
+    const { table } = await openRace(
+      timedRace({ timing: visitorTiming(), seats: [forVisitor(ace()), forVisitor(bee())] })
+    );
+    expect(rowsOf(table)[1]).toBe(
+      '1 | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
+    );
+    expect(chips('Ace')[2]).toEqual(['L2 8.000', 'Best lap · Tree 6.500 · Home 54.0 km/h']);
+    expect(traps()).not.toBeNull();
+  });
+
+  it('shows names only: no timer, gate number or handle, in words or tooltips', async () => {
+    const { section } = await openRace(timedRace());
+    expectNoRaw(RAW);
+    // Which timer heard a pass is the marshal's to see. Results names no timer at all.
+    for (const timer of ['Main', 'Backup', 'Spare']) expect(section).not.toHaveTextContent(timer);
+    for (const element of section.querySelectorAll('[title]')) {
+      expect(element.getAttribute('title')).not.toMatch(/Split \d|Speed \d|Main|Backup|Spare/);
+    }
+    expect(section).not.toHaveTextContent(/Split \d|Speed \d/);
+  });
+
+  it('the list of a phase’s races says nothing of splits or speeds', async () => {
+    const view = eventView({
+      phases: [
+        heat(HEAT, 'Qualifying Heat 1', ['p-1a', 'p-2b'], {
+          ranking: [placed('p-1a', 1, { laps: 2 }), placed('p-2b', 2, { laps: 1 })]
+        })
+      ],
+      races: [timedRace()]
+    });
+    await open(view, { listTimers: vi.fn(async () => TIMED_TIMERS) });
+    expect(screen.getByRole('table', { name: 'Results of Qualifying Heat 1' })).toBeVisible();
+    expect(traps()).toBeNull();
+    expect(document.body.querySelector('[data-top-speed]')).toBeNull();
+    expect(document.body).not.toHaveTextContent('km/h');
   });
 });

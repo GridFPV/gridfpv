@@ -38,6 +38,19 @@ Press a race's name to open it. You see each pilot with their place, laps, best 
 total time, and then every lap in order. `HS` is the hole shot. The laps of the best run
 are marked, and the best lap is in bold. If the race has a video, its file is named.
 
+### Split times and speeds
+
+A race flown with split gates or speed traps shows more:
+
+- A line above the table names the **fastest through each trap** and who flew it.
+- Each trap has a column with every pilot's **top speed** through it.
+- Hold the mouse over a lap to see its **split times and speeds**.
+
+Speeds and split times are for looking at. They never change a place.
+
+Pilots see the same on their phones. On the pilot and spectator page, **Lap times** opens
+a race with every lap's split times and speeds under it.
+
 The trail at the top leads back to the phase. **Open in Marshal** opens the race to fix it.
 
 ## Provisional and official

@@ -220,6 +220,21 @@ impl EventState {
         self.laps.apply(offset, event);
         self.rulings.apply(event);
         self.check_ins.apply(offset, recorded_at, event);
+        // A pass an alternate heard is a pass on the lineup's seat, for who is still flying.
+        if let Event::Pass(pass) = event
+            && pass.gate.is_lap_gate()
+            && let Some(race) = &pass.race
+            && let Some(timing) = self.races.get(race).and_then(|r| r.setup.timing.as_ref())
+            && let Some(seat) = timing
+                .alternates
+                .iter()
+                .filter(|source| source.adapter == pass.adapter && source.gate == pass.gate)
+                .find_map(|source| source.lineup_seat(&pass.seat))
+        {
+            let (primary, seat) = (timing.primary.clone(), seat.clone());
+            self.check_ins
+                .seat_active(race, &primary, &seat, recorded_at);
+        }
         self.signups.apply(event);
         match event {
             Event::RosterSet { class, pilots } => {
@@ -3070,6 +3085,96 @@ mod tests {
     }
 
     #[test]
+    fn a_pilot_whose_laps_only_the_alternate_hears_is_not_dropped_as_idle() {
+        use gridfpv_events::{RaceTiming, SeatPair, TimingSource};
+        let mut format = format(EndCondition::Open, 0);
+        format.race.drop_idle_seat_micros = Some(120 * S);
+        format.ranking = None;
+        let mut director = Director::default();
+        let lineup = vec![HeatSeat {
+            adapter: oft(),
+            seat: SeatRef("seat-0".into()),
+            source: SeatSource::Open,
+        }];
+        director
+            .record(Event::PhaseDefined {
+                def: PhaseDef {
+                    id: pid("heat"),
+                    label: "Practice".into(),
+                    parent: None,
+                    kind: PhaseKind::Heat { lineup },
+                    format: Some(format),
+                    false_start_limit: None,
+                    display_hint: None,
+                    class: None,
+                },
+            })
+            .unwrap();
+        // The race as the Director starts it: told its alternate.
+        let alt = AdapterId("alt".into());
+        director.append(
+            0,
+            Event::RaceStarted {
+                setup: RaceSetup {
+                    race: rid("heat#1"),
+                    heat: pid("heat"),
+                    lineup: vec![LineupEntry {
+                        adapter: oft(),
+                        seat: SeatRef("seat-0".into()),
+                        pilot: None,
+                    }],
+                    owner: StartOwner::Grid,
+                    timing: Some(RaceTiming {
+                        primary: oft(),
+                        alternates: vec![TimingSource {
+                            adapter: alt.clone(),
+                            gate: GateIndex::LAP,
+                            seats: vec![SeatPair {
+                                seat: SeatRef("seat-0".into()),
+                                theirs: SeatRef("0".into()),
+                            }],
+                        }],
+                        splits: Vec::new(),
+                        traps: Vec::new(),
+                        speed_unit: Default::default(),
+                    }),
+                },
+            },
+        );
+        director.now = 10 * S;
+        take(&mut director, "seat-0", "ana").unwrap();
+        assert_eq!(director.state.next_due(), Some(130 * S));
+        // The primary has gone quiet. The alternate hears her on its own seat "0".
+        let heard = |director: &mut Director, seat: &str| {
+            let at = director.now;
+            director.append(
+                at,
+                Event::Pass(Pass {
+                    adapter: alt.clone(),
+                    seat: SeatRef(seat.into()),
+                    at: SourceTime::from_micros(at),
+                    sequence: None,
+                    gate: GateIndex::LAP,
+                    signal: None,
+                    race: Some(rid("heat#1")),
+                }),
+            );
+        };
+        director.now = 100 * S;
+        heard(&mut director, "0");
+        // Her seat is in use: two minutes from that pass, not from when she took it.
+        assert_eq!(director.state.next_due(), Some(220 * S));
+        // A pass on another seat of the alternate says nothing about hers.
+        director.now = 150 * S;
+        heard(&mut director, "1");
+        assert_eq!(director.state.next_due(), Some(220 * S));
+        director.now = 219 * S;
+        director.catch_up();
+        assert!(stints_of(&director, "seat-0")[0].1);
+        assert_eq!(director.replayed(), director.state);
+    }
+
+    #[test]
     fn with_no_wait_set_nobody_is_ever_dropped_for_being_idle() {
         let mut director = practice(None);
         director.now = 10 * S;
@@ -4136,6 +4241,84 @@ mod tests {
             })
             .collect();
         assert_eq!(after, vec!["p1", "p4", "p2", "p3"]);
+        assert_eq!(director.replayed(), director.state);
+    }
+
+    #[test]
+    fn pilots_keep_their_seats_when_the_events_primary_is_swapped_between_heats() {
+        let pilots: Vec<PilotId> = (1..=8).map(|i| pilot(&format!("p{i}"))).collect();
+        let mut director = Director::default();
+        // The same bracket as `bracket_event`, timed by the event's timing: its seats
+        // name no timer, only seat numbers.
+        for def in bracket(Bracket {
+            id: pid("bracket"),
+            label: "Bracket".into(),
+            parent: None,
+            field: vec![FieldSlice::Imported(pilots.clone())],
+            entrants: pilots.into_iter().map(SeatSource::Pilot).collect(),
+            seats: (0..4)
+                .map(|i| (AdapterId::event_timing(), SeatRef(i.to_string())))
+                .collect(),
+            advance: 2,
+            elimination: Elimination::Double,
+            format: format(EndCondition::FirstToLaps(1), 0),
+            final_format: None,
+        })
+        .unwrap()
+        {
+            director.record(Event::PhaseDefined { def }).unwrap();
+        }
+        director.record(timing_on("oft")).unwrap();
+        fly(&mut director, "bracket/winners-1/heat-1");
+        fly(&mut director, "bracket/winners-1/heat-2");
+        let on = |director: &Director, heat: &str| -> Vec<(String, String, String)> {
+            director.state.results()[&pid(heat)]
+                .lineup
+                .iter()
+                .map(|seat| {
+                    let who = match &seat.who {
+                        SeatWho::Pilot(pilot) => pilot.0.clone(),
+                        other => format!("{other:?}"),
+                    };
+                    (seat.adapter.0.clone(), seat.seat.0.clone(), who)
+                })
+                .collect()
+        };
+        let kept = |timer: &str| -> Vec<(String, String, String)> {
+            [("0", "p1"), ("1", "p4"), ("2", "p2"), ("3", "p3")]
+                .iter()
+                .map(|(seat, who)| (timer.to_owned(), (*seat).to_owned(), (*who).to_owned()))
+                .collect()
+        };
+        // As on a named timer: p1 and p4 keep seats 0 and 1, the two who clash move.
+        assert_eq!(on(&director, "bracket/winners-final/heat-1"), kept("oft"));
+
+        // The primary breaks down between rounds. Every seat is on the backup now, and
+        // every pilot is on the seat number they had: their channel does not change.
+        director.record(timing_on("backup")).unwrap();
+        assert_eq!(
+            on(&director, "bracket/winners-final/heat-1"),
+            kept("backup")
+        );
+        // The heat is flown on the backup with that lineup.
+        director
+            .send(Command::StartRace {
+                heat: pid("bracket/winners-final/heat-1"),
+            })
+            .unwrap();
+        let race = director.state.races.running().unwrap().setup.clone();
+        let flown: Vec<(String, String, String)> = race
+            .lineup
+            .iter()
+            .map(|entry| {
+                (
+                    entry.adapter.0.clone(),
+                    entry.seat.0.clone(),
+                    entry.pilot.clone().unwrap().0,
+                )
+            })
+            .collect();
+        assert_eq!(flown, kept("backup"));
         assert_eq!(director.replayed(), director.state);
     }
 

@@ -44,6 +44,11 @@ use gridfpv_events::{
 /// two laps anyway.
 pub const SAME_PASS_MICROS: i64 = 1_000_000;
 
+/// The fastest speed a trap gives: 500 km/h, in millimetres a second. Anything above it
+/// comes from two timers' clocks being a little out of step over a short stretch, not
+/// from a drone.
+pub const MAX_SPEED_MM_PER_S: u32 = 138_889;
+
 /// The lap filters a race runs under. They come from the race rules of the format in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LapFilters {
@@ -261,6 +266,10 @@ struct Crossing {
     adapter: AdapterId,
     seat: SeatRef,
     at: SourceTime,
+    /// When the timer heard it (or a person put it in), before any ruling moved it. Two
+    /// timers' crossings are matched as one pass by this: moving a crossing must not
+    /// turn the alternate's echo of it into a pass of its own.
+    heard_at: SourceTime,
     removed: Option<Option<RemovalReason>>,
     restart: bool,
     /// A person put this crossing in, or ruled that it counts. The lap filters are for
@@ -390,6 +399,7 @@ impl RaceLaps {
                         adapter: adapter.clone(),
                         seat: seat.clone(),
                         at: *at,
+                        heard_at: *at,
                         removed: None,
                         restart: false,
                         by_hand: true,
@@ -461,6 +471,7 @@ impl RaceLaps {
                         adapter: pass.adapter.clone(),
                         seat: pass.seat.clone(),
                         at: pass.at,
+                        heard_at: pass.at,
                         removed: None,
                         restart: false,
                         by_hand: false,
@@ -487,6 +498,7 @@ impl RaceLaps {
                         adapter: primary,
                         seat,
                         at,
+                        heard_at: at,
                         removed: None,
                         restart: false,
                         by_hand: false,
@@ -536,12 +548,15 @@ impl RaceLaps {
         };
         for (index, source) in timing.alternates.iter().enumerate() {
             if mine(source) {
+                // A seat of the alternate that stands for no seat of the primary may be
+                // a seat of the lineup in its own right (a heat can mix timers), so its
+                // pass is kept as that seat's own.
                 return match source.lineup_seat(&pass.seat) {
                     Some(seat) => Role::Alternate {
                         seat: seat.clone(),
                         rank: index as u32 + 1,
                     },
-                    None => Role::Nothing,
+                    None => own(),
                 };
             }
         }
@@ -657,17 +672,56 @@ impl RaceLaps {
         // An alternate's crossing close to one from a timer ranked above it is the same
         // pass heard twice. Whatever was ruled about the higher one, the lower one adds
         // nothing: a pass the marshal took out is not put back by its echo.
+        //
+        // "Close" is under a second, by when each was heard. A minimum lap widens it,
+        // because nothing closer than that could be two laps, but only against a
+        // crossing that itself stands: a false trigger the filters or the marshal threw
+        // out must not take a real pass, heard only by the alternate, down with it.
         let window = filters
             .min_lap_micros
             .map_or(SAME_PASS_MICROS, |min| min.max(SAME_PASS_MICROS));
+        // The primary's crossings that stand, read by themselves: not removed, not before
+        // the start, not under the minimum lap from the one before that stands.
+        let mut solid: BTreeSet<LogRef> = BTreeSet::new();
+        let mut last: Option<(SourceTime, u32)> = match (filters.first_lap, filters.start_at) {
+            (FirstLap::FromTone, Some(tone)) => Some((tone, filters.start_clock_run)),
+            _ => None,
+        };
+        for (offset, c) in crossings.iter().filter(|(_, c)| c.via.is_none()) {
+            if c.removed.is_some() {
+                continue;
+            }
+            let run = run_of(c);
+            let ruled = c.restart || c.by_hand;
+            let early = run == filters.start_clock_run
+                && filters.start_at.is_some_and(|start| {
+                    c.at.micros < start.micros + filters.ignore_before_micros.unwrap_or(0).max(0)
+                });
+            let short = last.is_some_and(|(at, on)| {
+                on == run
+                    && filters
+                        .min_lap_micros
+                        .is_some_and(|min| c.at.micros_since(at) < min)
+            });
+            if ruled || !(early || short) {
+                solid.insert(**offset);
+                last = Some((c.at, run));
+            }
+        }
         let seconded: BTreeSet<LogRef> = crossings
             .iter()
             .filter(|(_, c)| c.via.is_some() && !c.by_hand && !c.restart)
             .filter(|(_, c)| {
-                crossings.iter().any(|(_, other)| {
+                crossings.iter().any(|(other_ref, other)| {
+                    let apart = (other.heard_at.micros - c.heard_at.micros).abs();
+                    // Another alternate's crossing stands unless a person took it out.
+                    let stands = match other.via {
+                        None => solid.contains(*other_ref),
+                        Some(_) => other.removed.is_none(),
+                    };
                     other.rank() < c.rank()
                         && run_of(other) == run_of(c)
-                        && (other.at.micros - c.at.micros).abs() < window
+                        && (apart < SAME_PASS_MICROS || (stands && apart < window))
                 })
             })
             .map(|(offset, _)| **offset)
@@ -837,6 +891,7 @@ impl RaceLaps {
                     });
                 }
             }
+            let from_tone = laps.tone_at == Some(started_at);
             let at_gate = |gate: u32, first: bool| -> Option<SourceTime> {
                 match gate {
                     0 if first => Some(started_at),
@@ -849,11 +904,21 @@ impl RaceLaps {
                 .iter()
                 .enumerate()
                 .filter_map(|(index, trap)| {
+                    // A first lap timed from the tone starts with the drone standing on
+                    // the pad, not flying through the gate: that is no speed.
+                    if trap.from == 0 && from_tone {
+                        return None;
+                    }
                     let micros = at_gate(trap.to, false)?.micros_since(at_gate(trap.from, true)?);
                     if micros <= 0 || trap.distance_mm == 0 {
                         return None;
                     }
                     let mm_per_s = u128::from(trap.distance_mm) * 1_000_000 / micros as u128;
+                    // Two clocks a hair out of step can put two gates almost on top of
+                    // each other. A speed no drone flies is that, and is not shown.
+                    if mm_per_s > u128::from(MAX_SPEED_MM_PER_S) {
+                        return None;
+                    }
                     Some(TrapSpeed {
                         trap: index as u32,
                         micros,
@@ -2017,18 +2082,110 @@ mod timing_tests {
     }
 
     #[test]
-    fn a_seat_of_the_alternate_that_is_no_seat_of_the_race_gives_nothing() {
+    fn a_seat_of_the_alternate_that_stands_for_no_primary_seat_is_that_seats_own() {
         let mut events = opening(timing());
         events.extend([
             primary(10 * S),
-            // The alternate's seat "7" stands for no seat of the lineup.
-            heard_on("alt", "7", 0, 20 * S),
+            // The alternate's seat "7" stands for no seat of the primary. A heat can mix
+            // timers, so it may be a seat of the lineup in its own right: a pilot put on
+            // the alternate timer by name.
+            heard_on("alt", "7", 0, 20 * S + ALT_OFFSET),
             primary(30 * S),
+            heard_on("alt", "7", 0, 28 * S + ALT_OFFSET),
         ]);
         let all = fold(&events);
-        assert_eq!(times(&read(&events)), vec![20 * S]);
-        // It is not a crossing of anything: not of a seat named after the alternate.
-        assert_eq!(all.seats(&race()).len(), 1);
+        // It is no pass of the primary's seat.
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![20 * S]);
+        assert!(laps.alternates.is_empty());
+        // It is its own seat's, on its own timer's clock.
+        let own = all.seat(
+            &race(),
+            &id("alt"),
+            &SeatRef("7".into()),
+            LapFilters::default(),
+        );
+        assert_eq!(times(&own), vec![8 * S]);
+        assert!(own.alternates.is_empty());
+    }
+
+    #[test]
+    fn a_false_trigger_the_minimum_lap_filters_does_not_take_the_alternates_real_pass_with_it() {
+        // Minimum lap 5 s. The primary hears the hole shot at 10 s, then a false trigger
+        // at 13 s, which is filtered. The real end of the lap, at 17 s, is heard by the
+        // alternate only. It is 4 s from the false trigger, inside a minimum lap, but
+        // the false trigger does not stand, so it cannot be the same pass.
+        let mut events = opening(timing());
+        events.extend([primary(10 * S), primary(13 * S), alt(17 * S)]);
+        let filters = LapFilters {
+            min_lap_micros: Some(5 * S),
+            ..LapFilters::default()
+        };
+        let laps = read_with(&events, filters);
+        assert_eq!(times(&laps), vec![7 * S]);
+        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
+        assert_eq!(laps.uncounted.len(), 1);
+        assert_eq!(laps.uncounted[0].why, Uncounted::UnderMinLap);
+    }
+
+    #[test]
+    fn a_false_trigger_the_marshal_removed_does_not_take_the_alternates_real_pass_with_it() {
+        let mut events = opening(timing());
+        let first = events.len() as u64;
+        events.extend([primary(10 * S), primary(14 * S), alt(17 * S)]);
+        events.push(Event::LapRemoved {
+            race: race(),
+            crossing: LogRef(first + 1),
+            reason: None,
+            note: None,
+        });
+        let filters = LapFilters {
+            min_lap_micros: Some(5 * S),
+            ..LapFilters::default()
+        };
+        let laps = read_with(&events, filters);
+        // 17 s is three seconds from the removed crossing: not its echo. It counts.
+        assert_eq!(times(&laps), vec![7 * S]);
+        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
+    }
+
+    #[test]
+    fn a_crossing_before_the_start_does_not_take_the_alternates_hole_shot_with_it() {
+        // The race starts at 10 s. The primary fires at 9 s, before the start, and misses
+        // the real hole shot at 12 s, which the alternate hears. Minimum lap 5 s.
+        let mut events = opening(timing());
+        events.extend([primary(9 * S), alt(12 * S), primary(22 * S)]);
+        let filters = LapFilters {
+            start_at: Some(SourceTime::from_micros(10 * S + PRIMARY_OFFSET)),
+            min_lap_micros: Some(5 * S),
+            ..LapFilters::default()
+        };
+        let laps = read_with(&events, filters);
+        assert_eq!(times(&laps), vec![10 * S]);
+        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
+    }
+
+    #[test]
+    fn moving_a_crossing_does_not_turn_the_alternates_echo_of_it_into_a_lap() {
+        // Both timers hear both passes, 20 ms apart. The marshal moves the second
+        // crossing two seconds later. The alternate's echo of it, still at 20.02 s, is
+        // the same pass it always was: one lap, not two.
+        let mut events = opening(timing());
+        let first = events.len() as u64;
+        events.extend([
+            primary(10 * S),
+            alt(10 * S + 20_000),
+            primary(20 * S),
+            alt(20 * S + 20_000),
+        ]);
+        events.push(Event::LapAdjusted {
+            race: race(),
+            crossing: LogRef(first + 2),
+            at: SourceTime::from_micros(22 * S + PRIMARY_OFFSET),
+        });
+        let laps = read(&events);
+        assert_eq!(times(&laps), vec![12 * S]);
+        assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 2]);
     }
 
     #[test]
@@ -2522,18 +2679,72 @@ mod timing_tests {
     }
 
     #[test]
-    fn a_distance_of_nothing_and_a_huge_speed_are_both_safe() {
+    fn a_distance_of_nothing_and_a_speed_no_drone_flies_are_both_left_out() {
         let mut events = opening(with_traps(vec![trap(1, 2, 0), trap(1, 2, u32::MAX)]));
         events.extend([
             primary(10 * S),
             split("s1", 13 * S),
-            // One microsecond later.
+            // One microsecond later: two clocks a hair out of step.
             split("s2", 13 * S + 1),
             primary(20 * S),
         ]);
         let splits = splits_of(&events);
+        // The split times are still there. Neither trap gives a speed.
+        assert_eq!(splits[0].splits.len(), 2);
+        assert!(splits[0].speeds.is_empty());
+    }
+
+    #[test]
+    fn a_speed_is_kept_up_to_the_fastest_a_drone_could_fly_and_dropped_above_it() {
+        // 100 m between the gates. In 1 s that is 360 km/h: fast, and kept. In 0.5 s it
+        // is 720 km/h: a clock error, and left out.
+        let mut events = opening(with_traps(vec![trap(1, 2, 100_000)]));
+        events.extend([
+            primary(10 * S),
+            split("s1", 12 * S),
+            split("s2", 13 * S),
+            primary(20 * S),
+            split("s1", 22 * S),
+            split("s2", 22 * S + S / 2),
+            primary(30 * S),
+        ]);
+        let splits = splits_of(&events);
         assert_eq!(splits[0].speeds.len(), 1);
-        assert_eq!(splits[0].speeds[0].mm_per_s, u32::MAX);
+        assert_eq!(splits[0].speeds[0].mm_per_s, 100_000);
+        assert!(splits[0].speeds[0].mm_per_s <= MAX_SPEED_MM_PER_S);
+        assert!(splits[1].speeds.is_empty());
+        assert_eq!(splits[1].splits.len(), 2);
+    }
+
+    #[test]
+    fn a_first_lap_timed_from_the_tone_has_no_speed_from_the_start_finish() {
+        // The trap runs from the start/finish to the first split gate. Lap 1 is timed
+        // from the tone, with the drone standing on the pad: that is no speed. Lap 2
+        // starts with a real pass through the gate, and has one. A trap between two
+        // split gates has a speed on both laps.
+        let mut events = opening(with_traps(vec![trap(0, 1, 30_000), trap(1, 2, 20_000)]));
+        events.extend([
+            split("s1", 8 * S),
+            split("s2", 10 * S),
+            primary(15 * S),
+            split("s1", 18 * S),
+            split("s2", 20 * S),
+            primary(25 * S),
+        ]);
+        let all = fold(&events);
+        let filters = LapFilters {
+            start_at: Some(SourceTime::from_micros(5 * S + PRIMARY_OFFSET)),
+            first_lap: FirstLap::FromTone,
+            ..LapFilters::default()
+        };
+        let seat = all.seat(&race(), &id("oft"), &SeatRef("seat-0".into()), filters);
+        let splits = all.splits(&race(), &SeatRef("seat-0".into()), &seat);
+        let traps =
+            |lap: usize| -> Vec<u32> { splits[lap].speeds.iter().map(|s| s.trap).collect() };
+        assert_eq!(traps(0), vec![1]);
+        assert_eq!(traps(1), vec![0, 1]);
+        // 30 m in 3 s.
+        assert_eq!(splits[1].speeds[0].mm_per_s, 10_000);
     }
 
     #[test]

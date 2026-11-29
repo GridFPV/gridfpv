@@ -79,6 +79,7 @@
   import { takesCheckIns } from '../lib/checkin.js';
   import RunSeatCard from './RunSeatCard.svelte';
   import RunAllLaps from './RunAllLaps.svelte';
+  import TrapBests from './TrapBests.svelte';
 
   let {
     live,
@@ -769,17 +770,7 @@
         {/each}
       </ul>
 
-      {#if trapBests.length > 0}
-        <ul class="traps" aria-label="Fastest through each trap">
-          {#each trapBests as best (best.trap)}
-            <li title={best.stretch}>
-              <span class="trap">{best.name}</span>
-              <span class="speed">{best.speed}</span>
-              <span class="by">{best.who}</span>
-            </li>
-          {/each}
-        </ul>
-      {/if}
+      <TrapBests rows={trapBests} />
 
       {#if race}
         <RunAllLaps {race} {names} />
@@ -1001,32 +992,6 @@
     gap: var(--gf-space-3);
   }
   .ranking,
-  /* The fastest pass through each speed trap: one short line a trap. */
-  .traps {
-    list-style: none;
-    margin: 0;
-    padding: 0;
-    display: flex;
-    flex-wrap: wrap;
-    gap: var(--gf-space-1) var(--gf-space-4);
-    font-size: var(--gf-font-size-sm);
-  }
-  .traps li {
-    display: inline-flex;
-    align-items: baseline;
-    gap: var(--gf-space-2);
-  }
-  .traps .trap {
-    font-size: var(--gf-font-size-xs);
-    text-transform: uppercase;
-    letter-spacing: var(--gf-tracking-caps);
-    color: var(--gf-text-muted);
-  }
-  .traps .speed {
-    font-family: var(--gf-font-mono);
-    font-variant-numeric: tabular-nums;
-    font-weight: var(--gf-font-weight-semibold);
-  }
   .earlier {
     list-style: none;
     margin: 0;

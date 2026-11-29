@@ -176,13 +176,13 @@ impl Session<'_> {
         let mut facts = Vec::new();
         // One command needs no scratch copy of the state.
         if let [only] = &commands[..] {
-            facts = self
+            for fact in self
                 .state
                 .check(only.clone(), self.now)
                 .map_err(|refusal| self.refused(self.state, refusal))?
-                .into_iter()
-                .map(|fact| self.with_timing(fact))
-                .collect();
+            {
+                facts.push(self.with_timing(self.state, fact)?);
+            }
         } else {
             scratch = self.state.clone();
             for command in commands {
@@ -190,7 +190,9 @@ impl Session<'_> {
                     .check(command, self.now)
                     .map_err(|refusal| self.refused(&scratch, refusal))?;
                 for fact in checked {
-                    let fact = self.with_timing(fact);
+                    // Against the state the commands before it leave: a heat defined and
+                    // started in one go is timed like any other.
+                    let fact = self.with_timing(&scratch, fact)?;
                     scratch.apply(scratch.applied, Some(self.now), &fact);
                     facts.push(fact);
                 }
@@ -207,18 +209,29 @@ impl Session<'_> {
     /// (`docs/primitives.md` §12.1). The engine knows nothing of timers, so this is
     /// written into the fact here, once, as the race begins. The start at the tone
     /// carries it on from the countdown.
-    fn with_timing(&self, fact: Event) -> Event {
-        match fact {
-            Event::RaceStarting { mut setup, tone_at } if setup.timing.is_none() => {
-                setup.timing = crate::timing::race_timing_now(self.registry, self.state, &setup);
-                Event::RaceStarting { setup, tone_at }
+    fn with_timing(&self, state: &EventState, fact: Event) -> Result<Event, ProtocolError> {
+        let stamped = |mut setup: gridfpv_events::RaceSetup| -> Result<_, ProtocolError> {
+            if setup.timing.is_none() {
+                // What only the Director can see is checked first: the event's primary is
+                // still a timer, and has the seats the heat uses.
+                if let Some(why) = crate::timing::start_trouble(self.registry, state, &setup) {
+                    return Err(ProtocolError::new(ErrorCode::Refused, why));
+                }
+                setup.timing = crate::timing::race_timing_now(self.registry, state, &setup);
             }
-            Event::RaceStarted { mut setup } if setup.timing.is_none() => {
-                setup.timing = crate::timing::race_timing_now(self.registry, self.state, &setup);
-                Event::RaceStarted { setup }
-            }
+            Ok(setup)
+        };
+        Ok(match fact {
+            Event::RaceStarting { setup, tone_at } => Event::RaceStarting {
+                setup: stamped(setup)?,
+                tone_at,
+            },
+            // The start at the tone carries the countdown's setup on, already stamped.
+            Event::RaceStarted { setup } => Event::RaceStarted {
+                setup: stamped(setup)?,
+            },
             other => other,
-        }
+        })
     }
 
     /// Log an observation from a timer. A pass is stamped with the race it belongs to: the

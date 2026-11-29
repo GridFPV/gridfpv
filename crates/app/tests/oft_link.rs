@@ -1700,6 +1700,33 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
     assert_eq!(view.splits, vec!["Far end".to_owned()]);
     assert_eq!(view.traps[0].name, "Front straight");
     assert_eq!(view.alternates, vec![alternate_id.clone()]);
+    assert_eq!(view.primary, primary_id);
+
+    // A visitor is given the split times and speeds, what the gate and trap are called,
+    // the unit and which timer is the primary. Which timer heard which pass is the
+    // marshal's business: no alternate, and none of its crossings.
+    let whole = with_event(&registry, &event, |session| {
+        Ok(EventView::build(session.state(), session.now))
+    })
+    .unwrap();
+    assert!(!whole.races[0].seats[0].alternates.is_empty());
+    let shown = gridfpv_server::spectate::for_visitors(whole.clone());
+    let theirs = &shown.races[0];
+    assert_eq!(theirs.seats[0].splits, whole.races[0].seats[0].splits);
+    assert_eq!(theirs.seats[0].laps, whole.races[0].seats[0].laps);
+    assert!(theirs.seats[0].alternates.is_empty());
+    let named = theirs.timing.as_ref().unwrap();
+    assert_eq!(named.splits, vec!["Far end".to_owned()]);
+    assert_eq!(named.traps, whole.races[0].timing.as_ref().unwrap().traps);
+    assert_eq!(named.speed_unit, SpeedUnit::Mph);
+    assert!(named.alternates.is_empty());
+    let events_own = shown
+        .timing
+        .expect("the event's primary, for seat channels");
+    assert_eq!(events_own.primary, Some(primary_id.clone()));
+    assert!(events_own.alternates.is_empty());
+    assert!(events_own.splits.is_empty());
+    assert!(events_own.traps.is_empty());
     assert_eq!(view.speed_unit, SpeedUnit::Mph);
 
     // The marshal can look at what the alternate heard. Its signal comes back for the
@@ -1790,6 +1817,127 @@ async fn three_timers_on_three_clocks_time_one_race_with_an_alternate_a_split_an
         })
         .unwrap();
     assert_eq!(stamped, None);
+
+    links.abort();
+}
+
+/// Every race's first seat, oldest race first.
+fn first_seats(registry: &EventRegistry, event: &EventId) -> Vec<RaceSeatView> {
+    with_event(registry, event, |session| {
+        let view = EventView::build(session.state(), session.now);
+        Ok(view
+            .races
+            .into_iter()
+            .map(|mut race| race.seats.remove(0))
+            .collect())
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_events_primary_is_swapped_mid_event_and_the_same_heat_flies_on_the_backup() {
+    let registry = EventRegistry::new(None).unwrap();
+    // Two clocks five minutes apart: a lap timed on the wrong one is plainly wrong.
+    let (gate, gate_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (backup, backup_id) =
+        named_timer(&registry, "Backup", Duration::from_secs(300), false).await;
+    save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(gate_id.clone()),
+            alternates: vec![backup_id.clone()],
+            ..Default::default()
+        },
+    );
+    // The heat names no timer: it is timed by the event's timing.
+    let event = event_with_heat(&registry, &AdapterId::event_timing());
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    all_measured(&registry, &event, &[&gate_id, &backup_id]).await;
+    const S: u64 = 1_000_000;
+    let heat = || PhaseId("heat".into());
+    let send = |command: Command| {
+        with_event(&registry, &event, |session| session.commands(vec![command])).unwrap()
+    };
+
+    // Race 1, on the gate: a hole shot and one lap of five seconds.
+    send(Command::StartRace { heat: heat() });
+    let p = clocks(&[&gate])[0];
+    gate.crossings.lock().unwrap().push((1, 0, p + 5 * S));
+    gate.crossings.lock().unwrap().push((2, 0, p + 10 * S));
+    eventually("race 1's lap", || {
+        (first_seats(&registry, &event)[0].laps.len() == 1).then_some(())
+    })
+    .await;
+    send(Command::StopRace {
+        race: RaceId("heat#1".into()),
+    });
+    send(Command::SaveRace {
+        race: RaceId("heat#1".into()),
+        needs_marshal: false,
+        note: None,
+    });
+
+    // The gate breaks down. The event's timing is changed once: the backup is the primary
+    // now, and the gate has no part.
+    set_timing(
+        &registry,
+        &gridfpv_events::EventTiming {
+            primary: Some(backup_id.clone()),
+            ..Default::default()
+        },
+    );
+
+    // Race 2 of the same heat. Nothing about the heat was touched.
+    send(Command::StartRace { heat: heat() });
+    let started: Vec<_> = events(&registry, &event)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::RaceStarted { setup } => Some(setup),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started.len(), 2);
+    assert_eq!(started[0].lineup[0].adapter, gate_id);
+    assert_eq!(
+        started[0].timing.as_ref().unwrap().alternates[0].adapter,
+        backup_id
+    );
+    assert_eq!(started[1].lineup[0].adapter, backup_id);
+    assert_eq!(started[1].lineup[0].seat, SeatRef("0".into()));
+    // One timer and nothing else: the race names no other timers.
+    assert_eq!(started[1].timing, None);
+
+    // A hole shot and a lap of seven seconds, on the backup's own clock.
+    let b = clocks(&[&backup])[0];
+    backup.crossings.lock().unwrap().push((1, 0, b + 5 * S));
+    backup.crossings.lock().unwrap().push((2, 0, b + 12 * S));
+    eventually("race 2's lap", || {
+        let seats = first_seats(&registry, &event);
+        (seats.len() == 2 && seats[1].laps.len() == 1).then_some(())
+    })
+    .await;
+    // The gate comes back to life and hears something. It has no part in this race.
+    let p = clocks(&[&gate])[0];
+    gate.crossings.lock().unwrap().push((3, 0, p + 3 * S));
+    eventually("the gate's stray pass to be logged", || {
+        events(&registry, &event)
+            .iter()
+            .any(|e| matches!(e, Event::Pass(pass) if pass.adapter == gate_id && pass.sequence == Some(3)))
+            .then_some(())
+    })
+    .await;
+
+    let seats = first_seats(&registry, &event);
+    // Race 1 is as it was flown: on the gate, five seconds.
+    assert_eq!(seats[0].adapter, gate_id);
+    assert_eq!(seats[0].laps.len(), 1);
+    assert_eq!(seats[0].laps[0].micros, 5 * S as i64);
+    // Race 2 is the backup's, timed on the backup's clock alone: exactly seven seconds.
+    assert_eq!(seats[1].adapter, backup_id);
+    assert_eq!(seats[1].laps.len(), 1, "the gate's pass is not a lap here");
+    assert_eq!(seats[1].laps[0].micros, 7 * S as i64);
+    assert!(seats[1].alternates.is_empty());
 
     links.abort();
 }

@@ -5,11 +5,18 @@
    * A column for each pilot in finishing order: their place, every lap in order, their
    * best lap marked, and the total. Opened from a pilot's own races and from the results.
    * It only shows: nothing here changes anything.
+   *
+   * In a race with split gates or speed traps (docs/primitives.md §12.1) each lap has its
+   * split times and speeds under it, each pilot has their top speed through every trap,
+   * and the top of the box names the fastest through each trap. They are shown, never
+   * scored.
    */
   import { Badge, Dialog, formatMicros } from '@gridfpv/components';
   import type { PilotId, RaceView } from '@gridfpv/types';
   import { ordinal, type Names } from '../lib/names.js';
   import { raceDetail } from '../lib/results.js';
+  import { trapBestRows } from '../lib/run.js';
+  import TrapBests from './TrapBests.svelte';
 
   let {
     name,
@@ -31,6 +38,7 @@
   } = $props();
 
   const rows = $derived(raceDetail(race, names, runLength));
+  const trapBests = $derived(trapBestRows(race, names));
   const mine = $derived(
     pilot === undefined
       ? undefined
@@ -45,6 +53,9 @@
 </script>
 
 <Dialog open={true} title="Lap times: {name}" {onclose}>
+  {#if trapBests.length > 0}
+    <div class="fastest"><TrapBests rows={trapBests} /></div>
+  {/if}
   <div class="pilots">
     {#each rows as row (row.key)}
       <section class:me={row.key === mine} aria-label="Laps of {row.name}">
@@ -62,6 +73,22 @@
               <li class:best={lap.best} class:run={lap.inBestRun}>
                 <span class="label">{lap.label === 'HS' ? 'Start' : lap.label.slice(1)}</span>
                 <span class="num">{time(lap.micros)}</span>
+                {#if lap.splits.length > 0 || lap.speeds.length > 0}
+                  <span class="timing" data-lap-timing>
+                    {#each lap.splits as cell (cell.gate)}
+                      <span data-timing="split" title="Sector {time(cell.sectorMicros)}">
+                        <span class="gate">{cell.name}</span>
+                        <span class="num">{time(cell.micros)}</span>
+                      </span>
+                    {/each}
+                    {#each lap.speeds as cell (cell.trap)}
+                      <span data-timing="speed">
+                        <span class="gate">{cell.name}</span>
+                        <span class="num">{cell.text}</span>
+                      </span>
+                    {/each}
+                  </span>
+                {/if}
               </li>
             {/each}
           </ol>
@@ -74,6 +101,10 @@
             {/if}
             <dt>Total</dt>
             <dd class="num">{time(row.totalMicros)}</dd>
+            {#each row.topSpeeds as cell (cell.trap)}
+              <dt title="Top speed through {cell.name}">{cell.name}</dt>
+              <dd class="num" data-top-speed>{cell.text}</dd>
+            {/each}
           </dl>
         {/if}
       </section>
@@ -84,7 +115,7 @@
 <style>
   .pilots {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr));
     gap: var(--gf-space-3);
   }
   section {
@@ -112,8 +143,12 @@
     display: grid;
     gap: 2px;
   }
+  .fastest {
+    margin-bottom: var(--gf-space-3);
+  }
   li {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
     gap: var(--gf-space-3);
     font-size: var(--gf-font-size-lg);
@@ -129,6 +164,26 @@
   }
   .label {
     color: var(--gf-text-muted);
+  }
+  /* A lap's splits and speeds: a quiet block under its time, a line each. */
+  .timing {
+    flex: 1 0 100%;
+    display: grid;
+    gap: 1px;
+    font-size: var(--gf-font-size-xs);
+    color: var(--gf-text-muted);
+  }
+  .timing > span {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--gf-space-2);
+  }
+  .timing .gate {
+    overflow-wrap: anywhere;
+  }
+  li.best .timing .num {
+    color: inherit;
+    font-weight: inherit;
   }
   .num {
     font-family: var(--gf-font-mono);

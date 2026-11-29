@@ -440,9 +440,13 @@ impl Eval<'_> {
             let Some((adapter, seat)) = self.inputs.last_seat(pilot) else {
                 continue;
             };
-            let wanted = movable
-                .iter()
-                .position(|i| lineup[*i].adapter == adapter && lineup[*i].seat == seat);
+            // A seat timed by the event's timing is the same seat whichever timer the
+            // event's primary is now: seat 2 is seat 2 on every timer. So a pilot keeps
+            // their seat, and with it their channel, when the primary is swapped.
+            let wanted = movable.iter().position(|i| {
+                lineup[*i].seat == seat
+                    && (lineup[*i].adapter == adapter || seats[*i].adapter.is_event_timing())
+            });
             if let Some(slot) = wanted.filter(|slot| !taken[*slot]) {
                 taken[slot] = true;
                 seat_of[who] = Some(slot);

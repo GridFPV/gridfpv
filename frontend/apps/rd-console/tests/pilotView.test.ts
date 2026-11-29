@@ -13,6 +13,15 @@ import {
   SOON_WITHIN
 } from '../src/lib/pilotView.js';
 import { eventView, heat, lap, race, raceSeat } from './competition.js';
+import {
+  ace,
+  bee,
+  forVisitor,
+  lapSplits,
+  onOneTimer,
+  timing,
+  visitorTiming
+} from './timingFixtures.js';
 
 const S = 1_000_000;
 const pilot = (id: string, callsign: string): Pilot => ({ id, callsign, vtx_types: [] });
@@ -311,6 +320,86 @@ describe("a pilot's races", () => {
     expect(only.bestLapIndex).toBeUndefined();
     expect(only.bestLapMicros).toBeUndefined();
     expect(only.place).toBeUndefined();
+  });
+});
+
+describe("a pilot's top speeds in their races", () => {
+  const TIMED = [
+    { id: 'p-1a', callsign: 'Ace', vtx_types: [] },
+    { id: 'p-2b', callsign: 'Bee', vtx_types: [] }
+  ];
+  const phases = [heat('h1', 'Heat 1', ['p-1a', 'p-2b'])];
+  const names = buildNames(phases, TIMED);
+  const day = (...races: Parameters<typeof race>[3][]) =>
+    eventView({
+      phases,
+      races: races.map((over, index) => race('h1', index + 1, 'Saved', over))
+    });
+
+  it('are the fastest pass through each trap on the pilot’s own seat, in trap order', () => {
+    const view = day({ timing: timing(), seats: [ace(), bee()] });
+    // Ace's best through Straight is on the lap that was in the air when the race stopped.
+    expect(myRaces(view, names, 'p-1a')[0].topSpeeds).toEqual([
+      { trap: 0, name: 'Straight', text: '90.0 km/h', mmPerS: 25_000 },
+      { trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }
+    ]);
+    // Bee was slower through Straight and never flew Home: Ace's speeds are not Bee's.
+    expect(myRaces(view, names, 'p-2b')[0].topSpeeds).toEqual([
+      { trap: 0, name: 'Straight', text: '79.2 km/h', mmPerS: 22_000 }
+    ]);
+  });
+
+  it('are the pilot’s own even when someone else was faster', () => {
+    const quick = bee({ splits: [lapSplits(21, 2, [], [[0, 30_000]])] });
+    const view = day({ timing: timing(), seats: [ace(), quick] });
+    expect(myRaces(view, names, 'p-1a')[0].topSpeeds[0].text).toBe('90.0 km/h');
+    expect(myRaces(view, names, 'p-2b')[0].topSpeeds[0].text).toBe('108 km/h');
+  });
+
+  it('are each race’s own, in that race’s unit', () => {
+    const view = day(
+      { timing: timing(), seats: [ace()] },
+      { timing: timing('Mph'), seats: [ace({ splits: [lapSplits(11, 1, [], [[2, 10_000]])] })] }
+    );
+    // Newest first.
+    expect(myRaces(view, names, 'p-1a').map((r) => r.topSpeeds.map((cell) => cell.text))).toEqual([
+      ['22.4 mph'],
+      ['90.0 km/h', '54.0 km/h']
+    ]);
+  });
+
+  it('are the same for a visitor, whose race names no alternate timer', () => {
+    const full = day({ timing: timing(), seats: [ace(), bee()] });
+    const visitors = day({
+      timing: visitorTiming(),
+      seats: [forVisitor(ace()), forVisitor(bee())]
+    });
+    expect(myRaces(visitors, names, 'p-1a')).toEqual(myRaces(full, names, 'p-1a'));
+    expect(myRaces(visitors, names, 'p-1a')[0].topSpeeds).toHaveLength(2);
+  });
+
+  it('are empty with no trap, with one timer, and for a pilot who flew through none', () => {
+    const noTraps = day({ timing: timing('Kmh', { traps: [] }), seats: [ace()] });
+    expect(myRaces(noTraps, names, 'p-1a')[0].topSpeeds).toEqual([]);
+    const oneTimer = day({ seats: [onOneTimer(ace())] });
+    expect(myRaces(oneTimer, names, 'p-1a')[0].topSpeeds).toEqual([]);
+    // A race that names no timing shows no speed, whatever its seats carry.
+    const unnamed = day({ seats: [ace()] });
+    expect(myRaces(unnamed, names, 'p-1a')[0].topSpeeds).toEqual([]);
+    const notFlown = day({ timing: timing(), seats: [ace({ splits: [] }), bee()] });
+    expect(myRaces(notFlown, names, 'p-1a')[0].topSpeeds).toEqual([]);
+  });
+
+  it('leave the rest of the race as it was', () => {
+    const view = day({ timing: timing(), seats: [ace(), bee()] });
+    expect(myRaces(view, names, 'p-1a')[0]).toMatchObject({
+      name: 'Heat 1 · race 1',
+      place: 1,
+      laps: [10 * S, 8 * S],
+      bestLapMicros: 8 * S,
+      bestLapIndex: 1,
+      totalMicros: 18 * S
+    });
   });
 });
 
