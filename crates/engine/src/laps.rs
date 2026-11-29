@@ -670,145 +670,151 @@ impl RaceLaps {
         crossings.sort_by_key(|(offset, c)| (run_of(c), c.at.micros, **offset));
 
         // An alternate's crossing close to one from a timer ranked above it is the same
-        // pass heard twice. Whatever was ruled about the higher one, the lower one adds
-        // nothing: a pass the marshal took out is not put back by its echo.
+        // pass heard twice, and adds nothing.
         //
-        // "Close" is under a second, by when each was heard. A minimum lap widens it,
-        // because nothing closer than that could be two laps, but only against a
-        // crossing that itself stands: a false trigger the filters or the marshal threw
-        // out must not take a real pass, heard only by the alternate, down with it.
+        // - Heard under a second apart, it is the same pass whatever became of the other:
+        //   a pass the marshal took out is not put back by its echo. This goes by when
+        //   each was heard, so moving a crossing does not turn its echo into a lap.
+        // - A minimum lap widens that, because nothing closer than a minimum lap could be
+        //   two laps. But only against a crossing that really counts, where it is now. A
+        //   false trigger the filters or the marshal threw out must not take a real
+        //   pass, heard only by the alternate, down with it.
+        //
+        // "Really counts" is asked of the same reading the laps come from: the crossings
+        // kept so far are read, and each of the next timer's is weighed against that.
         let window = filters
             .min_lap_micros
             .map_or(SAME_PASS_MICROS, |min| min.max(SAME_PASS_MICROS));
-        // The primary's crossings that stand, read by themselves: not removed, not before
-        // the start, not under the minimum lap from the one before that stands.
-        let mut solid: BTreeSet<LogRef> = BTreeSet::new();
-        let mut last: Option<(SourceTime, u32)> = match (filters.first_lap, filters.start_at) {
-            (FirstLap::FromTone, Some(tone)) => Some((tone, filters.start_clock_run)),
-            _ => None,
-        };
-        for (offset, c) in crossings.iter().filter(|(_, c)| c.via.is_none()) {
-            if c.removed.is_some() {
-                continue;
+        // One reading of a list of crossings, in time order: the laps, and which
+        // crossings counted (the hole shot, and the end of every lap and interval).
+        let read = |list: &[(&LogRef, &Crossing)]| -> (SeatLaps, BTreeSet<LogRef>) {
+            let mut out = SeatLaps::default();
+            let mut counted: BTreeSet<LogRef> = BTreeSet::new();
+            // The last crossing that counted: where the next lap starts, and which run of the
+            // timer's clock it is on.
+            let mut previous: Option<(Option<LogRef>, SourceTime, u32)> = None;
+            if let (FirstLap::FromTone, Some(tone)) = (filters.first_lap, filters.start_at) {
+                out.tone_at = Some(tone);
+                previous = Some((None, tone, filters.start_clock_run));
             }
-            let run = run_of(c);
-            let ruled = c.restart || c.by_hand;
-            let early = run == filters.start_clock_run
-                && filters.start_at.is_some_and(|start| {
-                    c.at.micros < start.micros + filters.ignore_before_micros.unwrap_or(0).max(0)
-                });
-            let short = last.is_some_and(|(at, on)| {
-                on == run
-                    && filters
-                        .min_lap_micros
-                        .is_some_and(|min| c.at.micros_since(at) < min)
-            });
-            if ruled || !(early || short) {
-                solid.insert(**offset);
-                last = Some((c.at, run));
-            }
-        }
-        let seconded: BTreeSet<LogRef> = crossings
-            .iter()
-            .filter(|(_, c)| c.via.is_some() && !c.by_hand && !c.restart)
-            .filter(|(_, c)| {
-                crossings.iter().any(|(other_ref, other)| {
-                    let apart = (other.heard_at.micros - c.heard_at.micros).abs();
-                    // Another alternate's crossing stands unless a person took it out.
-                    let stands = match other.via {
-                        None => solid.contains(*other_ref),
-                        Some(_) => other.removed.is_none(),
-                    };
-                    other.rank() < c.rank()
-                        && run_of(other) == run_of(c)
-                        && (apart < SAME_PASS_MICROS || (stands && apart < window))
-                })
-            })
-            .map(|(offset, _)| **offset)
-            .collect();
-
-        let mut out = SeatLaps::default();
-        // The last crossing that counted: where the next lap starts, and which run of the
-        // timer's clock it is on.
-        let mut previous: Option<(Option<LogRef>, SourceTime, u32)> = None;
-        if let (FirstLap::FromTone, Some(tone)) = (filters.first_lap, filters.start_at) {
-            out.tone_at = Some(tone);
-            previous = Some((None, tone, filters.start_clock_run));
-        }
-        for (offset, crossing) in crossings.iter().copied() {
-            let clock_run = run_of(crossing);
-            // The same pass, heard by a timer ranked above this one. (One a person
-            // removed is listed as removed, so it can be seen and restored.)
-            if seconded.contains(offset) && crossing.removed.is_none() {
-                continue;
-            }
-            if let Some(reason) = crossing.removed {
-                out.uncounted.push(UncountedCrossing {
-                    crossing: *offset,
-                    at: crossing.at,
-                    why: Uncounted::Removed(reason),
-                });
-                continue;
-            }
-            // A marked restart, a lap put in by hand and a crossing ruled to count are a
-            // person's call. No filter leaves one out.
-            let ruled = crossing.restart || crossing.by_hand;
-            // The start only means something on the clock run it was placed on.
-            if !ruled
-                && clock_run == filters.start_clock_run
-                && filters.start_at.is_some_and(|start| {
-                    crossing.at.micros
-                        < start.micros + filters.ignore_before_micros.unwrap_or(0).max(0)
-                })
-            {
-                out.uncounted.push(UncountedCrossing {
-                    crossing: *offset,
-                    at: crossing.at,
-                    why: Uncounted::BeforeStart,
-                });
-                continue;
-            }
-            let Some((start, started_at, run)) = previous else {
-                out.hole_shot = Some((*offset, crossing.at));
-                previous = Some((Some(*offset), crossing.at, clock_run));
-                continue;
-            };
-            if run != clock_run {
-                // The timer restarted in between: the two times are on different clocks.
+            for (offset, crossing) in list.iter().copied() {
+                let clock_run = run_of(crossing);
+                if let Some(reason) = crossing.removed {
+                    out.uncounted.push(UncountedCrossing {
+                        crossing: *offset,
+                        at: crossing.at,
+                        why: Uncounted::Removed(reason),
+                    });
+                    continue;
+                }
+                // A marked restart, a lap put in by hand and a crossing ruled to count are a
+                // person's call. No filter leaves one out.
+                let ruled = crossing.restart || crossing.by_hand;
+                // The start only means something on the clock run it was placed on.
+                if !ruled
+                    && clock_run == filters.start_clock_run
+                    && filters.start_at.is_some_and(|start| {
+                        crossing.at.micros
+                            < start.micros + filters.ignore_before_micros.unwrap_or(0).max(0)
+                    })
+                {
+                    out.uncounted.push(UncountedCrossing {
+                        crossing: *offset,
+                        at: crossing.at,
+                        why: Uncounted::BeforeStart,
+                    });
+                    continue;
+                }
+                let Some((start, started_at, run)) = previous else {
+                    out.hole_shot = Some((*offset, crossing.at));
+                    counted.insert(*offset);
+                    previous = Some((Some(*offset), crossing.at, clock_run));
+                    continue;
+                };
+                if run != clock_run {
+                    // The timer restarted in between: the two times are on different clocks.
+                    out.intervals.push(Lap {
+                        start,
+                        end: *offset,
+                        started_at,
+                        ended_at: crossing.at,
+                        kind: LapKind::TimerRestarted,
+                    });
+                    counted.insert(*offset);
+                    previous = Some((Some(*offset), crossing.at, clock_run));
+                    continue;
+                }
+                let too_short = filters
+                    .min_lap_micros
+                    .is_some_and(|min| crossing.at.micros_since(started_at) < min);
+                if too_short && !ruled {
+                    out.uncounted.push(UncountedCrossing {
+                        crossing: *offset,
+                        at: crossing.at,
+                        why: Uncounted::UnderMinLap,
+                    });
+                    continue;
+                }
                 out.intervals.push(Lap {
                     start,
                     end: *offset,
                     started_at,
                     ended_at: crossing.at,
-                    kind: LapKind::TimerRestarted,
+                    kind: if crossing.restart {
+                        LapKind::Restart
+                    } else {
+                        LapKind::Lap
+                    },
                 });
+                counted.insert(*offset);
                 previous = Some((Some(*offset), crossing.at, clock_run));
-                continue;
             }
-            let too_short = filters
-                .min_lap_micros
-                .is_some_and(|min| crossing.at.micros_since(started_at) < min);
-            if too_short && !ruled {
-                out.uncounted.push(UncountedCrossing {
-                    crossing: *offset,
-                    at: crossing.at,
-                    why: Uncounted::UnderMinLap,
+            (out, counted)
+        };
+        // A crossing a person has ruled on or moved is theirs: it is never weighed.
+        let ruled = |c: &Crossing| c.by_hand || c.restart || c.at != c.heard_at;
+        let mut kept: Vec<(&LogRef, &Crossing)> = crossings
+            .iter()
+            .copied()
+            .filter(|(_, c)| c.via.is_none() || ruled(c))
+            .collect();
+        let mut seconded: BTreeSet<LogRef> = BTreeSet::new();
+        let highest = crossings.iter().map(|(_, c)| c.rank()).max().unwrap_or(0);
+        for rank in 1..=highest {
+            let mut counted = read(&kept).1;
+            for (offset, c) in crossings.iter().copied() {
+                if c.rank() != rank || ruled(c) {
+                    continue;
+                }
+                let echo = kept.iter().any(|(other_ref, other)| {
+                    other.rank() < rank
+                        && run_of(other) == run_of(c)
+                        && ((other.heard_at.micros - c.heard_at.micros).abs() < SAME_PASS_MICROS
+                            || (counted.contains(*other_ref)
+                                && (other.at.micros - c.at.micros).abs() < window))
                 });
-                continue;
+                if echo {
+                    seconded.insert(*offset);
+                    continue;
+                }
+                kept.push((offset, c));
+                kept.sort_by_key(|(offset, c)| (run_of(c), c.at.micros, **offset));
+                // One a person removed is kept to be listed as removed. It changes
+                // nothing about what counts.
+                if c.removed.is_none() {
+                    counted = read(&kept).1;
+                }
             }
-            out.intervals.push(Lap {
-                start,
-                end: *offset,
-                started_at,
-                ended_at: crossing.at,
-                kind: if crossing.restart {
-                    LapKind::Restart
-                } else {
-                    LapKind::Lap
-                },
-            });
-            previous = Some((Some(*offset), crossing.at, clock_run));
         }
+        // An echo a person removed is listed as removed, so it can be seen and restored.
+        kept.extend(
+            crossings
+                .iter()
+                .copied()
+                .filter(|(offset, c)| seconded.contains(*offset) && c.removed.is_some()),
+        );
+        kept.sort_by_key(|(offset, c)| (run_of(c), c.at.micros, **offset));
+        let (mut out, _) = read(&kept);
         for (offset, crossing) in &crossings {
             let Some((adapter, _)) = &crossing.via else {
                 continue;
@@ -2163,6 +2169,111 @@ mod timing_tests {
         let laps = read_with(&events, filters);
         assert_eq!(times(&laps), vec![10 * S]);
         assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
+    }
+
+    fn five_second_minimum() -> LapFilters {
+        LapFilters {
+            min_lap_micros: Some(5 * S),
+            ..LapFilters::default()
+        }
+    }
+
+    #[test]
+    fn with_the_primary_quiet_one_alternates_false_trigger_does_not_cost_the_other_a_real_pass() {
+        // The primary has died and two backups run. The first hears 10 s, fires falsely
+        // at 13 s (filtered), and misses 17 s. The second hears 17 s. That is a lap.
+        let mut events = opening(timing());
+        events.extend([alt(10 * S), alt(13 * S), alt2(17 * S)]);
+        let laps = read_with(&events, five_second_minimum());
+        assert_eq!(times(&laps), vec![7 * S]);
+        assert_eq!(
+            uses(&laps),
+            vec![
+                AlternateUse::Counted,
+                AlternateUse::Uncounted,
+                AlternateUse::Counted
+            ]
+        );
+    }
+
+    #[test]
+    fn a_primary_crossing_a_ruled_stand_in_pushed_out_does_not_take_the_next_real_pass() {
+        // Primary 10 s. The alternate's 20 s is ruled to count. The primary's 22 s is then
+        // under the minimum lap and does not count. So the alternate's 26 s is not within
+        // a minimum lap of anything that counts: it is the next lap.
+        let mut events = opening(timing());
+        let first = events.len() as u64;
+        events.extend([primary(10 * S), alt(20 * S), primary(22 * S), alt(26 * S)]);
+        events.push(Event::LapCounted {
+            race: race(),
+            crossing: LogRef(first + 1),
+        });
+        let laps = read_with(&events, five_second_minimum());
+        assert_eq!(times(&laps), vec![10 * S, 6 * S]);
+        assert_eq!(laps.uncounted.len(), 1);
+        assert_eq!(laps.uncounted[0].why, Uncounted::UnderMinLap);
+    }
+
+    #[test]
+    fn a_stand_in_the_marshal_moved_is_theirs_and_the_laps_are_read_from_where_it_is_now() {
+        // The alternate alone heard 16 s; the marshal moved it to 18 s. The primary's
+        // 22 s is now under the minimum lap from it. The alternate's 26.5 s is the next
+        // lap: 8.5 s after the moved crossing.
+        let mut events = opening(timing());
+        let first = events.len() as u64;
+        events.extend([
+            primary(10 * S),
+            alt(16 * S),
+            primary(22 * S),
+            alt(26 * S + S / 2),
+        ]);
+        events.push(Event::LapAdjusted {
+            race: race(),
+            crossing: LogRef(first + 1),
+            at: SourceTime::from_micros(18 * S + PRIMARY_OFFSET),
+        });
+        let laps = read_with(&events, five_second_minimum());
+        assert_eq!(times(&laps), vec![8 * S, 8 * S + S / 2]);
+    }
+
+    #[test]
+    fn the_minimum_lap_is_measured_from_where_a_moved_crossing_is_now() {
+        // The primary heard 20 s; the marshal moved it to 17 s. The alternate alone heard
+        // 24.5 s: 4.5 s from where the crossing was heard, 7.5 s from where it is. It is
+        // not that crossing's echo (more than a second from it) and it is a full lap on.
+        let mut events = opening(timing());
+        let first = events.len() as u64;
+        events.extend([primary(10 * S), primary(20 * S), alt(24 * S + S / 2)]);
+        events.push(Event::LapAdjusted {
+            race: race(),
+            crossing: LogRef(first + 1),
+            at: SourceTime::from_micros(17 * S + PRIMARY_OFFSET),
+        });
+        let laps = read_with(&events, five_second_minimum());
+        assert_eq!(times(&laps), vec![7 * S, 7 * S + S / 2]);
+        assert_eq!(uses(&laps), vec![AlternateUse::Counted]);
+    }
+
+    #[test]
+    fn a_pass_both_timers_heard_never_counts_twice_whatever_the_minimum_lap() {
+        // The echo arrives up to just under a second either side of the primary's
+        // crossing, with and without a minimum lap. It is always one pass.
+        for filters in [LapFilters::default(), five_second_minimum()] {
+            for apart in [-990_000, -20_000, 0, 20_000, 990_000] {
+                let mut events = opening(timing());
+                events.extend([
+                    primary(10 * S),
+                    alt(10 * S + apart),
+                    primary(20 * S),
+                    alt(20 * S + apart),
+                    primary(30 * S),
+                    alt(30 * S + apart),
+                ]);
+                let laps = read_with(&events, filters);
+                assert_eq!(times(&laps), vec![10 * S, 10 * S], "{apart}");
+                assert_eq!(uses(&laps), vec![AlternateUse::Seconded; 3], "{apart}");
+            }
+        }
     }
 
     #[test]

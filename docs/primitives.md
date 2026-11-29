@@ -1606,7 +1606,9 @@ There is no profile kept for each timer. Picking one timer for an event does the
 and there is nothing to keep in step.
 
 Removing a timer takes it out of every saved profile and out of every event's timing. An
-alternate moves up when the primary is removed.
+alternate moves up when the primary is removed. Only the removed timer is taken out: an
+event brought in from another computer keeps the timers it names, though this Director
+does not have them.
 
 #### What a heat is timed by
 
@@ -1669,11 +1671,17 @@ another.
   they are less than **one second** apart, or less than the race's **minimum lap** apart
   when that is longer. Nothing closer than a minimum lap could be two laps anyway. So an
   alternate that fires early, or twice, never pushes the primary's crossing out.
-- The wider, minimum-lap window only holds against a primary crossing that **stands**. A
-  false trigger that was filtered out, or that the marshal removed, is matched within one
-  second only. So it cannot take a real pass, heard by the alternate alone, down with it.
-- The two are matched by **when each was heard**. Moving a crossing in Marshal does not
-  turn the alternate's copy of it into a second lap.
+- The wider, minimum-lap window only holds against a crossing that **really counts**, where
+  it is now. A false trigger that was filtered out, or that the marshal removed, is
+  matched within one second only. So it cannot take a real pass, heard by the alternate
+  alone, down with it. This holds between two alternates as well, when the primary is
+  quiet.
+- The one-second match goes by **when each was heard**. Moving a crossing in Marshal does
+  not turn the alternate's copy of it into a second lap.
+- A crossing the marshal **moved or ruled on** is theirs. It is never weighed against
+  another timer's.
+- Removing the primary's crossing does not remove an alternate's crossing more than a
+  second away from it. That one was a different crossing, and now it counts.
 - A pass the marshal **removed** is not put back by the alternate that also heard it. A
   lap the marshal **put in by hand** is not doubled by it either.
 - With two alternates, the first in the list is used before the second.
@@ -1700,6 +1708,10 @@ back, its passes are used again.
 - Shown on the **Run** page as they happen. The Run page names the fastest through each
   trap. Spectators get the same split times and speeds; which timer heard a pass is the
   marshal's business only.
+- **A race that is over has no lap in the air.** A gate passed after the last lap (a
+  cool-down pass, a landing) is no split and no top speed.
+- On an **open seat**, the lap in the air belongs to whoever holds the seat only once they
+  have started a lap of their own. The lap the pilot before them left is shown as nobody's.
 - Shown after the race too (built 2026-11-29). The **Results** page has each pilot's top
   speed through every trap, the fastest through each trap, and a lap's splits and speeds
   in its tooltip. The **pilot and spectator page** has the same top speeds, and its

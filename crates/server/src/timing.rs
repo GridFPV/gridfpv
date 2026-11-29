@@ -468,15 +468,34 @@ pub fn start_trouble(
 /// every saved profile. An alternate moves up when the primary is the one removed. The
 /// engine works a heat out from the event's timing as the log has it, so the change is
 /// recorded, not only hidden from the pages.
-pub fn forget_timer_in_events(registry: &EventRegistry) {
-    let known = known_timers(registry);
+pub fn forget_timer_in_events(registry: &EventRegistry, timer: &AdapterId) {
     for event in registry.list() {
-        let Ok(Some(timing)) = crate::control::with_event(registry, &event.id, |session| {
+        let timing = match crate::control::with_event(registry, &event.id, |session| {
             Ok(session.state().timing.clone())
-        }) else {
-            continue;
+        }) {
+            Ok(Some(timing)) => timing,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!(
+                    "WARNING: {} could not be opened to take the removed timer out of its timing: {}",
+                    event.name, e.message
+                );
+                continue;
+            }
         };
-        let left = known_only(&timing, &known);
+        // Only the timer that was removed. A timer this Director has never had (the event
+        // came from another computer) is left named: its course is still set up, and the
+        // event says so when a heat is started.
+        let mut parts = TimingProfileRequest::of("event", &timing);
+        parts.forget(timer);
+        let left = EventTiming {
+            seats: if parts.primary == timing.primary {
+                timing.seats.clone()
+            } else {
+                Vec::new()
+            },
+            ..parts.parts()
+        };
         if left != timing
             && let Err(e) = record_timing(registry, &event.id, left)
         {

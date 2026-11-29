@@ -1198,7 +1198,7 @@ pub async fn delete_timer(
         eprintln!("WARNING: the removed timer's profiles could not be cleared: {e}");
     }
     // And out of every event's own timing, so no heat is flown on a timer that is gone.
-    crate::timing::forget_timer_in_events(&registry);
+    crate::timing::forget_timer_in_events(&registry, &timer_id);
     Ok(StatusCode::OK)
 }
 
@@ -3639,6 +3639,53 @@ mod tests {
                 .contains("no primary timer"),
             "{said}"
         );
+    }
+
+    #[tokio::test]
+    async fn removing_a_timer_leaves_alone_an_event_that_names_timers_from_another_computer() {
+        use gridfpv_events::{Command, Event, EventTiming, ProfileSplit, SpeedTrap};
+        let (registry, gate, far) = two_timers();
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Brought in"})),
+        )
+        .await;
+        let id = crate::events::EventId(made["id"].as_str().unwrap().to_owned());
+        // As an import leaves it: the event's own log names timers this Director has
+        // never had, with a course set up on them.
+        let foreign = EventTiming {
+            primary: Some(AdapterId("their-gate".into())),
+            splits: vec![ProfileSplit {
+                name: "Their far end".into(),
+                timers: vec![AdapterId("their-far".into())],
+            }],
+            traps: vec![SpeedTrap {
+                name: "Straight".into(),
+                from: 0,
+                to: 1,
+                distance_mm: 20_000,
+            }],
+            ..Default::default()
+        };
+        crate::control::with_event(&registry, &id, |session| {
+            session.commands(vec![Command::Record(Box::new(Event::TimingSet {
+                timing: foreign.clone(),
+            }))])
+        })
+        .unwrap();
+        // Two timers of this Director are removed. Neither is in that event's timing.
+        for timer in [&gate, &far] {
+            let (status, _) =
+                call(&registry, "DELETE", &format!("/timers/{}", timer.0), None).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let logged = crate::control::with_event(&registry, &id, |session| {
+            Ok(session.state().timing.clone())
+        })
+        .unwrap();
+        assert_eq!(logged, Some(foreign));
     }
 
     #[tokio::test]

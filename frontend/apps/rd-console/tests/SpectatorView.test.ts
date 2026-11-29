@@ -1176,7 +1176,7 @@ describe('SpectatorView: split times and speeds', () => {
       expect(screen.getByTestId('race-word')).not.toHaveTextContent('Up next');
       expect(screen.getByTestId('race-heat')).toHaveTextContent('Qualifying Heat 1');
       expect(trapLines(screen.getByRole('region', { name: 'Current race' }))).toEqual([
-        'Straight 90.0 km/h Ace',
+        'Straight 79.2 km/h Bee',
         'Home 54.0 km/h Ace'
       ]);
     });
@@ -1237,8 +1237,8 @@ describe('SpectatorView: split times and speeds', () => {
       const table = within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' });
       expect(rowsOf(table)).toEqual([
         'Place | Pilot | Laps | Best lap | Total | Straight | Back | Home',
-        // Ace's top speed through Straight is on the lap that was in the air.
-        '1st | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h',
+        // Ace's 90.0 km/h was on the lap left in the air: a race that is over does not count it.
+        '1st | Ace | 2 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h',
         '2nd | Bee | 1 | 9.000 | 9.000 | 79.2 km/h | – | –'
       ]);
       expect(table.querySelectorAll('[data-top-speed]')).toHaveLength(6);
@@ -1255,7 +1255,7 @@ describe('SpectatorView: split times and speeds', () => {
       await openTimed(flownDay(timedRace('Saved')));
       const section = await showHeatResults();
       const table = within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' });
-      expect(trapLines(section)).toEqual(['Straight 90.0 km/h Ace', 'Home 54.0 km/h Ace']);
+      expect(trapLines(section)).toEqual(['Straight 79.2 km/h Bee', 'Home 54.0 km/h Ace']);
       expect(
         table.compareDocumentPosition(traps(section)!) & Node.DOCUMENT_POSITION_FOLLOWING
       ).toBeTruthy();
@@ -1267,10 +1267,10 @@ describe('SpectatorView: split times and speeds', () => {
       expect(
         rowsOf(within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' })).slice(1)
       ).toEqual([
-        '1st | Ace | 2 | 8.000 | 18.000 | 55.9 mph | – | 33.6 mph',
+        '1st | Ace | 2 | 8.000 | 18.000 | 44.7 mph | – | 33.6 mph',
         '2nd | Bee | 1 | 9.000 | 9.000 | 49.2 mph | – | –'
       ]);
-      expect(trapLines(section)).toEqual(['Straight 55.9 mph Ace', 'Home 33.6 mph Ace']);
+      expect(trapLines(section)).toEqual(['Straight 49.2 mph Bee', 'Home 33.6 mph Ace']);
       expect(section).not.toHaveTextContent('km/h');
     });
 
@@ -1302,7 +1302,7 @@ describe('SpectatorView: split times and speeds', () => {
       expect(
         within(section).getAllByRole('list', { name: 'Fastest through each trap' })
       ).toHaveLength(1);
-      expect(trapLines(section)).toEqual(['Straight 55.9 mph Ace', 'Home 33.6 mph Ace']);
+      expect(trapLines(section)).toEqual(['Straight 49.2 mph Bee', 'Home 33.6 mph Ace']);
       // The heat's own result over both races has no speed in it: a speed is never scored.
       const overall = within(section).getByRole('table', { name: 'Result of Qualifying Heat 1' });
       expect(overall.querySelector('[data-top-speed]')).toBeNull();
@@ -1341,10 +1341,10 @@ describe('SpectatorView: split times and speeds', () => {
         ['speed', 'Home 54.0 km/h']
       ]);
       expect([...aceLaps.querySelectorAll('[data-top-speed]')].map(words)).toEqual([
-        '90.0 km/h',
+        '72.0 km/h',
         '54.0 km/h'
       ]);
-      expect(trapLines(dialog)).toEqual(['Straight 90.0 km/h Ace', 'Home 54.0 km/h Ace']);
+      expect(trapLines(dialog)).toEqual(['Straight 79.2 km/h Bee', 'Home 54.0 km/h Ace']);
       expectNoRaw(RAW);
     });
   });
@@ -1359,10 +1359,10 @@ describe('SpectatorView: split times and speeds', () => {
       const line = totals('Qualifying Heat 1 · race 1');
       // The order and the words. How the dots between two traps are spaced is not pinned.
       expect(words(line)).toMatch(
-        /^Best 8\.000 · Total 18\.000 ?· ?Straight 90\.0 km\/h ?· ?Home 54\.0 km\/h$/
+        /^Best 8\.000 · Total 18\.000 ?· ?Straight 72\.0 km\/h ?· ?Home 54\.0 km\/h$/
       );
       expect([...line.querySelectorAll('[data-top-speed]')].map(words)).toEqual([
-        '90.0 km/h',
+        '72.0 km/h',
         '54.0 km/h'
       ]);
       expect(
@@ -1371,7 +1371,7 @@ describe('SpectatorView: split times and speeds', () => {
           part.getAttribute('title')
         ])
       ).toEqual([
-        ['Straight 90.0 km/h', 'Your top speed through Straight'],
+        ['Straight 72.0 km/h', 'Your top speed through Straight'],
         ['Home 54.0 km/h', 'Your top speed through Home']
       ]);
       expectNoRaw(RAW);
@@ -1382,7 +1382,8 @@ describe('SpectatorView: split times and speeds', () => {
       const line = totals('Qualifying Heat 1 · race 1');
       // Bee never flew through Home: it is left out, not shown as a dash.
       expect([...line.querySelectorAll('[title]')].map(words)).toEqual(['Straight 79.2 km/h']);
-      expect(line).not.toHaveTextContent('90.0');
+      // Ace's top speed is not Bee's.
+      expect(line).not.toHaveTextContent('72.0');
       expect(line).not.toHaveTextContent('Home');
     });
 
@@ -1390,7 +1391,7 @@ describe('SpectatorView: split times and speeds', () => {
       await openTimed(flownDay(timedRace('Saved', 'Mph')), ACE);
       expect(
         [...totals('Qualifying Heat 1 · race 1').querySelectorAll('[data-top-speed]')].map(words)
-      ).toEqual(['55.9 mph', '33.6 mph']);
+      ).toEqual(['44.7 mph', '33.6 mph']);
     });
 
     it('leave the laps list as it was: no split under a lap', async () => {
@@ -1447,6 +1448,6 @@ describe('SpectatorView: split times and speeds', () => {
     expect(rowsOf(within(again).getByRole('table', { name: 'Qualifying Heat 1 race 1' }))).toEqual(
       results
     );
-    expect(results[1]).toBe('1st | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h');
+    expect(results[1]).toBe('1st | Ace | 2 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h');
   });
 });

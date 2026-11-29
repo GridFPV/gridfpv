@@ -33,6 +33,7 @@ import {
   sameAsSaved,
   seatBestSpeed,
   setRole,
+  shownSplits,
   speedCells,
   speedUnitOf,
   splitCells,
@@ -468,6 +469,37 @@ describe('split cells', () => {
     expect(splitCells(TIMING, lap(10, [[2, 7_000_000]]))[0].sectorMicros).toBe(7_000_000);
   });
 
+  it('leave the sector time out for a gate heard before the gate before it', () => {
+    // Tree heard at 3 s, Far end at 5 s: out of course order, a false pass at Tree.
+    const cells = splitCells(
+      { ...TIMING, splits: ['Far end', 'Tree', 'Hill'] },
+      lap(10, [
+        [1, 5_000_000],
+        [2, 3_000_000],
+        [3, 8_000_000]
+      ])
+    );
+    expect(cells).toEqual([
+      { gate: 1, name: 'Far end', micros: 5_000_000, sectorMicros: 5_000_000 },
+      { gate: 2, name: 'Tree', micros: 3_000_000 },
+      // The next gate is measured from the latest gate before it, not from the stray one.
+      { gate: 3, name: 'Hill', micros: 8_000_000, sectorMicros: 3_000_000 }
+    ]);
+    expect(cells[1]).not.toHaveProperty('sectorMicros');
+  });
+
+  it('leave the sector time out when it would be nothing: two gates at the same moment', () => {
+    const cells = splitCells(
+      TIMING,
+      lap(10, [
+        [1, 4_000_000],
+        [2, 4_000_000]
+      ])
+    );
+    expect(cells[0].sectorMicros).toBe(4_000_000);
+    expect(cells[1]).toEqual({ gate: 2, name: 'Tree', micros: 4_000_000 });
+  });
+
   it('are empty for a lap with none', () => {
     expect(splitCells(TIMING, undefined)).toEqual([]);
     expect(splitCells(TIMING, lap(10, []))).toEqual([]);
@@ -682,6 +714,37 @@ describe('the fastest through each trap', () => {
     expect(seatBestSpeed(race.seats[1], 1)).toBeUndefined();
   });
 
+  it('ignores the lap in the air once the race is over, and counts it until then', () => {
+    const seats = [
+      seat([lap(10, [], [[0, 15_000]])]),
+      // The lap in the air is the fastest through Straight, and the only pass through Home.
+      seat([
+        lap(11, [], [[0, 17_000]]),
+        lap(
+          undefined,
+          [],
+          [
+            [0, 21_000],
+            [1, 9_000]
+          ]
+        )
+      ])
+    ] as RaceSeatView[];
+    const withAir = [
+      { trap: 0, name: 'Straight', mmPerS: 21_000, seat: 1 },
+      { trap: 1, name: 'Home', mmPerS: 9_000, seat: 1 }
+    ];
+    expect(fastestThroughTraps({ timing: TIMING, seats })).toEqual(withAir);
+    expect(fastestThroughTraps({ timing: TIMING, seats, state: 'Running' })).toEqual(withAir);
+    expect(fastestThroughTraps({ timing: TIMING, seats, state: 'Staging' })).toEqual(withAir);
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      // Home was only flown after the last lap: it has no line at all.
+      expect(fastestThroughTraps({ timing: TIMING, seats, state })).toEqual([
+        { trap: 0, name: 'Straight', mmPerS: 17_000, seat: 1, crossing: 11 }
+      ]);
+    }
+  });
+
   it('keeps the first of two equal speeds, and is empty when nobody has been through', () => {
     const tie = {
       timing: TIMING,
@@ -714,6 +777,58 @@ describe('the fastest through each trap', () => {
     expect(fastestThroughTraps({ timing: TIMING, seats: stray }).map((best) => best.trap)).toEqual([
       0
     ]);
+  });
+});
+
+describe('the laps of a seat that have something to show', () => {
+  const done = lap(10, [[1, 3_000_000]], [[0, 15_000]]);
+  const air = lap(undefined, [[1, 2_000_000]], [[0, 21_000]]);
+  const flown = seat([done, air]);
+
+  it('are every lap while the race is on, or when it is not said how the race stands', () => {
+    expect(shownSplits({}, flown)).toEqual([done, air]);
+    expect(shownSplits({ state: 'Staging' }, flown)).toEqual([done, air]);
+    expect(shownSplits({ state: 'Running' }, flown)).toEqual([done, air]);
+  });
+
+  it('are only the finished laps once the race is stopped, saved or thrown out', () => {
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      expect(shownSplits({ state }, flown)).toEqual([done]);
+    }
+    expect(shownSplits({ state: 'Saved' }, seat([air]))).toEqual([]);
+  });
+
+  it('never change the seat they were given', () => {
+    shownSplits({ state: 'Saved' }, flown);
+    expect(flown.splits).toEqual([done, air]);
+  });
+});
+
+describe('a seat’s best speed through one trap', () => {
+  const flown = seat([
+    lap(10, [], [[0, 15_000]]),
+    lap(
+      undefined,
+      [],
+      [
+        [0, 21_000],
+        [1, 9_000]
+      ]
+    )
+  ]);
+
+  it('reads every lap when it is not told of the race, and while the race is on', () => {
+    expect(seatBestSpeed(flown, 0)).toBe(21_000);
+    expect(seatBestSpeed(flown, 0, {})).toBe(21_000);
+    expect(seatBestSpeed(flown, 0, { state: 'Running' })).toBe(21_000);
+    expect(seatBestSpeed(flown, 1, { state: 'Running' })).toBe(9_000);
+  });
+
+  it('leaves the lap in the air out of a race that is over', () => {
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      expect(seatBestSpeed(flown, 0, { state })).toBe(15_000);
+      expect(seatBestSpeed(flown, 1, { state })).toBeUndefined();
+    }
   });
 });
 
@@ -753,8 +868,32 @@ describe('a seat’s top speed through each trap', () => {
       { trap: 0, name: 'Straight', text: '72.0 km/h', mmPerS: 20_000 },
       { trap: 2, name: 'Home', text: '43.2 km/h', mmPerS: 12_000 }
     ]);
+    expect(topSpeeds({ timing: THREE, state: 'Running' }, flown)[0].mmPerS).toBe(20_000);
     // Without the lap in the air, the best finished lap stands.
     expect(topSpeeds({ timing: THREE }, seat(flown.splits.slice(0, 2)))[0].mmPerS).toBe(18_000);
+  });
+
+  it('leaves the lap in the air out once the race is over', () => {
+    const flown = seat([
+      lap(10, [], [[0, 18_000]]),
+      lap(
+        undefined,
+        [],
+        [
+          [0, 20_000],
+          [2, 12_000]
+        ]
+      )
+    ]);
+    expect(topSpeeds({ timing: THREE, state: 'Running' }, flown)).toEqual([
+      { trap: 0, name: 'Straight', text: '72.0 km/h', mmPerS: 20_000 },
+      { trap: 2, name: 'Home', text: '43.2 km/h', mmPerS: 12_000 }
+    ]);
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      expect(topSpeeds({ timing: THREE, state }, flown)).toEqual([
+        { trap: 0, name: 'Straight', text: '64.8 km/h', mmPerS: 18_000 }
+      ]);
+    }
   });
 
   it('is in the order the traps were set up, whatever order the speeds came in', () => {

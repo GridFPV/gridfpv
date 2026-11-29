@@ -494,6 +494,75 @@ describe('changing the event’s timing', () => {
     expect(updateTimingProfileImpl).not.toHaveBeenCalled();
   });
 
+  it('puts back a trap change that would not hold together, and says why on its row', async () => {
+    const { setEventTiming, state } = await open({ timing: FIELD_PARTS });
+    const to = card().getByLabelText('To gate of Straight') as HTMLSelectElement;
+    expect(to.value).toBe('1');
+    await choose(to, '0');
+    await waitFor(() => expect(card().getByLabelText('To gate of Straight')).not.toBe(to));
+    expect((card().getByLabelText('To gate of Straight') as HTMLSelectElement).value).toBe('1');
+    const straight = card().getByRole('listitem', { name: 'Straight' });
+    const why = within(straight).getByTestId('trap-trouble');
+    expect(why).toHaveTextContent(/^Pick two different gates\.$/);
+    expect(why).toHaveAttribute('role', 'status');
+
+    const metres = card().getByLabelText('Metres of Straight');
+    await choose(metres, 'far');
+    await waitFor(() => expect(card().getByLabelText('Metres of Straight')).not.toBe(metres));
+    expect(card().getByLabelText('Metres of Straight')).toHaveValue('25');
+    expect(card().getByTestId('trap-trouble')).toHaveTextContent(/^Give the distance in metres\.$/);
+    expect(setEventTiming).not.toHaveBeenCalled();
+    expect(state.timing).toEqual(FIELD_PARTS);
+
+    // A change that is saved takes the sentence away.
+    await choose(card().getByLabelText('Metres of Straight'), '30');
+    await waitFor(() => expect(setEventTiming).toHaveBeenCalledTimes(1));
+    expect(sentTiming(setEventTiming).traps).toEqual([
+      { name: 'Straight', from: 0, to: 1, distance_mm: 30_000 }
+    ]);
+    await waitFor(() => expect(card().queryByTestId('trap-trouble')).toBeNull());
+    await waitFor(() => expect(card().getByLabelText('Metres of Straight')).toHaveValue('30'));
+    expectNoRawIds();
+  });
+
+  it('puts an emptied gate or trap name back to the saved one', async () => {
+    const { setEventTiming } = await open({ timing: FIELD_PARTS });
+    const gate = card().getByLabelText('Name of split gate 1');
+    await choose(gate, '  ');
+    await waitFor(() => expect(card().getByLabelText('Name of split gate 1')).not.toBe(gate));
+    expect(card().getByLabelText('Name of split gate 1')).toHaveValue('Far end');
+    const trap = card().getByLabelText('Name of speed trap 1');
+    await choose(trap, '');
+    await waitFor(() => expect(card().getByLabelText('Name of speed trap 1')).not.toBe(trap));
+    expect(card().getByLabelText('Name of speed trap 1')).toHaveValue('Straight');
+    expect(setEventTiming).not.toHaveBeenCalled();
+    expect(card().queryByTestId('trap-trouble')).toBeNull();
+  });
+
+  it('puts a gate’s name and a trap’s distance back when the Director refuses the change', async () => {
+    const { setEventTiming, state } = await open({ timing: FIELD_PARTS });
+    const gate = card().getByLabelText('Name of split gate 1');
+    state.refuse = 'A race is running on Gate. Stop it first.';
+    await choose(gate, 'Hill');
+    expect(await screen.findByTestId('event-timing-problem')).toHaveTextContent(
+      'A race is running on Gate. Stop it first.'
+    );
+    await waitFor(() => expect(card().getByLabelText('Name of split gate 1')).not.toBe(gate));
+    await waitFor(() => expect(card().getByLabelText('Name of split gate 1')).toBeEnabled());
+    expect(card().getByLabelText('Name of split gate 1')).toHaveValue('Far end');
+
+    const metres = card().getByLabelText('Metres of Straight');
+    state.refuse = 'A race is running on Gate. Stop it first.';
+    await choose(metres, '30');
+    await waitFor(() => expect(setEventTiming).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(card().getByLabelText('Metres of Straight')).not.toBe(metres));
+    await waitFor(() => expect(card().getByLabelText('Metres of Straight')).toBeEnabled());
+    expect(card().getByLabelText('Metres of Straight')).toHaveValue('25');
+    // The Director's sentence is in the banner; the row itself has nothing to add.
+    expect(card().queryByTestId('trap-trouble')).toBeNull();
+    expect(state.timing).toEqual(FIELD_PARTS);
+  });
+
   it('removes a split gate in two steps, with the trap that used it', async () => {
     const { setEventTiming } = await open({ timing: FIELD_PARTS });
     const gate = card().getByRole('listitem', { name: 'Far end' });
@@ -671,6 +740,64 @@ describe('Save to Setup', () => {
       expect(screen.queryByRole('form', { name: 'Save timing to Setup' })).toBeNull()
     );
     expect(card().getByRole('status')).toHaveTextContent('Saved as Field 2.');
+  });
+
+  it('stops saying "Saved as" at the next change to the event’s timing', async () => {
+    const { createTimingProfileImpl, setEventTiming } = await open({ timing: only(GATE) });
+    await fireEvent.click(saveButton());
+    await fireEvent.input(within(dialog()).getByLabelText('Name'), { target: { value: 'Solo' } });
+    await fireEvent.click(footerSave());
+    await waitFor(() => expect(createTimingProfileImpl).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(card().getByRole('status')).toHaveTextContent(/^Saved as Solo\.$/));
+    // The event's timing changes: it is no longer what was saved as Solo.
+    await waitFor(() => expect(card().getByLabelText('Speed unit')).toBeEnabled());
+    await choose(card().getByLabelText('Speed unit'), 'Mph');
+    await waitFor(() => expect(setEventTiming).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(card().queryByRole('status')).toBeNull());
+    expect(screen.getByTestId('event-timing')).not.toHaveTextContent('Saved as');
+  });
+
+  it('goes back to "A new profile" when the profile picked to save over is deleted meanwhile', async () => {
+    const { state, live, createTimingProfileImpl, updateTimingProfileImpl } = await open({
+      timing: OWN,
+      saved: [GARAGE, FIELD]
+    });
+    await fireEvent.click(saveButton());
+    const saveAs = () => within(dialog()).getByLabelText('Save as') as HTMLSelectElement;
+    await choose(saveAs(), GARAGE.id);
+    expect(within(dialog()).queryByLabelText('Name')).toBeNull();
+    expect(footerSave()).toBeEnabled();
+
+    // Garage is deleted on another screen, and this one reads the saved profiles again.
+    state.saved = state.saved.filter((profile) => profile.id !== GARAGE.id);
+    await live.reloadTimers();
+    await waitFor(() => expect(optionTexts(saveAs())).toEqual(['A new profile', 'Over Field']));
+    await waitFor(() => expect(saveAs()).toHaveValue(''));
+    // A new profile needs a name, so Save waits for one instead of doing nothing.
+    const name = await within(dialog()).findByLabelText('Name');
+    expect(name).toHaveValue('');
+    expect(footerSave()).toBeDisabled();
+    await fireEvent.input(name, { target: { value: 'Shed' } });
+    expect(footerSave()).toBeEnabled();
+    await fireEvent.click(footerSave());
+    await waitFor(() => expect(createTimingProfileImpl).toHaveBeenCalledTimes(1));
+    expect(createTimingProfileImpl.mock.calls[0][1]).toStrictEqual({ ...OWN, name: 'Shed' });
+    expect(updateTimingProfileImpl).not.toHaveBeenCalled();
+    await waitFor(() => expect(card().getByRole('status')).toHaveTextContent('Saved as Shed.'));
+    expectNoRawIds();
+  });
+
+  it('keeps the profile picked to save over while it is still there', async () => {
+    const { state, live } = await open({ timing: OWN, saved: [GARAGE, FIELD] });
+    await fireEvent.click(saveButton());
+    const saveAs = () => within(dialog()).getByLabelText('Save as') as HTMLSelectElement;
+    await choose(saveAs(), GARAGE.id);
+    // Another profile goes; the one picked stays picked.
+    state.saved = state.saved.filter((profile) => profile.id !== FIELD.id);
+    await live.reloadTimers();
+    await waitFor(() => expect(optionTexts(saveAs())).toEqual(['A new profile', 'Over Garage']));
+    expect(saveAs()).toHaveValue(GARAGE.id);
+    expect(footerSave()).toBeEnabled();
   });
 
   it('Cancel closes the dialog and saves nothing', async () => {

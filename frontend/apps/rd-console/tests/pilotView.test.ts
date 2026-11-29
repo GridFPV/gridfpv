@@ -338,9 +338,9 @@ describe("a pilot's top speeds in their races", () => {
 
   it('are the fastest pass through each trap on the pilot’s own seat, in trap order', () => {
     const view = day({ timing: timing(), seats: [ace(), bee()] });
-    // Ace's best through Straight is on the lap that was in the air when the race stopped.
+    // Ace's 90.0 km/h is on the lap that was in the air when the race stopped: not counted.
     expect(myRaces(view, names, 'p-1a')[0].topSpeeds).toEqual([
-      { trap: 0, name: 'Straight', text: '90.0 km/h', mmPerS: 25_000 },
+      { trap: 0, name: 'Straight', text: '72.0 km/h', mmPerS: 20_000 },
       { trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }
     ]);
     // Bee was slower through Straight and never flew Home: Ace's speeds are not Bee's.
@@ -352,8 +352,19 @@ describe("a pilot's top speeds in their races", () => {
   it('are the pilot’s own even when someone else was faster', () => {
     const quick = bee({ splits: [lapSplits(21, 2, [], [[0, 30_000]])] });
     const view = day({ timing: timing(), seats: [ace(), quick] });
-    expect(myRaces(view, names, 'p-1a')[0].topSpeeds[0].text).toBe('90.0 km/h');
+    expect(myRaces(view, names, 'p-1a')[0].topSpeeds[0].text).toBe('72.0 km/h');
     expect(myRaces(view, names, 'p-2b')[0].topSpeeds[0].text).toBe('108 km/h');
+  });
+
+  it('leave out a trap the pilot flew only after their last lap', () => {
+    // Bee's only pass through Home is on the way back to land: a saved race has no lap in the air.
+    const landing = bee({
+      splits: [...bee().splits, lapSplits(undefined, 11, [[2, 4]], [[2, 9_000]])]
+    });
+    const view = day({ timing: timing(), seats: [ace(), landing] });
+    expect(myRaces(view, names, 'p-2b')[0].topSpeeds).toEqual([
+      { trap: 0, name: 'Straight', text: '79.2 km/h', mmPerS: 22_000 }
+    ]);
   });
 
   it('are each race’s own, in that race’s unit', () => {
@@ -364,7 +375,7 @@ describe("a pilot's top speeds in their races", () => {
     // Newest first.
     expect(myRaces(view, names, 'p-1a').map((r) => r.topSpeeds.map((cell) => cell.text))).toEqual([
       ['22.4 mph'],
-      ['90.0 km/h', '54.0 km/h']
+      ['72.0 km/h', '54.0 km/h']
     ]);
   });
 

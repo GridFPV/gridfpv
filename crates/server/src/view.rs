@@ -543,6 +543,13 @@ pub struct LapSplitsView {
     pub splits: Vec<SplitView>,
     /// One per speed trap both of whose gates heard the pilot this lap.
     pub speeds: Vec<SpeedView>,
+    /// On an **open seat**, for the lap being flown now: the pilot whose lap it is. That
+    /// is whoever holds the seat, when the lap started after they took it. Absent when
+    /// the lap was started by the pilot before them (it is nobody's to be shown), for a
+    /// finished lap (its stint says whose it is), and on a named pilot's seat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pilot: Option<PilotId>,
 }
 
 /// One pass at a split gate.
@@ -1012,6 +1019,26 @@ fn race_view(state: &EventState, race: &Race) -> RaceView {
                         .splits(id, &entry.seat, laps)
                         .into_iter()
                         .map(|lap| LapSplitsView {
+                            pilot: match (lap.lap_end, &entry.pilot) {
+                                (None, None) => {
+                                    // The crossing the lap in the air started at.
+                                    let started = laps
+                                        .intervals
+                                        .last()
+                                        .map(|last| last.end)
+                                        .or(laps.hole_shot.map(|(crossing, _)| crossing));
+                                    state
+                                        .check_ins
+                                        .stints(id, &entry.adapter, &entry.seat)
+                                        .last()
+                                        .filter(|stint| stint.is_open())
+                                        .filter(|stint| {
+                                            started.is_some_and(|at| at.0 > stint.from.0)
+                                        })
+                                        .map(|stint| stint.pilot.clone())
+                                }
+                                _ => None,
+                            },
                             crossing: lap.lap_end,
                             started_at: lap.started_at,
                             splits: lap

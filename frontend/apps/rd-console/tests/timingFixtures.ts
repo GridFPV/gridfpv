@@ -125,7 +125,9 @@ const heard = (
  * - Lap 2 (crossing 12, 8 s, the best): the Far end gate missed the pilot, so there is no
  *   Far end split and no Straight speed. Tree at 6.5 s. Home at 15 m/s (54.0 km/h, 33.6 mph).
  * - The lap in the air: Far end at 2.5 s, Straight at 25 m/s (90.0 km/h, 55.9 mph). It is
- *   Ace's top speed through Straight, and no finished lap holds it.
+ *   faster than any finished lap through Straight, and counts only while the race is on:
+ *   once the race is stopped or saved, Ace's top speed there is lap 1's 72.0 km/h and the
+ *   fastest through Straight is Bee's 79.2 km/h.
  *
  * The alternates stood in for the hole shot and lap 2. No Results page shows that.
  */

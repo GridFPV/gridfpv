@@ -76,7 +76,12 @@
                 {#if lap.splits.length > 0 || lap.speeds.length > 0}
                   <span class="timing" data-lap-timing>
                     {#each lap.splits as cell (cell.gate)}
-                      <span data-timing="split" title="Sector {time(cell.sectorMicros)}">
+                      <span
+                        data-timing="split"
+                        title={cell.sectorMicros === undefined
+                          ? undefined
+                          : `Sector ${time(cell.sectorMicros)}`}
+                      >
                         <span class="gate">{cell.name}</span>
                         <span class="num">{time(cell.micros)}</span>
                       </span>

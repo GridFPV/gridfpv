@@ -153,6 +153,13 @@
     );
   }
 
+  /**
+   * True when there are saved profiles and none is picked. A part has nowhere to go then:
+   * the profile to change is picked on the Timing card first. (With no profile at all,
+   * the first part given makes one.)
+   */
+  const needsProfile = $derived(inUse === undefined && (timing?.profiles.length ?? 0) > 0);
+
   /** Give a timer a part. The first part ever given makes a profile called Default. */
   function choosePart(timer: AdapterId, value: string) {
     const { id: _id, ...now } = inUse ?? { id: '', ...emptyProfile('Default') };
@@ -400,7 +407,8 @@
                       <PartSelect
                         parts={inUse}
                         timer={view}
-                        disabled={timingSaving}
+                        disabled={timingSaving || needsProfile}
+                        why={needsProfile ? 'Pick a timing profile above first.' : undefined}
                         onchoose={(value) => void choosePart(view.timer.id, value)}
                       />
                     {/key}

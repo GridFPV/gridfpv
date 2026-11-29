@@ -523,6 +523,11 @@ fn events(registry: &EventRegistry, event: &EventId) -> Vec<Event> {
 
 /// One active event holding a one-seat open heat on the timer's seat 0.
 fn event_with_heat(registry: &EventRegistry, timer: &AdapterId) -> EventId {
+    event_with_seat(registry, timer, SeatSource::Pilot(PilotId("ana".into())))
+}
+
+/// The same, with the seat filled as given: a named pilot, or open for check-in.
+fn event_with_seat(registry: &EventRegistry, timer: &AdapterId, source: SeatSource) -> EventId {
     let event = registry
         .create(&CreateEventRequest::named("Bench"))
         .unwrap()
@@ -538,7 +543,7 @@ fn event_with_heat(registry: &EventRegistry, timer: &AdapterId) -> EventId {
             lineup: vec![HeatSeat {
                 adapter: timer.clone(),
                 seat: SeatRef("0".into()),
-                source: SeatSource::Pilot(PilotId("ana".into())),
+                source,
             }],
         },
         format: Some(Format {
@@ -1938,6 +1943,78 @@ async fn the_events_primary_is_swapped_mid_event_and_the_same_heat_flies_on_the_
     assert_eq!(seats[1].laps.len(), 1, "the gate's pass is not a lap here");
     assert_eq!(seats[1].laps[0].micros, 7 * S as i64);
     assert!(seats[1].alternates.is_empty());
+
+    links.abort();
+}
+
+#[tokio::test]
+async fn on_an_open_seat_the_lap_in_the_air_is_the_new_pilots_only_once_they_start_one() {
+    let registry = EventRegistry::new(None).unwrap();
+    let (gate, gate_id) = named_timer(&registry, "Gate", Duration::ZERO, false).await;
+    let (far, far_id) = named_timer(&registry, "Far end", Duration::from_secs(40), false).await;
+    save_profile(
+        &registry,
+        TimingProfileRequest {
+            name: "Field".into(),
+            primary: Some(gate_id.clone()),
+            splits: vec![ProfileSplit {
+                name: "Far end".into(),
+                timers: vec![far_id.clone()],
+            }],
+            ..Default::default()
+        },
+    );
+    let event = event_with_seat(&registry, &AdapterId::event_timing(), SeatSource::Open);
+    let links = gridfpv_app::oft::spawn(registry.clone());
+    all_measured(&registry, &event, &[&gate_id, &far_id]).await;
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::StartRace {
+            heat: PhaseId("heat".into()),
+        }])
+    })
+    .unwrap();
+    const S: u64 = 1_000_000;
+    let now = clocks(&[&gate, &far]);
+    let (p, f) = (now[0], now[1]);
+    let air = || -> Option<gridfpv_server::view::LapSplitsView> {
+        first_seats(&registry, &event)[0]
+            .splits
+            .iter()
+            .find(|lap| lap.crossing.is_none())
+            .cloned()
+    };
+    let take = |pilot: &str| {
+        with_event(&registry, &event, |session| {
+            session.commands(vec![Command::Record(Box::new(Event::SeatTaken {
+                race: RaceId("heat#1".into()),
+                adapter: gate_id.clone(),
+                seat: SeatRef("0".into()),
+                pilot: PilotId(pilot.into()),
+            }))])
+        })
+        .unwrap();
+    };
+
+    // Ana has the seat. She starts a lap and is heard at the far end.
+    take("ana");
+    gate.crossings.lock().unwrap().push((1, 0, p + 5 * S));
+    far.crossings.lock().unwrap().push((1, 0, f + 8 * S));
+    let hers = eventually("ana's split", air).await;
+    assert_eq!(hers.pilot, Some(PilotId("ana".into())));
+
+    // She lands. Ben takes the seat. The lap in the air is still the one Ana started:
+    // its split is not Ben's to be shown.
+    take("ben");
+    let left = air().expect("the lap Ana started is still in the air");
+    assert_eq!(left.pilot, None);
+    assert_eq!(left.splits.len(), 1);
+
+    // Ben crosses the gate, which starts his first lap, and is heard at the far end.
+    gate.crossings.lock().unwrap().push((2, 0, p + 20 * S));
+    far.crossings.lock().unwrap().push((2, 0, f + 23 * S));
+    let his = eventually("ben's split", || air().filter(|lap| lap.pilot.is_some())).await;
+    assert_eq!(his.pilot, Some(PilotId("ben".into())));
+    assert!(near(his.splits[0].micros, 3 * S as i64));
 
     links.abort();
 }

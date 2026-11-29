@@ -128,6 +128,67 @@ describe('a timer’s part', () => {
     expect(options(await part('NuclearHazard'))).toEqual(['No part', 'Primary']);
   });
 
+  it('cannot be picked while there are saved profiles and none is chosen, and says what to do', async () => {
+    const { state, seams } = director({ profiles: [structuredClone(FIELD)] });
+    render(TimersPage, { session: makeTestSession(seams).session });
+    // Wait for the saved profiles to be read: the Timing card then offers Field.
+    await waitFor(() =>
+      expect(options(screen.getByLabelText('Timing profile') as HTMLSelectElement)).toEqual([
+        'No profile',
+        'Field'
+      ])
+    );
+    for (const view of ALL) {
+      const select = await part(view.timer.name);
+      expect(select).toBeDisabled();
+      expect(select.value).toBe('none');
+      expect(select.closest('[title]')).toHaveAttribute(
+        'title',
+        'Pick a timing profile above first.'
+      );
+    }
+    // Nothing is made or changed behind the RD's back.
+    expect(seams.createTimingProfileImpl).not.toHaveBeenCalled();
+    expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
+    expect(state.timing.profiles).toEqual([FIELD]);
+
+    // Once a profile is picked, the parts can be given again, with the usual tooltip.
+    await choose(screen.getByLabelText('Timing profile'), FIELD.id);
+    await waitFor(async () => expect(await part('Backup')).toBeEnabled());
+    expect((await part('Backup')).value).toBe('alternate');
+    expect((await part('Backup')).closest('[title]')).toHaveAttribute(
+      'title',
+      'Primary: the start/finish. Alternate: backs the primary up at the same gate. Split: another gate on the course.'
+    );
+  });
+
+  it('can be picked with no profile at all: the first part makes one', async () => {
+    const { seams } = director();
+    render(TimersPage, { session: makeTestSession(seams).session });
+    await waitFor(() => expect(seams.getTimingImpl).toHaveBeenCalled());
+    for (const view of ALL) {
+      const select = await part(view.timer.name);
+      expect(select).toBeEnabled();
+      expect(select.closest('[title]')).toHaveAttribute(
+        'title',
+        'Primary: the start/finish. Alternate: backs the primary up at the same gate. Split: another gate on the course.'
+      );
+    }
+  });
+
+  it('cannot be picked once the profile in use is put back to none', async () => {
+    const { state, seams } = director(withField());
+    render(TimersPage, { session: makeTestSession(seams).session });
+    expect(await part('NuclearHazard')).toBeEnabled();
+    await choose(await screen.findByLabelText('Timing profile'), '');
+    await waitFor(() => expect(state.timing.active).toBeUndefined());
+    await waitFor(async () => expect(await part('NuclearHazard')).toBeDisabled());
+    expect((await part('NuclearHazard')).closest('[title]')).toHaveAttribute(
+      'title',
+      'Pick a timing profile above first.'
+    );
+  });
+
   it('shows each timer’s part from the profile in use, and names split gates', async () => {
     const { seams } = director(withField());
     render(TimersPage, { session: makeTestSession(seams).session });
@@ -249,16 +310,36 @@ describe('the Timing card', () => {
     expect(within(items[1]).getByTestId('split-timers')).toHaveTextContent('Tree gate');
   });
 
-  it('renames a split gate, and ignores an empty name', async () => {
+  it('renames a split gate, and puts an empty name back to the saved one', async () => {
     const { state, seams } = director(withField());
     render(TimersPage, { session: makeTestSession(seams).session });
     const name = await screen.findByLabelText('Name of split gate 1');
     await fireEvent.change(name, { target: { value: '   ' } });
     expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
-    await fireEvent.change(name, { target: { value: ' Back straight ' } });
+    // Not saved, so the box does not keep it: the row is drawn again with what is saved.
+    await waitFor(() => expect(screen.getByLabelText('Name of split gate 1')).not.toBe(name));
+    expect(screen.getByLabelText('Name of split gate 1')).toHaveValue('Far end');
+    await fireEvent.change(screen.getByLabelText('Name of split gate 1'), {
+      target: { value: ' Back straight ' }
+    });
     await waitFor(() => expect(inUse(state)?.splits[0].name).toBe('Back straight'));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Name of split gate 1')).toHaveValue('Back straight')
+    );
     // The trap that names the gate by its number still does.
     expect(inUse(state)?.traps).toEqual(FIELD.traps);
+  });
+
+  it('puts a split gate’s name back when only spaces were added to it', async () => {
+    const { seams } = director(withField());
+    render(TimersPage, { session: makeTestSession(seams).session });
+    const name = await screen.findByLabelText('Name of split gate 2');
+    await fireEvent.change(name, { target: { value: '  Tree  ' } });
+    await waitFor(() => expect(screen.getByLabelText('Name of split gate 2')).not.toBe(name));
+    expect(screen.getByLabelText('Name of split gate 2')).toHaveValue('Tree');
+    expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
+    // A split gate has no trouble line: only a trap says why.
+    expect(screen.queryByTestId('trap-trouble')).toBeNull();
   });
 
   it('moves a split gate earlier, and its traps follow it', async () => {
@@ -332,22 +413,136 @@ describe('the Timing card', () => {
     expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
   });
 
-  it('changes a trap’s distance and gates, and ignores what would not hold together', async () => {
+  it('changes a trap’s distance and gates', async () => {
     const { state, seams } = director(withField());
     render(TimersPage, { session: makeTestSession(seams).session });
     const metres = await screen.findByLabelText('Metres of Straight');
     expect(metres).toHaveValue('25');
-    await fireEvent.change(metres, { target: { value: 'far' } });
-    await fireEvent.change(metres, { target: { value: '0' } });
-    expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
     await fireEvent.change(metres, { target: { value: '30.5' } });
     await waitFor(() => expect(inUse(state)?.traps[0].distance_mm).toBe(30_500));
-    // The same gate at both ends is not a trap.
     await waitFor(() => expect(screen.getByLabelText('To gate of Straight')).toBeEnabled());
-    await choose(screen.getByLabelText('To gate of Straight'), '0');
-    expect(seams.updateTimingProfileImpl).toHaveBeenCalledTimes(1);
+    expect(screen.getByLabelText('Metres of Straight')).toHaveValue('30.5');
     await choose(screen.getByLabelText('To gate of Straight'), '2');
     await waitFor(() => expect(inUse(state)?.traps[0].to).toBe(2));
+    expect(seams.updateTimingProfileImpl).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId('trap-trouble')).toBeNull();
+  });
+
+  it('puts back a distance that is not one, and says why on the trap’s row', async () => {
+    const { seams } = director(withField());
+    render(TimersPage, { session: makeTestSession(seams).session });
+    for (const typed of ['far', '0', '-3', '']) {
+      const metres = await screen.findByLabelText('Metres of Straight');
+      await fireEvent.change(metres, { target: { value: typed } });
+      // The box is drawn again with the saved distance, not left showing what was typed.
+      await waitFor(() => expect(screen.getByLabelText('Metres of Straight')).not.toBe(metres));
+      expect(screen.getByLabelText('Metres of Straight')).toHaveValue('25');
+      const straight = screen.getByRole('listitem', { name: 'Straight' });
+      const why = within(straight).getByTestId('trap-trouble');
+      expect(why).toHaveTextContent(/^Give the distance in metres\.$/);
+      expect(why).toHaveAttribute('role', 'status');
+    }
+    expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
+  });
+
+  it('puts back gates that would not make a trap, and says why', async () => {
+    const { state, seams } = director(withField());
+    render(TimersPage, { session: makeTestSession(seams).session });
+    const to = (await screen.findByLabelText('To gate of Straight')) as HTMLSelectElement;
+    expect(to.value).toBe('1');
+    // The same gate at both ends is not a trap.
+    await choose(to, '0');
+    await waitFor(() => expect(screen.getByLabelText('To gate of Straight')).not.toBe(to));
+    expect((screen.getByLabelText('To gate of Straight') as HTMLSelectElement).value).toBe('1');
+    expect(screen.getByTestId('trap-trouble')).toHaveTextContent(/^Pick two different gates\.$/);
+    // Backwards: from Tree to Far end.
+    const from = screen.getByLabelText('From gate of Straight') as HTMLSelectElement;
+    expect(from.value).toBe('0');
+    await choose(from, '2');
+    await waitFor(() => expect(screen.getByLabelText('From gate of Straight')).not.toBe(from));
+    expect((screen.getByLabelText('From gate of Straight') as HTMLSelectElement).value).toBe('0');
+    expect(screen.getByTestId('trap-trouble')).toHaveTextContent(
+      /^The second gate must come after the first\.$/
+    );
+    // Nothing was sent, and nothing saved changed.
+    expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
+    expect(inUse(state)).toEqual(FIELD);
+  });
+
+  it('says why only on the row of the trap that was changed', async () => {
+    const start = withField();
+    start.profiles[0].traps.push({ name: 'Home', from: 2, to: 0, distance_mm: 40_000 });
+    const { seams } = director(start);
+    render(TimersPage, { session: makeTestSession(seams).session });
+    await choose(await screen.findByLabelText('From gate of Home'), '0');
+    const home = await waitFor(() => {
+      const item = screen.getByRole('listitem', { name: 'Home' });
+      expect(within(item).getByTestId('trap-trouble')).toHaveTextContent(
+        'Pick two different gates.'
+      );
+      return item;
+    });
+    expect(within(home).getByLabelText('From gate of Home')).toHaveValue('2');
+    expect(screen.getAllByTestId('trap-trouble')).toHaveLength(1);
+    expect(
+      within(screen.getByRole('listitem', { name: 'Straight' })).queryByTestId('trap-trouble')
+    ).toBeNull();
+  });
+
+  it('puts an emptied trap name back, and saves no change', async () => {
+    const { seams } = director(withField());
+    render(TimersPage, { session: makeTestSession(seams).session });
+    const name = await screen.findByLabelText('Name of speed trap 1');
+    expect(name).toHaveValue('Straight');
+    await fireEvent.change(name, { target: { value: '  ' } });
+    await waitFor(() => expect(screen.getByLabelText('Name of speed trap 1')).not.toBe(name));
+    expect(screen.getByLabelText('Name of speed trap 1')).toHaveValue('Straight');
+    expect(seams.updateTimingProfileImpl).not.toHaveBeenCalled();
+  });
+
+  it('stops saying why once the saved timing changes', async () => {
+    const { state, seams } = director(withField());
+    render(TimersPage, { session: makeTestSession(seams).session });
+    await fireEvent.change(await screen.findByLabelText('Metres of Straight'), {
+      target: { value: 'far' }
+    });
+    expect(await screen.findByTestId('trap-trouble')).toHaveTextContent(
+      'Give the distance in metres.'
+    );
+    await fireEvent.change(screen.getByLabelText('Metres of Straight'), {
+      target: { value: '30.5' }
+    });
+    await waitFor(() => expect(inUse(state)?.traps[0].distance_mm).toBe(30_500));
+    await waitFor(() => expect(screen.queryByTestId('trap-trouble')).toBeNull());
+    expect(screen.getByLabelText('Metres of Straight')).toHaveValue('30.5');
+  });
+
+  it('puts a box back to what is saved when the Director refuses the change', async () => {
+    const { state, seams } = director(withField());
+    render(TimersPage, { session: makeTestSession(seams).session });
+    const metres = await screen.findByLabelText('Metres of Straight');
+    state.refuse = 'That profile is in a race.';
+    await fireEvent.change(metres, { target: { value: '30.5' } });
+    expect(await screen.findByTestId('timing-problem')).toHaveTextContent(
+      'That profile is in a race.'
+    );
+    expect(seams.updateTimingProfileImpl).toHaveBeenCalledTimes(1);
+    expect(inUse(state)).toEqual(FIELD);
+    // The refused 30.5 does not stay showing: the rows are drawn again once the save ends.
+    await waitFor(() => expect(screen.getByLabelText('Metres of Straight')).not.toBe(metres));
+    await waitFor(() => expect(screen.getByLabelText('Metres of Straight')).toBeEnabled());
+    expect(screen.getByLabelText('Metres of Straight')).toHaveValue('25');
+    // The card did send it, so the row has no reason of its own to give.
+    expect(screen.queryByTestId('trap-trouble')).toBeNull();
+
+    // The same for a split gate's name.
+    const name = screen.getByLabelText('Name of split gate 1');
+    state.refuse = 'That profile is in a race.';
+    await fireEvent.change(name, { target: { value: 'Hill' } });
+    await waitFor(() => expect(seams.updateTimingProfileImpl).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByLabelText('Name of split gate 1')).not.toBe(name));
+    await waitFor(() => expect(screen.getByLabelText('Name of split gate 1')).toBeEnabled());
+    expect(screen.getByLabelText('Name of split gate 1')).toHaveValue('Far end');
   });
 
   it('removes a trap in two steps', async () => {

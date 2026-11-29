@@ -261,7 +261,15 @@ export function rulesProblem(form: RulesForm): string | undefined {
 export function rulesFrom(form: RulesForm, sources: readonly SeatSource[]): SignupRules {
   // Keep the source's own seat order, whatever order the boxes were ticked in.
   const order = sources.find((source) => source.id === form.source)?.seats.map((seat) => seat.seat);
-  const seats = order ? order.filter((seat) => form.seats.includes(seat)) : form.seats;
+  // A seat the rules already have stays, though the source does not list it right now:
+  // its timer is off, or the event's primary was swapped for one with fewer seats. Saving
+  // some other rule must not quietly take seats away.
+  const seats = order
+    ? [
+        ...order.filter((seat) => form.seats.includes(seat)),
+        ...form.seats.filter((seat) => !order.includes(seat))
+      ]
+    : form.seats;
   const rules: SignupRules = {
     seats: seats.map((seat) => ({ adapter: form.source, seat })),
     open_heats: whole(form.openHeats) ?? DEFAULT_OPEN_HEATS,

@@ -4,6 +4,7 @@
  */
 import type {
   DiscardReason,
+  LapSplitsView,
   LapView,
   LogRef,
   PhaseView,
@@ -18,6 +19,7 @@ import {
   formatSpeed,
   gateName,
   hasSplitsOrTraps,
+  isOver,
   lapTiming,
   latestSpeed,
   latestSplit,
@@ -127,13 +129,15 @@ export interface SeatTiming {
  * of `laps`. `undefined` in a race with no split gate or trap, and when there is nothing yet.
  */
 export function seatTiming(
-  race: Pick<RaceView, 'timing'>,
+  race: Pick<RaceView, 'timing'> & Partial<Pick<RaceView, 'state'>>,
   seat: Pick<RaceSeatView, 'splits'>,
-  laps: readonly LapView[]
+  laps: readonly LapView[],
+  /** The pilot whose card this is, on an open seat they hold. */
+  holder?: PilotId
 ): SeatTiming | undefined {
   if (!hasSplitsOrTraps(race)) return undefined;
   const unit = speedUnitOf(race);
-  const air = splitsInTheAir(seat);
+  const air = lapInTheAir(race, seat, holder);
   const split = latestSplit(race.timing, air);
   const speed = latestSpeed(race.timing, air, unit);
   const done = laps.at(-1);
@@ -146,13 +150,31 @@ export function seatTiming(
   };
 }
 
+/**
+ * The lap being flown now, when it is one to show. A race that is over has no lap in the
+ * air: a gate passed after the last lap is not part of anything. On an open seat a pilot
+ * holds, the lap is theirs only once they have started one; the lap the pilot before them
+ * left in the air is not shown as theirs.
+ */
+export function lapInTheAir(
+  race: Partial<Pick<RaceView, 'state'>>,
+  seat: Pick<RaceSeatView, 'splits'>,
+  holder?: PilotId
+): LapSplitsView | undefined {
+  if (isOver(race)) return undefined;
+  const air = splitsInTheAir(seat);
+  if (air === undefined) return undefined;
+  return holder !== undefined && air.pilot !== holder ? undefined : air;
+}
+
 /** What only a race with more than one timer adds to a seat row. Empty for any other. */
 function timingOfSeat(
   race: RaceView,
   seat: RaceSeatView,
   laps: readonly LapView[],
   names: Names,
-  holeShot: boolean
+  holeShot: boolean,
+  holder?: PilotId
 ): Pick<SeatRow, 'standIns' | 'holeShotStandIn' | 'timing'> {
   const standIns = new Map<LogRef, string>();
   for (const lap of laps) {
@@ -160,7 +182,7 @@ function timingOfSeat(
     if (adapter !== undefined) standIns.set(lap.crossing, names.timer(adapter));
   }
   const first = holeShot && seat.hole_shot ? standInFor(seat, seat.hole_shot.crossing) : undefined;
-  const timing = seatTiming(race, seat, laps);
+  const timing = seatTiming(race, seat, laps, holder);
   return {
     ...(standIns.size > 0 ? { standIns } : {}),
     ...(first === undefined ? {} : { holeShotStandIn: names.timer(first) }),
@@ -193,7 +215,7 @@ export function raceSeatRows(race: RaceView, names: Names): SeatRow[] {
         out: false,
         open: true,
         // The seat's hole shot was before this pilot took it, so it is not theirs to mark.
-        ...timingOfSeat(race, seat, counted, names, false)
+        ...timingOfSeat(race, seat, counted, names, false, stint.pilot)
       };
     }
     const laps = counted;
@@ -398,10 +420,12 @@ export function trapBestRows(race: RaceView, names: Names): TrapBestRow[] {
   const unit = speedUnitOf(race);
   return fastestThroughTraps(race).map((best) => {
     const seat = race.seats[best.seat];
+    // On an open seat, the lap in the air is whoever the Director says it is: the holder,
+    // once they have started a lap of their own.
     const pilot =
       seat.pilot ??
       (best.crossing === undefined
-        ? seat.holder
+        ? seat.splits.find((lap) => lap.crossing === undefined)?.pilot
         : seat.stints.find((stint) => stint.laps.some((lap) => lap.crossing === best.crossing))
             ?.pilot);
     const trap = race.timing?.traps[best.trap];

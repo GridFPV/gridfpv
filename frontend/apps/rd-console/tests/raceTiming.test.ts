@@ -15,6 +15,7 @@ import type {
   RaceSeatView,
   RaceTimingView,
   RaceView,
+  SeatSignal,
   SpeedUnit
 } from '@gridfpv/types';
 import { lapRows, traceMarks } from '../src/lib/marshal.js';
@@ -23,6 +24,7 @@ import {
   allLapRows,
   filterLapRows,
   lapColumns,
+  lapInTheAir,
   raceSeatRows,
   seatTiming,
   trapBestRows
@@ -277,6 +279,86 @@ describe('a seat card’s split and speed line', () => {
   });
 });
 
+describe('the lap in the air', () => {
+  const air = ace().splits[2];
+
+  it('is the seat’s unfinished lap while the race is on', () => {
+    expect(air.crossing).toBeUndefined();
+    expect(lapInTheAir({ state: 'Running' }, ace())).toEqual(air);
+    // A caller that does not say how the race stands gets the lap, as before.
+    expect(lapInTheAir({}, ace())).toEqual(air);
+  });
+
+  it('is nothing once the race is over: stopped, saved or thrown out', () => {
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      expect(lapInTheAir({ state }, ace())).toBeUndefined();
+    }
+  });
+
+  it('is nothing for a seat with only finished laps', () => {
+    expect(lapInTheAir({ state: 'Running' }, bee())).toBeUndefined();
+  });
+
+  it('on an open seat a pilot holds, is theirs only when the Director says so', () => {
+    const left = ace({ pilot: undefined, holder: 'p-3c' });
+    // Left in the air by the pilot before: no pilot on it.
+    expect(lapInTheAir({ state: 'Running' }, left, 'p-3c')).toBeUndefined();
+    const own = ace({
+      pilot: undefined,
+      holder: 'p-3c',
+      splits: [{ ...air, pilot: 'p-3c' }]
+    });
+    expect(lapInTheAir({ state: 'Running' }, own, 'p-3c')).toEqual({ ...air, pilot: 'p-3c' });
+    // Somebody else's lap is not the holder's.
+    expect(lapInTheAir({ state: 'Running' }, own, 'p-2b')).toBeUndefined();
+    // And theirs is gone with the race too.
+    expect(lapInTheAir({ state: 'Saved' }, own, 'p-3c')).toBeUndefined();
+  });
+});
+
+describe('a seat card’s split and speed line once the race is over', () => {
+  const full = {
+    split: { gate: 1, name: 'Far end', micros: 2.5 * S, sectorMicros: 2.5 * S },
+    speed: { trap: 0, name: 'Straight', text: '90.0 km/h', mmPerS: 25_000 },
+    last: [{ trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }]
+  };
+  const lastOnly = { last: [{ trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }] };
+
+  it('keeps the lap in the air while the race is running, and drops it once it is not', () => {
+    const seat = ace();
+    expect(seatTiming(timedRace('Kmh', { state: 'Running' }), seat, seat.laps)).toEqual(full);
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      const line = seatTiming(timedRace('Kmh', { state }), seat, seat.laps);
+      expect(line).toEqual(lastOnly);
+      expect(line).not.toHaveProperty('split');
+      expect(line).not.toHaveProperty('speed');
+    }
+  });
+
+  it('reads the lap in the air when it is not told how the race stands', () => {
+    const seat = ace();
+    expect(seatTiming({ timing: timing() }, seat, seat.laps)).toEqual(full);
+  });
+
+  it('has no line at all for a seat whose only gate was passed after the race', () => {
+    const seat = ace({ laps: [], splits: [lapSplits(undefined, 1, [[1, 2.5]], [[0, 25_000]])] });
+    expect(seatTiming(timedRace('Kmh', { state: 'Running' }), seat, [])).toMatchObject({
+      split: { name: 'Far end' }
+    });
+    expect(seatTiming(timedRace('Kmh', { state: 'Saved' }), seat, [])).toBeUndefined();
+  });
+
+  it('for the pilot holding an open seat, shows the lap in the air only when it is theirs', () => {
+    const on = timedRace();
+    const air = ace().splits[2];
+    const theirs = ace({ splits: [...ace().splits.slice(0, 2), { ...air, pilot: 'p-3c' }] });
+    expect(seatTiming(on, theirs, theirs.laps, 'p-3c')).toEqual(full);
+    expect(seatTiming(on, theirs, theirs.laps, 'p-2b')).toEqual(lastOnly);
+    // No pilot on the lap: the pilot before them left it in the air.
+    expect(seatTiming(on, ace(), ace().laps, 'p-3c')).toEqual(lastOnly);
+  });
+});
+
 describe('a seat row of the Run page', () => {
   it('adds nothing for a race on one timer', () => {
     for (const row of raceSeatRows(plainRace(), names)) {
@@ -316,9 +398,60 @@ describe('a seat row of the Run page', () => {
     expect(row.who).toBe('Cat');
     expect(row).not.toHaveProperty('holeShotStandIn');
     expect([...(row.standIns ?? [])]).toEqual([[12, 'Backup']]);
-    // The last lap of the stint is crossing 12: its speed, and the lap in the air.
+    // The last lap of the stint is crossing 12: its speed.
     expect(row.timing?.last.map((cell) => cell.text)).toEqual(['54.0 km/h']);
+    // The lap in the air names no pilot: the pilot before Cat left it there. Not Cat's.
+    expect(row.timing).not.toHaveProperty('split');
+    expect(row.timing).not.toHaveProperty('speed');
+  });
+
+  it('on an open seat a pilot has taken, shows the lap in the air once it is their own', () => {
+    const stints = [
+      { pilot: 'p-3c', open: true, laps: [flownLap(12, 11, 19)], best_lap_micros: 8 * S }
+    ];
+    const air = ace().splits[2];
+    const held = (pilot: string | undefined) =>
+      raceSeatRows(
+        timedRace('Kmh', {
+          seats: [
+            ace({
+              pilot: undefined,
+              holder: 'p-3c',
+              stints,
+              splits: [...ace().splits.slice(0, 2), { ...air, ...(pilot ? { pilot } : {}) }]
+            })
+          ]
+        }),
+        names
+      )[0];
+    expect(held('p-3c').who).toBe('Cat');
+    expect(held('p-3c').timing).toEqual({
+      split: { gate: 1, name: 'Far end', micros: 2.5 * S, sectorMicros: 2.5 * S },
+      speed: { trap: 0, name: 'Straight', text: '90.0 km/h', mmPerS: 25_000 },
+      last: [{ trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }]
+    });
+    // A lap the Director gives to somebody else is not on Cat's card.
+    expect(held('p-2b').timing).toEqual({
+      last: [{ trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }]
+    });
+    expect(held(undefined).timing).toEqual(held('p-2b').timing);
+  });
+
+  it('on an open seat nobody holds, shows the lap in the air as the seat’s', () => {
+    const [row] = raceSeatRows(timedRace('Kmh', { seats: [ace({ pilot: undefined })] }), names);
+    expect(row.open).toBe(true);
+    expect(row.timing?.split?.name).toBe('Far end');
     expect(row.timing?.speed?.text).toBe('90.0 km/h');
+  });
+
+  it('shows no lap in the air on any card once the race is saved', () => {
+    const [first, second] = raceSeatRows(timedRace('Kmh', { state: 'Saved' }), names);
+    expect(first.timing).toEqual({
+      last: [{ trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }]
+    });
+    expect(second.timing).toEqual({
+      last: [{ trap: 0, name: 'Straight', text: '79.2 km/h', mmPerS: 22_000 }]
+    });
   });
 
   it('names a timer that is no longer in the directory as unknown, never by its id', () => {
@@ -446,19 +579,46 @@ describe('the fastest through each trap, in words', () => {
     expect(rows[0]).toMatchObject({ name: 'Straight', speed: '108 km/h', who: 'Seat 2' });
   });
 
-  it('on an open seat, gives a lap to the pilot whose stint it was, and the lap in the air to the holder', () => {
+  it('gives a trap to a finished lap once the race is over, whatever the lap in the air did', () => {
+    const line = (state: RaceView['state']) =>
+      trapBestRows(timedRace('Kmh', { state }), names).map(
+        (row) => `${row.name} ${row.speed} ${row.who}`
+      );
+    expect(line('Running')).toEqual(['Straight 90.0 km/h Ace', 'Home 54.0 km/h Ace']);
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      expect(line(state)).toEqual(['Straight 79.2 km/h Bee', 'Home 54.0 km/h Ace']);
+    }
+  });
+
+  it('on an open seat, gives a lap to the pilot whose stint it was, and the lap in the air to whoever the Director says', () => {
     const stinted = bee({
       pilot: undefined,
       stints: [{ pilot: 'p-3c', open: false, laps: [flownLap(21, 2, 11)], best_lap_micros: 9 * S }],
       splits: [lapSplits(21, 2, [], [[0, 30_000]])]
     });
     expect(trapBestRows(timedRace('Kmh', { seats: [ace(), stinted] }), names)[0].who).toBe('Cat');
+    // The lap in the air is the pilot's the Director names on it: the holder, once they
+    // have started a lap of their own.
+    const air = lapSplits(undefined, 11, [], [[0, 30_000]]);
     const held = bee({
       pilot: undefined,
       holder: 'p-3c',
-      splits: [lapSplits(undefined, 11, [], [[0, 30_000]])]
+      splits: [{ ...air, pilot: 'p-3c' }]
     });
-    expect(trapBestRows(timedRace('Kmh', { seats: [ace(), held] }), names)[0].who).toBe('Cat');
+    expect(trapBestRows(timedRace('Kmh', { seats: [ace(), held] }), names)[0]).toMatchObject({
+      speed: '108 km/h',
+      who: 'Cat'
+    });
+    // With no pilot on it, it was left in the air by the pilot before: it is the seat's,
+    // not the holder's.
+    const left = bee({ pilot: undefined, holder: 'p-3c', splits: [air] });
+    expect(trapBestRows(timedRace('Kmh', { seats: [ace(), left] }), names)[0]).toMatchObject({
+      speed: '108 km/h',
+      who: 'Seat 2'
+    });
+    // The pilot on the lap wins over the holder, should the two ever differ.
+    const other = bee({ pilot: undefined, holder: 'p-3c', splits: [{ ...air, pilot: 'p-1a' }] });
+    expect(trapBestRows(timedRace('Kmh', { seats: [ace(), other] }), names)[0].who).toBe('Ace');
     // A lap on an open seat that is in nobody's stint is the seat's.
     const loose = bee({
       pilot: undefined,
@@ -731,6 +891,27 @@ describe('RunAllLaps in a race on more than one timer', () => {
     expect(splits(rows[2])).toEqual([null, null]);
   });
 
+  it('gives a split heard before the gate before it its time and no sector tooltip', async () => {
+    // Lap 1: Tree heard at 2 s, then Far end at 3 s. Out of course order.
+    const stray = ace({
+      splits: [
+        lapSplits(11, 1, [
+          [1, 3],
+          [2, 2]
+        ])
+      ]
+    });
+    const table = await openTable(timedRace('Kmh', { seats: [stray] }));
+    const cells = [
+      ...within(table).getAllByRole('row')[1].querySelectorAll('td[data-col="split"]')
+    ];
+    expect(cells.map((cell) => [words(cell), cell.getAttribute('title')])).toEqual([
+      ['3.000', 'Sector 3.000'],
+      ['2.000', null]
+    ]);
+    expect(table).not.toHaveTextContent('-1.000');
+  });
+
   it('shows miles an hour when the race asks for them', async () => {
     const table = await openTable(timedRace('Mph'));
     expect(body(table)).toEqual([
@@ -963,6 +1144,67 @@ describe('MarshalSeat in a race on more than one timer', () => {
     expectNoRawIds();
   });
 
+  it('looked at through an alternate, still names the seat’s own timer and keeps its lap times', () => {
+    const on = saved();
+    const through = (signals: { signal?: SeatSignal; ownSignal?: SeatSignal }) => {
+      cleanup();
+      render(MarshalSeat, {
+        race: on,
+        seat: on.seats[0],
+        index: 0,
+        names,
+        signalState: 'ready',
+        heardBy: BACKUP,
+        editable: true,
+        busy: false,
+        act: vi.fn(async () => true),
+        ...signals
+      });
+      const item = screen.getByRole('listitem', { name: 'Seat 1, Ace' });
+      const rows = within(within(item).getByRole('table', { name: 'Laps for Ace' }))
+        .getAllByRole('row')
+        .slice(1);
+      return { item, rows: rows.map(cells) };
+    };
+    // The race started at 0.5 s on Main's clock. Backup's signal says 0.75 s.
+    const own: SeatSignal = {
+      adapter: MAIN,
+      seat: '0',
+      start_at: 0.5 * S,
+      chunks: [],
+      thresholds: []
+    };
+    const alternate: SeatSignal = {
+      adapter: BACKUP,
+      seat: '0',
+      stands_for: '0',
+      start_at: 0.75 * S,
+      chunks: [],
+      thresholds: []
+    };
+    const fromOwnStart = [
+      'Hole shot from Backup | Starts lap 1 | 0.500 s',
+      'Lap 1 | 10.000 | 10.500 s',
+      'Lap 2 from Backup | 8.000 Best | 18.500 s'
+    ];
+    const both = through({ signal: alternate, ownSignal: own });
+    expect(both.rows).toEqual(fromOwnStart);
+    // The header is the seat's own timer; Backup is named only as whose signal is shown.
+    expect(both.item).toHaveTextContent('Seat 1 · Main');
+    expect(both.item).not.toHaveTextContent('Seat 1 · Backup');
+    expect(within(both.item).getByLabelText('Seconds into the race, for Ace')).toBeVisible();
+
+    // The alternate logged no signal for the seat: the times are still from Main's start.
+    const none = through({ ownSignal: own });
+    expect(none.rows).toEqual(fromOwnStart);
+    expect(none.item).toHaveTextContent('Seat 1 · Main');
+    expect(within(none.item).getByTestId('no-signal')).toHaveTextContent(
+      /^Backup logged no signal for this seat, so there is no trace\.$/
+    );
+    expect(within(none.item).getByLabelText('Seconds into the race, for Ace')).toBeVisible();
+    expectNoRawIds();
+  });
+
   it('looked at through an alternate that counted nothing, says only how many it heard', () => {
     const on = saved();
     render(MarshalSeat, {
@@ -1088,10 +1330,28 @@ describe('the Run page with a race on more than one timer', () => {
     const phases = [heat(HEAT, 'Qualifying Heat 1', ['p-1a', 'p-2b'], { complete: true })];
     await open(eventView({ phases, races: [done] }));
     await waitFor(() => expect(traps()).not.toBeNull());
+    // Ace's 90.0 km/h was on the lap in the air when the race stopped: Bee has Straight.
     expect(within(traps()!).getAllByRole('listitem').map(words)).toEqual([
-      'Straight 90.0 km/h Ace',
+      'Straight 79.2 km/h Bee',
       'Home 54.0 km/h Ace'
     ]);
+    expect(document.body).not.toHaveTextContent('90.0 km/h');
+    // The seat cards show the last lap only: no split or speed from after the race.
+    const aceCard = screen.getByRole('listitem', { name: 'Seat 1, Ace' });
+    expect(words(aceCard.querySelector('[data-stat="timing"]'))).toBe('Last 54.0 km/h');
+  });
+
+  it('drops the lap in the air from the cards and the trap line when the race stops', async () => {
+    const stopped = timedRace('Kmh', { state: 'Stopped', stopped_at: 30 * S });
+    await open(viewOf(stopped));
+    await waitFor(() => expect(traps()).not.toBeNull());
+    expect(within(traps()!).getAllByRole('listitem').map(words)).toEqual([
+      'Straight 79.2 km/h Bee',
+      'Home 54.0 km/h Ace'
+    ]);
+    const aceCard = screen.getByRole('listitem', { name: 'Seat 1, Ace' });
+    expect(words(aceCard.querySelector('[data-stat="timing"]'))).toBe('Last 54.0 km/h');
+    expect(document.body).not.toHaveTextContent('Far end 2.500');
   });
 });
 

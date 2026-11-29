@@ -36,12 +36,37 @@
 
   const gates = $derived(gateOptions(profile));
 
+  /**
+   * Counts up whenever a change is not saved: one this card would not send, or one the
+   * Director refused. The rows are drawn again, so a box never keeps showing a pick or a
+   * number that was not taken.
+   */
+  let redraws = $state(0);
+  /** Why the last change to a trap was not sent, and which trap. */
+  let ignored = $state<{ index: number; why: string } | undefined>(undefined);
+  // While a save is under way the boxes are disabled; when it ends they are drawn again,
+  // so a refused change (the parent shows why) does not stay in its box.
+  let wasBusy = false;
+  $effect(() => {
+    if (wasBusy && !busy) redraws += 1;
+    wasBusy = busy;
+  });
+  // What is saved changed: whatever was said about the old rows is out of date.
+  $effect(() => {
+    void profile;
+    ignored = undefined;
+  });
+
   const names = (ids: readonly AdapterId[]): string =>
     ids.map((id) => timerName(timers, id)).join(', ');
 
   // ── Split gates ────────────────────────────────────────────────────────────
   function renameSplit(index: number, name: string) {
-    if (!name.trim() || name.trim() === profile.splits[index].name) return;
+    if (!name.trim() || name.trim() === profile.splits[index].name) {
+      redraws += 1;
+      ignored = undefined;
+      return;
+    }
     const splits = profile.splits.map((gate, at) =>
       at === index ? { ...gate, name: name.trim() } : gate
     );
@@ -80,7 +105,13 @@
 
   function changeTrap(index: number, change: Partial<SpeedTrap>) {
     const next = { ...profile.traps[index], ...change };
-    if (trapTrouble(profile, next) !== undefined) return;
+    const trouble = trapTrouble(profile, next);
+    if (trouble !== undefined) {
+      // Not sent. Say why on the row, and put the box back to what is saved.
+      redraws += 1;
+      ignored = { index, why: trouble };
+      return;
+    }
     onsave({
       ...profile,
       traps: profile.traps.map((trap, at) => (at === index ? next : trap))
@@ -98,7 +129,7 @@
   <section aria-label="Split gates">
     <h3>Split gates</h3>
     <ol class="rows">
-      {#each profile.splits as gate, index (gate.name)}
+      {#each profile.splits as gate, index (`${redraws}/${gate.name}`)}
         <li class="line" aria-label={gate.name}>
           <span class="order">{index + 1}</span>
           <div class="grow">
@@ -132,7 +163,7 @@
   <section aria-label="Speed traps">
     <h3 title="The average speed between two gates a known distance apart.">Speed traps</h3>
     <ul class="rows">
-      {#each profile.traps as trap, index (index)}
+      {#each profile.traps as trap, index (`${redraws}/${index}`)}
         <li class="line" aria-label={trap.name}>
           <div class="grow">
             <Input
@@ -140,8 +171,13 @@
               aria-label="Name of speed trap {index + 1}"
               disabled={busy}
               autocomplete="off"
-              onchange={(e: Event) =>
-                valueOf(e).trim() && changeTrap(index, { name: valueOf(e).trim() })}
+              onchange={(e: Event) => {
+                if (valueOf(e).trim()) changeTrap(index, { name: valueOf(e).trim() });
+                else {
+                  redraws += 1;
+                  ignored = undefined;
+                }
+              }}
             />
           </div>
           <div class="gate">
@@ -179,6 +215,10 @@
               onchange={(e: Event) => {
                 const mm = parseMetres(valueOf(e));
                 if (mm !== undefined) changeTrap(index, { distance_mm: mm });
+                else {
+                  redraws += 1;
+                  ignored = { index, why: 'Give the distance in metres.' };
+                }
               }}
             />
           </div>
@@ -189,6 +229,9 @@
             title="Remove {trap.name}"
             onconfirm={() => removeTrap(index)}>Remove</ConfirmButton
           >
+          {#if ignored?.index === index}
+            <span class="why" role="status" data-testid="trap-trouble">{ignored.why}</span>
+          {/if}
         </li>
       {/each}
       {#if draft}
@@ -241,6 +284,11 @@
 {/if}
 
 <style>
+  .why {
+    flex: 1 0 100%;
+    color: var(--gf-text-muted);
+    font-size: var(--gf-font-size-sm);
+  }
   section {
     display: flex;
     flex-direction: column;

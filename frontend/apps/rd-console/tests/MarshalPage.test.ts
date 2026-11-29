@@ -1583,6 +1583,75 @@ describe('MarshalPage: which timer to look at', () => {
     noTimerIds();
   });
 
+  it('still names the seat’s own timer in the seat’s header when looking through an alternate', async () => {
+    const two = flown(1, [BACKUP, SPARE]);
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    expect(ace()).toHaveTextContent('Seat 1 · Gate');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await within(ace()).findByTestId('heard-by');
+    // The seat is still Gate's seat: Backup is only whose signal the trace shows.
+    expect(ace()).toHaveTextContent('Seat 1 · Gate');
+    expect(ace()).not.toHaveTextContent('Seat 1 · Backup');
+    await pickSeat('Bee');
+    const bee = screen.getByRole('listitem', { name: 'Seat 2, Bee' });
+    expect(bee).toHaveTextContent('Seat 2 · Gate');
+    expect(bee).not.toHaveTextContent('Seat 2 · Backup');
+    noTimerIds();
+  });
+
+  it('keeps every lap’s time when looking through an alternate whose signal starts elsewhere', async () => {
+    const two = flown(1, [BACKUP]);
+    // Backup's signal for the seat says the race started a quarter second later than Gate's.
+    two.signal.seats[0] = { ...two.signal.seats[0], start_at: START + 0.25 * S };
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    const rows = () =>
+      within(within(ace()).getByRole('table', { name: 'Laps for Ace' }))
+        .getAllByRole('row')
+        .slice(1)
+        .map(cells);
+    const onGate = rows();
+    expect(onGate).toEqual([
+      expect.stringMatching(/^Hole shot from Backup Starts lap 1 1\.000 s/),
+      expect.stringMatching(/^Lap 1 8\.000 9\.000 s/),
+      expect.stringMatching(/^Lap 2 1\.500 Best 10\.500 s/),
+      expect.stringMatching(/^Lap 3 7\.500 18\.000 s/)
+    ]);
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await within(ace()).findByRole('img');
+    // Counted from the race's start on Gate still: not 0.750 s, 8.750 s and so on.
+    expect(rows()).toEqual(onGate);
+    expect(within(ace()).getByLabelText('Seconds into the race, for Ace')).toBeVisible();
+  });
+
+  it('keeps the times counted from the race’s start when the alternate logged nothing for the seat', async () => {
+    const two = flown(1, [BACKUP]);
+    await openOn([two], two.race.race);
+    await pickSeat('Bee');
+    const bee = () => screen.getByRole('listitem', { name: 'Seat 2, Bee' });
+    await within(bee()).findByRole('img');
+    const rows = () =>
+      within(within(bee()).getByRole('table', { name: 'Laps for Bee' }))
+        .getAllByRole('row')
+        .slice(1)
+        .map(cells);
+    const onGate = rows();
+    expect(onGate).toEqual([
+      expect.stringMatching(/^Hole shot Starts lap 1 2\.000 s/),
+      expect.stringMatching(/^Lap 1 9\.000 Best 11\.000 s/)
+    ]);
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    expect(within(bee()).getByTestId('no-signal')).toHaveTextContent(
+      'Backup logged no signal for this seat, so there is no trace.'
+    );
+    // With no signal from Backup the times are still from the race's start on Gate, not
+    // from the seat's first crossing (which would make the hole shot 0.000 s).
+    expect(rows()).toEqual(onGate);
+    expect(within(bee()).getByLabelText('Seconds into the race, for Bee')).toBeVisible();
+    expect(within(bee()).queryByLabelText('Seconds after the first crossing, for Bee')).toBeNull();
+  });
+
   it('going back to the primary shows the seat’s own signal again', async () => {
     const two = flown(1, [BACKUP]);
     await openOn([two], two.race.race);

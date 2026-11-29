@@ -12,12 +12,15 @@
     parts,
     timer,
     disabled = false,
+    why = undefined,
     onchoose
   }: {
     /** The timing the part is in, or `undefined` while there is none yet. */
     parts: TimingParts | undefined;
     timer: TimerView;
     disabled?: boolean;
+    /** Said in place of the usual tooltip, when the picker is disabled for a reason. */
+    why?: string | undefined;
     /** A part was picked: "none", "primary", "alternate", "split:0", "split:new". */
     onchoose: (value: string) => void;
   } = $props();
@@ -27,7 +30,8 @@
 
 <div
   class="part"
-  title="Primary: the start/finish. Alternate: backs the primary up at the same gate. Split: another gate on the course."
+  title={why ??
+    'Primary: the start/finish. Alternate: backs the primary up at the same gate. Split: another gate on the course.'}
 >
   <Select
     value={part}

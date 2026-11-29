@@ -156,13 +156,60 @@ describe('RaceLaps in a race with split gates and speed traps', () => {
     expect(column('Ace').querySelector('ol')).not.toHaveTextContent('90.0');
   });
 
+  it('shows nothing of the lap in the air for a race that is over: no top speed, no fastest', () => {
+    for (const state of ['Stopped', 'Saved', 'Discarded'] as const) {
+      const { dialog } = open(timedRace('Kmh', { state }));
+      expect(dialog).not.toHaveTextContent('90.0');
+      expect(dialog).not.toHaveTextContent('2.500');
+      expect(totalsOf('Ace').slice(2)).toEqual([
+        ['Straight', '72.0 km/h'],
+        ['Home', '54.0 km/h']
+      ]);
+      cleanup();
+    }
+  });
+
+  it('counts the lap in the air toward a top speed and the fastest while the race is on', () => {
+    open(timedRace('Kmh', { state: 'Running' }));
+    expect(totalsOf('Ace').slice(2)).toEqual([
+      ['Straight', '90.0 km/h'],
+      ['Home', '54.0 km/h']
+    ]);
+    expect(within(traps()!).getAllByRole('listitem').map(words)).toEqual([
+      'Straight 90.0 km/h Ace',
+      'Home 54.0 km/h Ace'
+    ]);
+    // Still no lap of the list holds it.
+    expect(column('Ace').querySelector('ol')).not.toHaveTextContent('90.0');
+  });
+
+  it('gives a split heard before the gate before it no sector tooltip', () => {
+    // Lap 1: Tree heard at 2 s, then Far end at 3 s. Out of course order.
+    const stray = ace({
+      splits: [
+        lapSplits(11, 1, [
+          [1, 3],
+          [2, 2]
+        ])
+      ]
+    });
+    open(timedRace('Kmh', { seats: [stray, bee()] }));
+    const splits = [...column('Ace').querySelectorAll('[data-timing="split"]')];
+    expect(splits.map((split) => [words(split), split.getAttribute('title')])).toEqual([
+      ['Far end 3.000', 'Sector 3.000'],
+      ['Tree 2.000', null]
+    ]);
+    expect(splits[1]).not.toHaveAttribute('title');
+    expect(column('Ace')).not.toHaveTextContent('-');
+  });
+
   it('gives each pilot a row for their top speed through each trap they flew', () => {
     open(timedRace());
     expect(totalsOf('Ace')).toEqual([
       ['Best lap', '8.000'],
       ['Total', '18.000'],
-      // The lap in the air counts toward a top speed.
-      ['Straight', '90.0 km/h'],
+      // The 90.0 km/h of the lap left in the air does not count: the race is over.
+      ['Straight', '72.0 km/h'],
       ['Home', '54.0 km/h']
     ]);
     // Bee never flew through Home, and nobody flew through Back.
@@ -173,7 +220,7 @@ describe('RaceLaps in a race with split gates and speed traps', () => {
     ]);
     expect(
       [...column('Ace').querySelectorAll('[data-top-speed]')].map((cell) => words(cell))
-    ).toEqual(['90.0 km/h', '54.0 km/h']);
+    ).toEqual(['72.0 km/h', '54.0 km/h']);
     expect(column('Bee').querySelectorAll('[data-top-speed]')).toHaveLength(1);
     expect(
       [...column('Ace').querySelectorAll('dt[title]')].map((term) => term.getAttribute('title'))
@@ -187,7 +234,7 @@ describe('RaceLaps in a race with split gates and speed traps', () => {
       ['Best lap', '8.000'],
       ['Best 2 in a row', '18.000'],
       ['Total', '18.000'],
-      ['Straight', '90.0 km/h'],
+      ['Straight', '72.0 km/h'],
       ['Home', '54.0 km/h']
     ]);
     const laps = [...column('Ace').querySelectorAll('ol > li')];
@@ -198,7 +245,7 @@ describe('RaceLaps in a race with split gates and speed traps', () => {
   it('names the fastest through each trap at the top of the box, above the pilots', () => {
     const { dialog } = open(timedRace());
     const lines = within(traps()!).getAllByRole('listitem');
-    expect(lines.map(words)).toEqual(['Straight 90.0 km/h Ace', 'Home 54.0 km/h Ace']);
+    expect(lines.map(words)).toEqual(['Straight 79.2 km/h Bee', 'Home 54.0 km/h Ace']);
     expect(lines.map((line) => line.getAttribute('title'))).toEqual([
       'Start/finish to Far end, 25 m',
       'Tree to Start/finish, 40 m'
@@ -247,7 +294,7 @@ describe('RaceLaps in a race with split gates and speed traps', () => {
   it('shows miles an hour everywhere when the race asks for them', () => {
     const { dialog } = open(timedRace('Mph'));
     expect(within(traps()!).getAllByRole('listitem').map(words)).toEqual([
-      'Straight 55.9 mph Ace',
+      'Straight 49.2 mph Bee',
       'Home 33.6 mph Ace'
     ]);
     expect(lapsOf('Ace')).toEqual([
@@ -256,7 +303,7 @@ describe('RaceLaps in a race with split gates and speed traps', () => {
       '2 8.000 Tree 6.500 Home 33.6 mph'
     ]);
     expect(totalsOf('Ace').slice(2)).toEqual([
-      ['Straight', '55.9 mph'],
+      ['Straight', '44.7 mph'],
       ['Home', '33.6 mph']
     ]);
     expect(totalsOf('Bee').slice(2)).toEqual([['Straight', '49.2 mph']]);
@@ -296,7 +343,7 @@ describe('RaceLaps in a race with split gates and speed traps', () => {
     expect(column('Bee')).toHaveTextContent('1st');
     expect(lapsOf('Bee')).toEqual(['Start 2.000', '1 9.000 Straight 79.2 km/h']);
     expect(totalsOf('Ace').slice(2)).toEqual([
-      ['Straight', '90.0 km/h'],
+      ['Straight', '72.0 km/h'],
       ['Home', '54.0 km/h']
     ]);
   });

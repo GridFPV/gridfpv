@@ -119,8 +119,9 @@
                 <td
                   class="num time"
                   data-col="split"
-                  title={cell ? `Sector ${formatMicros(cell.sectorMicros)}` : undefined}
-                  >{formatMicros(cell?.micros)}</td
+                  title={cell?.sectorMicros === undefined
+                    ? undefined
+                    : `Sector ${formatMicros(cell.sectorMicros)}`}>{formatMicros(cell?.micros)}</td
                 >
               {/each}
               {#each columns.traps as column (column.trap)}

@@ -513,16 +513,50 @@ describe('one race in full, with split gates and speed traps', () => {
     expect(row.lapList[2]).toMatchObject({ splits: [], speeds: [] });
   });
 
-  it('gives each pilot their top speed through each trap, the lap in the air included', () => {
+  it('gives each pilot their top speed through each trap, on a finished lap', () => {
     const [aceRow, beeRow] = raceDetail(timed(), names);
+    // Ace's 90.0 km/h is on the lap left in the air when the race stopped: it does not count.
     expect(aceRow.topSpeeds).toEqual([
-      { trap: 0, name: 'Straight', text: '90.0 km/h', mmPerS: 25_000 },
+      { trap: 0, name: 'Straight', text: '72.0 km/h', mmPerS: 20_000 },
       { trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }
     ]);
     // Bee never flew through Home. Nobody flew through Back.
     expect(beeRow.topSpeeds).toEqual([
       { trap: 0, name: 'Straight', text: '79.2 km/h', mmPerS: 22_000 }
     ]);
+  });
+
+  it('counts the lap in the air only while the race is on', () => {
+    const straight = (state: 'Staging' | 'Running' | 'Stopped' | 'Saved' | 'Discarded') =>
+      raceDetail(timed({ state }), names)[0].topSpeeds[0];
+    expect(straight('Running')).toEqual({
+      trap: 0,
+      name: 'Straight',
+      text: '90.0 km/h',
+      mmPerS: 25_000
+    });
+    expect(straight('Staging').text).toBe('90.0 km/h');
+    for (const over of ['Stopped', 'Saved', 'Discarded'] as const) {
+      expect(straight(over)).toEqual({
+        trap: 0,
+        name: 'Straight',
+        text: '72.0 km/h',
+        mmPerS: 20_000
+      });
+    }
+  });
+
+  it('gives a pilot no top speed through a trap flown only after the last lap of a race that is over', () => {
+    // Bee's only pass through Home is on the way back to land.
+    const landing = bee({
+      splits: [...bee().splits, lapSplits(undefined, 11, [[2, 4]], [[2, 9_000]])]
+    });
+    const texts = (state: 'Running' | 'Saved') =>
+      raceDetail(timed({ state, seats: [ace(), landing] }), names)[1].topSpeeds.map(
+        (cell) => cell.text
+      );
+    expect(texts('Running')).toEqual(['79.2 km/h', '32.4 km/h']);
+    expect(texts('Saved')).toEqual(['79.2 km/h']);
   });
 
   it('keeps the finishing order, each pilot’s splits and speeds going with them', () => {
@@ -533,7 +567,7 @@ describe('one race in full, with split gates and speed traps', () => {
     ]);
     expect(rows.map((row) => row.topSpeeds.map((cell) => cell.text))).toEqual([
       ['79.2 km/h'],
-      ['90.0 km/h', '54.0 km/h']
+      ['72.0 km/h', '54.0 km/h']
     ]);
     expect(lapsOf(rows[0])).toEqual([
       ['HS', ''],
@@ -544,7 +578,7 @@ describe('one race in full, with split gates and speed traps', () => {
 
   it('shows speeds in the race’s own unit, and marks the best lap and run as before', () => {
     const [row] = raceDetail(timed({ timing: timing('Mph') }), names, 2);
-    expect(row.topSpeeds.map((cell) => cell.text)).toEqual(['55.9 mph', '33.6 mph']);
+    expect(row.topSpeeds.map((cell) => cell.text)).toEqual(['44.7 mph', '33.6 mph']);
     expect(row.lapList[1].speeds.map((cell) => cell.text)).toEqual(['44.7 mph', '22.4 mph']);
     expect(row.lapList.map((lap) => [lap.label, lap.micros, lap.inBestRun, lap.best])).toEqual([
       ['HS', 1 * S, false, false],

@@ -83,8 +83,9 @@ describe('TrapBests', () => {
     });
     expect(trapBestRows(visitors, names)).toEqual(trapBestRows(full, names));
     render(TrapBests, { rows: trapBestRows(visitors, names) });
+    // Ace's 90.0 km/h was on the lap in the air when the race stopped, so Bee has Straight.
     expect(within(list()!).getAllByRole('listitem').map(words)).toEqual([
-      'Straight 90.0 km/h Ace',
+      'Straight 79.2 km/h Bee',
       'Home 54.0 km/h Ace'
     ]);
     expectNoRaw([...TIMED_RAW, 'quali-x9z1', '#1']);

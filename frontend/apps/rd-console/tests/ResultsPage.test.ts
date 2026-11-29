@@ -477,13 +477,13 @@ describe('ResultsPage: an opened race with split gates and speed traps', () => {
     const { table } = await openRace(timedRace());
     expect(rowsOf(table)).toEqual([
       'Place | Pilot | Laps | Best lap | Total | Straight | Back | Home | Every lap',
-      // Ace's top speed through Straight is on the lap that was in the air.
-      '1 | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000',
+      // Ace's 90.0 km/h was on the lap left in the air: a race that is over does not count it.
+      '1 | Ace | 2 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000',
       '2 | Bee | 1 | 9.000 | 9.000 | 79.2 km/h | – | – | HS 2.000L1 9.000'
     ]);
     const ace1 = within(table).getByRole('row', { name: /Ace/ });
     expect([...ace1.querySelectorAll('[data-top-speed]')].map(words)).toEqual([
-      '90.0 km/h',
+      '72.0 km/h',
       '–',
       '54.0 km/h'
     ]);
@@ -544,7 +544,7 @@ describe('ResultsPage: an opened race with split gates and speed traps', () => {
       'Place | Pilot | Laps | Best 2 in a row | Best lap | Total | Straight | Back | Home | Every lap'
     );
     expect(rowsOf(table)[1]).toBe(
-      '1 | Ace | 2 | 18.000 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
+      '1 | Ace | 2 | 18.000 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
     );
     expect(chips('Ace')).toEqual([
       ['HS 1.000', null],
@@ -583,7 +583,7 @@ describe('ResultsPage: an opened race with split gates and speed traps', () => {
   it('names the fastest through each trap above the table', async () => {
     const { section, table } = await openRace(timedRace());
     const lines = within(traps()!).getAllByRole('listitem');
-    expect(lines.map(words)).toEqual(['Straight 90.0 km/h Ace', 'Home 54.0 km/h Ace']);
+    expect(lines.map(words)).toEqual(['Straight 79.2 km/h Bee', 'Home 54.0 km/h Ace']);
     expect(lines.map((line) => line.getAttribute('title'))).toEqual([
       'Start/finish to Far end, 25 m',
       'Tree to Start/finish, 40 m'
@@ -633,11 +633,11 @@ describe('ResultsPage: an opened race with split gates and speed traps', () => {
   it('shows miles an hour everywhere when the race asks for them', async () => {
     const { section, table } = await openRace(timedRace({ timing: timing('Mph') }));
     expect(rowsOf(table).slice(1)).toEqual([
-      '1 | Ace | 2 | 8.000 | 18.000 | 55.9 mph | – | 33.6 mph | HS 1.000L1 10.000L2 8.000',
+      '1 | Ace | 2 | 8.000 | 18.000 | 44.7 mph | – | 33.6 mph | HS 1.000L1 10.000L2 8.000',
       '2 | Bee | 1 | 9.000 | 9.000 | 49.2 mph | – | – | HS 2.000L1 9.000'
     ]);
     expect(within(traps()!).getAllByRole('listitem').map(words)).toEqual([
-      'Straight 55.9 mph Ace',
+      'Straight 49.2 mph Bee',
       'Home 33.6 mph Ace'
     ]);
     expect(chips('Ace')[1][1]).toBe(
@@ -653,7 +653,7 @@ describe('ResultsPage: an opened race with split gates and speed traps', () => {
     );
     expect(rowsOf(table).slice(1)).toEqual([
       '1 | Bee | 1 | 9.000 | 9.000 | 79.2 km/h | – | – | HS 2.000L1 9.000',
-      '2 | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
+      '2 | Ace | 2 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
     ]);
     expect(chips('Bee')[1]).toEqual(['L1 9.000', 'Best lap · Straight 79.2 km/h']);
   });
@@ -663,7 +663,7 @@ describe('ResultsPage: an opened race with split gates and speed traps', () => {
       timedRace({ timing: visitorTiming(), seats: [forVisitor(ace()), forVisitor(bee())] })
     );
     expect(rowsOf(table)[1]).toBe(
-      '1 | Ace | 2 | 8.000 | 18.000 | 90.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
+      '1 | Ace | 2 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h | HS 1.000L1 10.000L2 8.000'
     );
     expect(chips('Ace')[2]).toEqual(['L2 8.000', 'Best lap · Tree 6.500 · Home 54.0 km/h']);
     expect(traps()).not.toBeNull();

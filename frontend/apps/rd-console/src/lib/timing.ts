@@ -331,9 +331,10 @@ export interface SplitCell {
   micros: number;
   /**
    * From the gate before this one that heard the pilot (or the start of the lap) to this
-   * one, in microseconds: the sector time.
+   * one, in microseconds: the sector time. Left out when this gate was heard before that
+   * one, which is out of course order: there is no sector to speak of.
    */
-  sectorMicros: number;
+  sectorMicros?: number;
 }
 
 /** A lap's splits in course order, each with its sector time. */
@@ -345,13 +346,16 @@ export function splitCells(
   return [...(lap?.splits ?? [])]
     .sort((a, b) => a.gate - b.gate)
     .map((split) => {
-      const cell = {
+      // A gate heard out of course order (a false pass at a later gate) has no sector
+      // time that means anything.
+      const sector = split.micros - before;
+      const cell: SplitCell = {
         gate: split.gate,
         name: gateName(timing, split.gate),
         micros: split.micros,
-        sectorMicros: split.micros - before
+        ...(sector > 0 ? { sectorMicros: sector } : {})
       };
-      before = split.micros;
+      before = Math.max(before, split.micros);
       return cell;
     });
 }
@@ -450,13 +454,15 @@ export interface TrapBest {
  * The fastest pass through each trap of a race, in the order the traps were set up. A trap
  * nobody has been through yet is left out. Laps of an open seat count: a speed is a speed.
  */
-export function fastestThroughTraps(race: Pick<RaceView, 'timing' | 'seats'>): TrapBest[] {
+export function fastestThroughTraps(
+  race: Pick<RaceView, 'timing' | 'seats'> & Partial<Pick<RaceView, 'state'>>
+): TrapBest[] {
   const traps = race.timing?.traps ?? [];
   // A race that names no trap has no speed to show, whatever its seats carry.
   if (traps.length === 0) return [];
   const best = new Map<number, TrapBest>();
   race.seats.forEach((seat, index) => {
-    for (const lap of seat.splits) {
+    for (const lap of shownSplits(race, seat)) {
       for (const speed of lap.speeds) {
         if (traps[speed.trap] === undefined) continue;
         const held = best.get(speed.trap);
@@ -474,13 +480,37 @@ export function fastestThroughTraps(race: Pick<RaceView, 'timing' | 'seats'>): T
   return [...best.values()].sort((a, b) => a.trap - b.trap);
 }
 
-/** A seat's fastest pass through one trap in a race, in millimetres a second. */
+/**
+ * Whether a race is over: stopped, saved or thrown out. A race that is over has no lap in
+ * the air, so a gate passed after the last lap (a cool-down pass, a landing) is no
+ * split and no speed of anything.
+ */
+export function isOver(race: Partial<Pick<RaceView, 'state'>>): boolean {
+  return race.state === 'Stopped' || race.state === 'Saved' || race.state === 'Discarded';
+}
+
+/**
+ * A seat's laps that have splits or speeds to show: every finished lap, and the lap in
+ * the air while the race is still on.
+ */
+export function shownSplits(
+  race: Partial<Pick<RaceView, 'state'>>,
+  seat: Pick<RaceSeatView, 'splits'>
+): LapSplitsView[] {
+  return isOver(race) ? seat.splits.filter((lap) => lap.crossing !== undefined) : seat.splits;
+}
+
+/**
+ * A seat's fastest pass through one trap in a race, in millimetres a second. `race` says
+ * whether the race is over (see {@link shownSplits}); left out, every lap is read.
+ */
 export function seatBestSpeed(
   seat: Pick<RaceSeatView, 'splits'>,
-  trap: number
+  trap: number,
+  race: Partial<Pick<RaceView, 'state'>> = {}
 ): number | undefined {
   let best: number | undefined;
-  for (const lap of seat.splits) {
+  for (const lap of shownSplits(race, seat)) {
     for (const speed of lap.speeds) {
       if (speed.trap === trap && (best === undefined || speed.mm_per_s > best)) {
         best = speed.mm_per_s;
@@ -512,12 +542,12 @@ export function followTrouble(
  * with no traps.
  */
 export function topSpeeds(
-  race: Pick<RaceView, 'timing'>,
+  race: Pick<RaceView, 'timing'> & Partial<Pick<RaceView, 'state'>>,
   seat: Pick<RaceSeatView, 'splits'>
 ): SpeedCell[] {
   const unit = speedUnitOf(race);
   return (race.timing?.traps ?? []).flatMap((trap, index) => {
-    const best = seatBestSpeed(seat, index);
+    const best = seatBestSpeed(seat, index, race);
     return best === undefined
       ? []
       : [{ trap: index, name: trap.name, text: formatSpeed(best, unit), mmPerS: best }];

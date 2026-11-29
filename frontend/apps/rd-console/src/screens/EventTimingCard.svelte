@@ -65,6 +65,8 @@
   );
 
   let busy = $state(false);
+  /** The name the timing was last saved to Setup under, until the timing changes again. */
+  let savedAs = $state<string | undefined>(undefined);
   let error = $state<string | undefined>(undefined);
   /** Counts up after every try, so a picker a refusal left on the wrong option is redrawn. */
   let tries = $state(0);
@@ -74,7 +76,8 @@
     busy = true;
     error = undefined;
     try {
-      await live.setTiming(next as EventTiming);
+      // The note about the last save to Setup is about the timing as it was.
+      if (await live.setTiming(next as EventTiming)) savedAs = undefined;
     } catch (e) {
       error = say(e);
     } finally {
@@ -105,7 +108,12 @@
   let typedName = $state('');
   let saveError = $state<string | undefined>(undefined);
   let saveBusy = $state(false);
-  let savedAs = $state<string | undefined>(undefined);
+
+  // A profile picked to save over can be deleted from another screen meanwhile. The
+  // choice then goes back to "a new profile", so Save never does nothing.
+  $effect(() => {
+    if (over !== '' && !saved.some((candidate) => candidate.id === over)) over = '';
+  });
 
   function openSave() {
     over = '';
