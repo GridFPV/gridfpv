@@ -1407,8 +1407,9 @@ same network, or the laptop is switched off.
 - What the server stores, and how a Director sends it when there is internet. Future work.
 - Which long-term records come first: results per pilot, seasons, records per track.
 
-One thing to check in the code before sign-up is built: lap callouts for an open seat
-should say the seat or channel. Today a callout is written for a named pilot.
+Lap callouts on an open seat (checked 2026-11-29): a seat nobody holds is called by its
+seat, "Seat 2, lap 3, 31.20". Once a pilot checks in, their laps are called by callsign.
+Nothing is said at the moment a seat changes hands. The channel is not spoken.
 
 ### 11.9 Check-in to an open seat (Built 2026-11-18, #399)
 
