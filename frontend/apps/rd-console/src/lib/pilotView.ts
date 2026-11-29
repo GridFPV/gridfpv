@@ -10,7 +10,9 @@ import type { EventView, PhaseId, PilotId, RaceView } from '@gridfpv/types';
 import type { Names } from './names.js';
 import { raceNumber } from './marshal.js';
 import { currentRace } from './phases.js';
+import { livePlace } from './run.js';
 import { upcomingHeats } from './spectator.js';
+import { topSpeeds, type SpeedCell } from './timing.js';
 
 /** How close a pilot is to flying. */
 export type Nearness = 'now' | 'next' | 'soon' | 'later';
@@ -137,6 +139,8 @@ export interface MyRace {
   falseStart: boolean;
   /** Whether the pilot was marked out of this race (crashed, did not finish). */
   out: boolean;
+  /** The pilot's fastest pass through each speed trap of the race. Empty with no trap. */
+  topSpeeds: SpeedCell[];
 }
 
 /**
@@ -158,13 +162,14 @@ export function myRaces(view: EventView | undefined, names: Names, pilot: PilotI
     mine.push({
       key: race.race,
       name: `${names.phase(race.heat)} · race ${raceNumber(view, race)}`,
-      place: seat.finish ?? undefined,
+      place: livePlace(race, seat),
       laps,
       bestLapMicros: best,
       bestLapIndex: bestLapIndex >= 0 ? bestLapIndex : undefined,
       totalMicros: seat.total_micros ?? undefined,
       falseStart: seat.false_start,
-      out: seat.out
+      out: seat.out,
+      topSpeeds: topSpeeds(race, seat)
     });
   }
   return mine.reverse();

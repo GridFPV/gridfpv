@@ -13,6 +13,17 @@ Grid uses a small set of words, and each one always means the same thing.
 - **Enter and exit levels**: a pass starts when the signal rises to the enter level. It ends
   when the signal falls below the exit level.
 - **Profile**: a saved set of a timer's seat settings, kept under a name.
+- **Primary**: the timer at the start/finish when there is more than one timer. Lap times
+  are on its clock.
+- **Alternate**: another timer at the start/finish, kept as a backup. A race can be
+  counted from it when the primary fails.
+- **Split gate**: a timer at another gate on the course. A pass there gives a split time,
+  not a lap.
+- **Speed trap**: two gates and the distance between them. It gives the average speed
+  between the two.
+- **Event timing**: which timer has which part at one event. The event keeps its own.
+- **Timing profile**: a saved set of which timer has which part, kept under a name. An
+  event can start from a copy of one.
 
 ## In the competition
 

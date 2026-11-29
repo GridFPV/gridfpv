@@ -241,6 +241,101 @@ describe("a seat's channel in its name", () => {
   });
 });
 
+describe('the channel of a seat timed by the event’s timing', () => {
+  const view = (id: string, name: string, seats: string[]) => ({
+    timer: { id, name, kind: 'Oft' as const, address: '' },
+    status: { connected: true, seats }
+  });
+  const timers = [
+    view('gate-x1y2', 'Gate', ['0', '1', '2']),
+    view('spare-e5f6', 'Spare', ['0', '1'])
+  ];
+  // Seat 2 is on a different channel on each timer, so the wrong timer's shows.
+  const channels = [
+    { adapter: 'gate-x1y2', seat: '0', freq_mhz: 5658 },
+    { adapter: 'gate-x1y2', seat: '1', freq_mhz: 5695 },
+    { adapter: 'spare-e5f6', seat: '0', freq_mhz: 5732 },
+    { adapter: 'spare-e5f6', seat: '1', freq_mhz: 5769 }
+  ];
+  const on = (timing?: Parameters<typeof buildNames>[5]) =>
+    buildNames([], [], timers, [], channels, timing);
+
+  it('is the channel of that seat on the event’s primary', () => {
+    const names = on({ primary: 'gate-x1y2' });
+    expect(names.seat('event-timing', '0')).toBe('Seat 1 · R1');
+    expect(names.seat('event-timing', '1')).toBe('Seat 2 · R2');
+    expect(names.channel('event-timing', '1')).toBe('R2 · 5695 MHz');
+    // An empty list of named seats is a primary that numbers its seats from 0.
+    expect(on({ primary: 'gate-x1y2', seats: [] }).channel('event-timing', '1')).toBe(
+      'R2 · 5695 MHz'
+    );
+  });
+
+  it('follows the primary: another primary, another channel for the same seat', () => {
+    const names = on({ primary: 'spare-e5f6' });
+    expect(names.seat('event-timing', '1')).toBe('Seat 2 · R4');
+    expect(names.channel('event-timing', '0')).toBe('R3 · 5732 MHz');
+  });
+
+  it('is left off a seat the primary has not spoken for, with the seat still numbered', () => {
+    const names = on({ primary: 'gate-x1y2' });
+    expect(names.seat('event-timing', '2')).toBe('Seat 3');
+    expect(names.channel('event-timing', '2')).toBeUndefined();
+    expect(names.channel('event-timing', '7')).toBeUndefined();
+  });
+
+  it('finds the seat by the primary’s own handle when the primary names its seats', () => {
+    const pi = [view('club-pi-4c1d', 'Club Pi', ['red', 'blue'])];
+    const named = buildNames(
+      [],
+      [],
+      pi,
+      [],
+      [
+        { adapter: 'club-pi-4c1d', seat: 'red', freq_mhz: 5658 },
+        { adapter: 'club-pi-4c1d', seat: 'blue', freq_mhz: 5695 }
+      ],
+      { primary: 'club-pi-4c1d', seats: ['red', 'blue'] }
+    );
+    expect(named.seat('event-timing', '0')).toBe('Seat 1 · R1');
+    expect(named.seat('event-timing', '1')).toBe('Seat 2 · R2');
+    expect(named.channel('event-timing', '1')).toBe('R2 · 5695 MHz');
+    // A seat number past the named seats has no channel, and no handle is shown.
+    expect(named.channel('event-timing', '2')).toBeUndefined();
+    expect(named.seat('event-timing', '2')).toBe('Seat 3');
+    expect(named.seat('event-timing', '1')).not.toContain('blue');
+  });
+
+  it('has no channel when the event has no primary, or no timing is given', () => {
+    for (const names of [on(), on(undefined), on({}), on({ seats: ['0', '1'] })]) {
+      expect(names.seat('event-timing', '1')).toBe('Seat 2');
+      expect(names.channel('event-timing', '1')).toBeUndefined();
+    }
+  });
+
+  it('has no channel when the primary is not a timer that has said its channels', () => {
+    const names = on({ primary: 'removed-0000' });
+    expect(names.seat('event-timing', '1')).toBe('Seat 2');
+    expect(names.channel('event-timing', '1')).toBeUndefined();
+  });
+
+  it('leaves every other seat as it was: a timer’s own seat keeps its own channel', () => {
+    const names = on({ primary: 'gate-x1y2', seats: ['1', '0'] });
+    expect(names.seat('gate-x1y2', '1')).toBe('Seat 2 · R2');
+    expect(names.seat('spare-e5f6', '1')).toBe('Seat 2 · R4');
+    expect(names.channel('spare-e5f6', '0')).toBe('R3 · 5732 MHz');
+    expect(names.channel('bench', 'seat-1')).toBeUndefined();
+    expect(names.seat('bench', 'seat-1')).toBe('Seat 1');
+    expect(names.channel('removed-0000', '0')).toBeUndefined();
+  });
+
+  it('names the timer "Event timing", never its handle or the primary’s id', () => {
+    const names = on({ primary: 'gate-x1y2' });
+    expect(names.timer('event-timing')).toBe('Event timing');
+    expect(names.seat('event-timing', '1')).not.toMatch(/event-timing|gate-x1y2/);
+  });
+});
+
 describe('seats of a heat that is on more than one timer', () => {
   const one = (id: string, name: string) => timerView(id, name, 1);
   const timers = [one('g1', 'Gate 1'), one('g2', 'Gate 2'), timerView('big', 'Big', 4)];

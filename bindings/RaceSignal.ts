@@ -3,7 +3,8 @@ import type { RaceId } from "./RaceId";
 import type { SeatSignal } from "./SeatSignal";
 
 /**
- * A race's logged signal (`GET /events/{id}/signal?race=…`). Seats are in lineup order. A
+ * A race's logged signal (`GET /events/{id}/signal?race=…`). Seats are in lineup order,
+ * then the same seats as each alternate timer heard them ([`SeatSignal::stands_for`]). A
  * timer that reports no signal gives seats with no chunks.
  */
 export type RaceSignal = { race: RaceId, seats: Array<SeatSignal>, };

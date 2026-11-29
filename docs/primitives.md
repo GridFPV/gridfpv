@@ -1543,81 +1543,283 @@ What that changed (built 2026-11-18):
   and a sheet of them to print, four or six to a page, with each pilot's callsign, QR code
   and code. The browser prints it, or saves it as a PDF.
 
-### 12.1 More than one timer (Agreed in outline, not designed, not built)
+### 12.1 More than one timer (Built 2026-11-28, the event owns its timing 2026-11-29, one timer counts per race 2026-11-29. Direction is not built)
 
-Today a heat's seats are on one timer, and the Seats page shows one timer at a time, with
-a picker when there are several. Four things are wanted, and they are different:
+A director with several timers gives each one a **part**. Four things were wanted. Three
+are built.
 
-- **Primary and backups.** Two or more timers at the **same gate**, the start/finish. One
-  is the primary. If it misses a pass, or fails, a backup's pass stands in.
-- **Splits.** Timers at **other gates** round the course. A pass there is not a lap. It
-  gives split times, and shows a pilot's progress during a lap.
-- **Direction** (wanted 2026-11-28). Two timers at the **same gate**, one aimed at the side
-  pilots come from, one at the side they leave by. A drone flying the right way is loudest
-  on the front timer first and on the rear timer second. The order of the two peaks says
-  which way it went. A pass the wrong way is then known not to be a lap. So is a drone at
-  a nearby gate that only one of the two hears well. This is for courses with other gates
-  close to the timing gate. The two timers can also be each other's primary and backup.
-  There are two ways to get it, and Grid should take both:
-  - **The timer works it out.** An OFT timer with two receivers per seat reports a pass
-    **and its direction**. Grid never sees the two receivers. This is being talked about
-    for OFT.
-  - **Grid works it out** from two separate timers at the gate.
-
-  Either way direction is **extra data for the marshal** (agreed 2026-11-28). It never
-  drops a pass by itself. The pass counts as it does today, and the Marshal page marks it
-  **wrong way**, or **direction missed** when only one of the two heard it, for the
-  marshal to check.
-- **Speed trap** (wanted 2026-11-28). A **split with a distance on it**, not a thing of its
-  own (agreed 2026-11-28): two timers a **known distance** apart. Speed is that
+- **Primary and alternates** (built). Two or more timers at the **same gate**, the
+  start/finish. One is the **primary**. An **alternate** is the backup: it listens to
+  every race, and a race's laps are counted from it when the primary fails.
+- **Splits** (built). Timers at **other gates** round the course. A pass there is not a
+  lap. It gives split times, and shows a pilot's progress during a lap.
+- **Speed trap** (built). **Two gates and the distance between them.** Speed is that
   distance divided by the time between the two passes. It is the average speed over that
-  stretch, not a top speed. When it is turned on, the speed is shown live as it happens
-  and is stored, and results can name the fastest through the trap (agreed 2026-11-28).
+  stretch, not a top speed.
+- **Direction** (wanted 2026-11-28, not built). Two timers at the **same gate**, one aimed
+  at the side pilots come from, one at the side they leave by. See the end of this
+  section.
 
-Direction and the speed trap are ideas, written down so they are not lost. Neither is a
-priority.
+**None of this knows what kind of timer it is.** A part is given to a timer by its handle.
+The engine sees passes, each with a timer, a seat, a gate and a time. An OFT timer, a
+RotorHazard timer and a sim are the same to it. A source that reports several gates by
+itself (a sim) gives splits with no second timer: its own gate number is named as the
+split gate's source.
 
-All four compare passes from two timers. A pass's time is on its own timer's clock (§3.3),
-so all four need the two clocks tied together. How tightly differs a great deal: matching
-a backup's pass to the primary's needs about a tenth of a second, and direction and speed
-need a few thousandths.
+#### The event's timing, and saved profiles
 
-Open questions, to settle before any of it is built:
+**An event owns its timing** (agreed 2026-11-29). The event's timing is the answer to
+"which timer does what" at this event. It is set on the event's **Details** page.
 
-1. **Which pass counts** when the primary and a backup both saw it, and when only the
-   backup did. How close in time two passes must be to be the same pass. Whether the
-   marshal sees the backup's passes and can take one by hand.
-2. **Failover.** Whether Grid switches to a backup by itself when the primary drops, or
-   the director does it.
-3. **What a split is** in the model: a pass (§2) that is not a lap. Where it is kept, how a
-   lap's splits are shown, and whether any ranking rule may use them.
-4. **Seats.** One seat is one pilot's channel. With several timers a seat is on each of
-   them. Whether the channel is set once and written to every timer, or per timer.
-5. **The Seats page** with several timers: one page per timer as now, or one row per seat
-   with a column per timer.
-6. **Two clocks.** Grid already measures each OFT timer's clock, to place the start tone
-   on it (§8). Timers are wired to the Director, not on Wi-Fi (2026-11-28), which
-   helps. Whether that measurement is tight enough for direction and speed is still to
-   be measured. The other way is both receivers on **one** timer, so there is one
-   clock and nothing to tie. That is the timer's own work (see Direction above), and
-   Grid then has no clocks to tie at all.
-7. **Direction.**
-   - How a timer that works out direction itself says so. Not known yet. It comes with
-     a change to the OFT spec, and Grid follows that.
-   - The lap time is the **primary's** time. When the primary did not hear the pass it is
-     the alternate's (agreed 2026-11-28).
-   - How far apart the two peaks must be before their order is trusted. A slow whoop and
-     a fast 5-inch give very different gaps.
-   - What Grid does when one of the two timers drops: time on without direction, and say
-     so.
-8. **Speed trap.**
-   - How far apart the timers must be for the number to mean anything. At 90 km/h a drone
-     covers 5 m in 0.2 s, so an error of 0.01 s in either pass is 5% of the speed. A
-     longer stretch gives a truer number, and a less exciting one.
-   - Whether the start/finish gate can be one end of the stretch.
-   - The distance is the straight line between the timers. A drone that does not fly
-     straight went further, so the speed shown is a little low.
-   - Where a speed is kept in the log, and which pages show it live.
+It holds:
+
+- the **primary**, the timer at the start/finish.
+- the **alternates**, first choice first.
+- the **split gates**, in the order a pilot meets them after the start/finish. Each has a
+  name and one or more timers.
+- the **speed traps**. Each names two gates and a distance in metres. The start/finish can
+  be either end. The second gate must come after the first in the lap.
+- the **unit** speeds are shown in: km/h or mph.
+
+The event's timing is picked as one of two things:
+
+- **One timer.** That timer is the primary and there is nothing else.
+- **A saved profile.** The event gets a **copy**. Changing the copy does not change the
+  saved profile, and changing the saved profile does not change the event.
+
+After that it is changed in the event: a part for each timer, the gates, the traps.
+
+**A change holds from the next race started.** This is how a timer that breaks down
+mid-event is handled: the director changes the event's primary once, and every heat still
+to fly follows. Nothing has to be done heat by heat.
+
+A **saved profile** is a template. It is set on the **Timers** page in Setup and saved by
+name, like a seat profile. It times nothing by itself. One saved profile is marked as the
+one **new events start with**: a new event gets a copy of it. A director with two courses
+keeps two profiles. On the Timers page, the first part ever picked makes a profile called
+"Default" and marks it, so a small setup needs one click.
+
+**Save to Setup** on the event's Timing card keeps the event's timing as a saved profile:
+a **new** one, or **over** one that is there.
+
+There is no profile kept for each timer. Picking one timer for an event does the same job,
+and there is nothing to keep in step.
+
+Removing a timer takes it out of every saved profile and out of every event's timing. An
+alternate moves up when the primary is removed. Only the removed timer is taken out: an
+event brought in from another computer keeps the timers it names, though this Director
+does not have them.
+
+#### What a heat is timed by
+
+Each heat has a **Timed by** choice (agreed 2026-11-29):
+
+- **Event timing** (the default). The heat's seats are the seats of the event's primary,
+  by number. The heat does not hold the timer's name. It is worked out each time, so a
+  heat made before the event's timing changed is flown on the timers the event has now.
+  Its races get the event's alternates, split gates and speed traps.
+- **One timer.** The heat is timed by that timer alone, whatever the event's timing says.
+  A practice heat on another gate, or a rerun on the backup.
+- **The Bench.** Crossings are logged by hand.
+
+A heat cannot carry a whole timing of its own. If the course changes, the event's timing
+changes.
+
+A heat timed by the event's timing cannot be started while the event has no primary. It
+is also refused, with the reason, when the primary has **fewer seats** than the heat uses
+(a six-seat heat after a swap to a four-seat backup), or when the primary is a timer this
+Director does not have (an event brought in from another computer).
+
+A pilot **keeps their seat number** from one heat to the next across a change of primary,
+and so keeps their channel.
+
+**A race keeps the timers it was flown on.** When a race starts, the timers that time it
+are written into the race (`RaceTiming` on `RaceSetup`). Changing the event's timing later
+changes no race that was already flown.
+
+In the code: the event's timing is `EventTiming`, set by the `TimingSet` fact in the
+event's own log. A heat seat timed by the event carries the stand-in timer handle
+`event-timing` and a seat number counted from 0; the engine swaps it for the primary when
+it works the heat out (`crates/engine/src/phase.rs`).
+
+#### Seats: seat 2 is seat 2 on every timer
+
+A seat is matched across timers **by its number** (agreed 2026-11-28). The
+**primary's channels are every timer's channels**: when the primary's seats are saved,
+Grid writes the same channels, and which seats are on, to each alternate and each
+split-gate timer, and reads them back. Each timer keeps **its own levels**, because it
+stands in a different place.
+
+The timers follow the **open event's** timing. With no event open, no timer follows
+another.
+
+- On the Seats page a following timer's channel fields are locked, with "Set on
+  ‹primary›" as the tooltip.
+- A timer with fewer seats than the primary covers the first ones, and says so.
+- A timer Grid cannot write to (another program has control of it, §3.1) says so on the
+  Timers page. Nothing is written while the primary's own channels are not known, so a
+  primary that is switched off never switches the other timers' seats off.
+
+#### Which timer counts
+
+**A race's laps come from one timer** (agreed 2026-11-29, after the first build). That is
+the primary, unless the race is switched to an alternate. Two timers' crossings are never
+mixed into one pilot's laps.
+
+The first build did mix them: a pass only the alternate heard counted as a lap. It took a
+page of rules to say when two crossings were the same pass, two reviews found lost and
+doubled laps in it, and no other race software we looked at does it (RotorHazard and
+FPVTrackside have split gates only). So it was taken out. The alternate is there for when
+the primary **fails**, not for when it misses one pass.
+
+- **An alternate listens to the whole race.** Every crossing it hears is kept. None of
+  them is a lap while the primary is the timer counted.
+- **Switching counts the whole race from the alternate**, from the start, on the
+  alternate's own clock. It is not joined on to the primary's laps part-way. If the
+  primary dies on lap 3, the alternate heard laps 1 to 5 itself, and those are the laps.
+  So there is no seam where a pass could be lost or counted twice.
+- **It can be switched back.** Both timers' crossings are kept, so the race is simply
+  read from the other one again.
+- **Grid switches by itself once.** When the primary's link **drops during a running
+  race** and has been down for **three seconds**, the race goes to the first alternate
+  that is there: its link is up and its clock was measured for this race. The race then
+  says Grid did this. After that, or once a person has set it, Grid never switches that
+  race again: the choice is a person's.
+- A primary that was **already away when the race started** is not switched by Grid. The
+  director can see it is off before starting, and changes the event's primary.
+- **A person can switch at any time** on the Marshal page, in either direction, until the
+  race is locked.
+- A primary that is **connected but deaf** cannot be seen by Grid. That one is always the
+  marshal's call.
+- **Rulings stay with the timer they were made on.** Removing or moving one timer's
+  crossing changes nothing in the other timer's reading. A lap put in by hand belongs to
+  the timer that was counted when it was put in.
+- The lap filters (minimum lap, the start, the stretch after the start) work inside the
+  one timer's crossings, the same as for a race with one timer.
+
+**The alternate's times.** Each timer's start of the race is placed on its own clock once
+and never moved. An alternate's laps are read on its **own clock**, against its **own
+start**. So a lap time from the alternate is exactly what the alternate measured, and it
+does not depend on the primary at all. The laps are then **shown** on the primary's clock,
+moved by the gap between the two starts: one fixed amount for the whole race. If the
+primary's start is only placed later (it was dead at the start and measured afterwards),
+where the laps are shown moves and the laps themselves do not. Where the alternate's own
+start was never placed (its clock was never measured), its laps are still read, with the
+first crossing as the hole shot.
+
+**Missed passes.** A pass an alternate counted, with no crossing of the counted timer
+within **one second** of it (or within the minimum lap, when that is shorter), is shown
+to the marshal as a pass the counted timer **missed**. It is not a lap. The marshal can add it as one with one click. A pass the
+marshal already removed, or put in by hand, is not listed.
+
+**How many each timer heard.** A race shows, for each timer at the start/finish, how many
+of the race's passes it heard. The passes are the crossings that count plus the missed
+ones. This tells the director whether a timer can be trusted. Nothing is scored on it.
+
+In the code: the switch is the `LapTimerSet` fact. `RaceLaps::seat` reads the counted
+timer, `RaceLaps::seat_heard_by` reads any one timer, and `RaceLaps::compare` gives the
+missed passes and the counts (`crates/engine/src/laps.rs`).
+
+#### Splits and speed
+
+- A split pass belongs to the lap it falls in: after the crossing that started the lap
+  and before the one that ended it. The lap being flown has its splits as they happen.
+- A gate heard twice in one lap gives its **first** pass. A gate with two timers uses the
+  first one in its list that heard the pilot.
+- A split time is from the start of the lap. Pages also show the time since the gate
+  before it.
+- **No ranking rule uses splits or speeds.** They are shown, not scored.
+- A speed above **500 km/h** is not shown. It comes from two clocks being a hair out of
+  step over a short stretch, not from a drone.
+- A first lap timed **from the tone** has no speed from the start/finish: the drone was
+  standing on the pad, not flying through the gate.
+- A speed is worked out inside one lap. The start/finish as the first gate is the lap's
+  start; as the second, the lap's end.
+- Shown on the **Run** page as they happen. The Run page names the fastest through each
+  trap. Spectators get the same split times and speeds; which timer heard a pass is the
+  marshal's business only.
+- **A race that is over has no lap in the air.** A gate passed after the last lap (a
+  cool-down pass, a landing) is no split and no top speed.
+- On an **open seat**, the lap in the air belongs to whoever holds the seat only once they
+  have started a lap of their own. The lap the pilot before them left is shown as nobody's.
+- Shown after the race too (built 2026-11-29). The **Results** page has each pilot's top
+  speed through every trap, the fastest through each trap, and a lap's splits and speeds
+  in its tooltip. The **pilot and spectator page** has the same top speeds, and its
+  **Lap times** box lists every lap's split times and speeds. A pilot's own races show
+  their top speeds.
+- **Who leads on the track** (built 2026-11-29). While a race with split gates is
+  running, each pilot has a **track position**: who has passed the most gates (the
+  start/finish and the split gates), and among those level, who got there first. Live
+  pages show the order by it, so a pass at a split gate moves a pilot up before the lap
+  ends. It is for showing only. The place in the race is still worked out from laps.
+- **Splits are not marshalled** (agreed 2026-11-29). The Marshal page shows the primary
+  and the alternates only. It has no split times or speeds on it.
+
+#### The Marshal page: which timer to look at
+
+A race with alternates has a **timer picker** on the Marshal page (agreed 2026-11-29). It
+opens on the timer the laps are counted from, and marks it. Picking another timer shows
+**that timer's** laps and signal for each seat, to look at only. Its trace is moved onto
+the primary's clock so the two line up. **Count from** switches the race to the timer
+being looked at. The page also shows how many passes each timer heard, the passes the
+counted timer missed, and a notice when Grid switched the race itself.
+
+#### Two clocks
+
+A pass's time is on its own timer's clock (§3.3). Lap times always stay on one clock:
+the clock of the timer that heard the laps.
+
+- An **alternate's** crossings are laid beside the primary's by the gap between the two
+  timers' starts of the race (see "Which timer counts"). That gap is fixed for the race.
+- A **split** pass is put on the primary's clock through the offset Grid measures for
+  each timer (`ClockOffset`, §8), as it stands when the pass comes in. A split timer
+  whose clock was never measured gives no splits.
+- A timer that **restarts** mid-race begins a new clock. Its own laps have no lap time
+  across the restart. The other timers' laps are not touched.
+- How good a split or a speed is depends on how well the two clocks are tied. Telling
+  whether two timers heard the same pass needs about a tenth of a second and is safe. A speed over a short
+  stretch needs a few thousandths: at 90 km/h a drone covers 5 m in 0.2 s, so an error
+  of 0.01 s is 5% of the speed. The Timers page shows how well each clock is known, and
+  a timer with a part in the event's timing gets a **warning** when its clock is not
+  measured yet or is known only to worse than 5 thousandths of a second.
+  **Still to measure on real timers:** how tight the tie is on a wired network.
+
+#### Not built, and known limits
+
+- **Direction** (wanted 2026-11-28). A drone flying the right way is loudest on the front
+  timer first and on the rear timer second. The order of the two peaks says which way it
+  went. Two ways to get it, and Grid should take both: the timer works it out (an OFT
+  timer with two receivers per seat reports a pass **and its direction**; being talked
+  about for OFT), or Grid works it out from two timers at the gate. Either way it is
+  **extra data for the marshal** (agreed 2026-11-28): it never drops a pass by itself, and
+  the Marshal page marks it **wrong way** or **direction missed**. Open: how a timer says
+  the direction, how far apart the two peaks must be before their order is trusted, and
+  what Grid does when one of the two timers drops.
+- **A split pass cannot be removed or moved** by the marshal. Splits are not marshalled
+  (see above). A false pass at a split gate leaves that lap with a wrong split time. No
+  ranking uses it.
+- An alternate whose clock was not measured for a race has no trace on the Marshal page
+  for that race, and is left out of the missed passes and the counts. Its laps can still
+  be looked at and counted.
+- **A primary that restarts mid-race** has no lap time across the restart, like any
+  timer. Switch the race to the alternate to get every lap timed. The lap in the air at
+  that moment can show a split from before the restart.
+- **Nothing is switched when the primary is connected but deaf**, when it was away
+  before the race started, or when it drops out with no alternate there. The marshal
+  switches the race.
+- **A race whose counted timer restarted** has no missed passes and no counts: its later
+  crossings are on a clock nothing can be laid beside. Look at the other timer and switch
+  to it.
+- **Open practice:** a pass an alternate heard keeps a checked-in pilot on their seat, the
+  same as a pass the primary heard.
+- A heat made before 2026-11-29 names its timer, so it is timed by that timer alone. Make
+  the heat again to put it on the event's timing.
+- **A trap that runs across the start/finish** (last split gate of one lap to the first
+  of the next) gives nothing. Use the start/finish as one end.
+- A following timer's channels are set only on an OFT timer. Another kind says "set them
+  to match" and is left alone.
+- The distance is the straight line between the gates. A drone that does not fly straight
+  went further, so the speed shown is a little low.
 
 ### 12.2 Saved OBS profiles (Wanted, not designed)
 

@@ -130,3 +130,12 @@ you to it.
 
 A banner at the top says so if the heat's timer is not connected. It also says so if the
 event has a pass window and the timer cannot use it.
+
+## More than one timer
+
+- With **split gates**, the order of the pilots during a race follows where they are on
+  the track. A pilot who reaches a split gate first moves up before the lap ends. The
+  result is still worked out from laps.
+- If the primary timer **drops out** during a race, Grid counts the race from the
+  alternate and a line on this page says so. You can change it on the Marshal page.
+

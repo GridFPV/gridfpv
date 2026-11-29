@@ -59,6 +59,12 @@ import {
   updateProfile,
   deleteProfile,
   applyProfile,
+  getTiming,
+  createTimingProfile,
+  updateTimingProfile,
+  deleteTimingProfile,
+  useTimingProfile,
+  setEventTiming,
   getVideoSettings,
   putVideoSettings,
   getVideoStatus,
@@ -153,7 +159,11 @@ import type {
   UpdatePilotRequest,
   VideoSettings,
   VideoSettingsRequest,
-  VideoStatus
+  VideoStatus,
+  TimingProfile,
+  TimingProfileRequest,
+  TimingView,
+  EventTiming
 } from '@gridfpv/types';
 
 const TOKEN_STORAGE_KEY = 'gridfpv.rd.token';
@@ -248,6 +258,12 @@ const realApi = {
   updateProfile,
   deleteProfile,
   applyProfile,
+  getTiming,
+  createTimingProfile,
+  updateTimingProfile,
+  deleteTimingProfile,
+  useTimingProfile,
+  setEventTiming,
   getVideoSettings,
   putVideoSettings,
   getVideoStatus,
@@ -880,6 +896,53 @@ export class Session {
   applyProfile(timer: AdapterId, profile: string): Promise<TimerConfig | undefined> {
     return this.#privilegedWrite((token) =>
       this.#api.applyProfile(this.baseUrl, timer, profile, token)
+    );
+  }
+
+  /**
+   * Every timing profile and which is in use: which timer is the primary, its alternates,
+   * the split gates and the speed traps (docs/primitives.md §12.1). An open read.
+   */
+  getTiming(): Promise<TimingView> {
+    return this.#api.getTiming(this.baseUrl, { token: this.#token });
+  }
+
+  /** Save a new timing profile. The first one saved is put in use. */
+  createTimingProfile(request: TimingProfileRequest): Promise<TimingProfile | undefined> {
+    return this.#privilegedWrite((token) =>
+      this.#api.createTimingProfile(this.baseUrl, request, token)
+    );
+  }
+
+  /** Change a timing profile. */
+  updateTimingProfile(
+    profile: string,
+    request: TimingProfileRequest
+  ): Promise<TimingProfile | undefined> {
+    return this.#privilegedWrite((token) =>
+      this.#api.updateTimingProfile(this.baseUrl, profile, request, token)
+    );
+  }
+
+  /** Remove a timing profile. If it was in use, none is. */
+  deleteTimingProfile(profile: string): Promise<true | undefined> {
+    return this.#privilegedWrite(async (token) => {
+      await this.#api.deleteTimingProfile(this.baseUrl, profile, token);
+      return true as const;
+    });
+  }
+
+  /** Choose the timing profile new events start with, or none. */
+  useTimingProfile(profile: string | undefined): Promise<TimingView | undefined> {
+    return this.#privilegedWrite((token) =>
+      this.#api.useTimingProfile(this.baseUrl, profile, token)
+    );
+  }
+
+  /** Set an event's own timing: which timer does what at this event. */
+  setEventTiming(event: EventMeta['id'], timing: EventTiming): Promise<CommandOutcome | undefined> {
+    return this.#privilegedWrite((token) =>
+      this.#api.setEventTiming(this.baseUrl, event, timing, token)
     );
   }
 

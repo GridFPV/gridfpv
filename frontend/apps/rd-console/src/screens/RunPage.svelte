@@ -66,8 +66,10 @@
   } from '../lib/shortcuts.js';
   import {
     finishOrder,
+    lapTimerNotice,
     lineupSeatRows,
     raceSeatRows,
+    trapBestRows,
     raceStateLabel,
     readClock,
     type SeatRow
@@ -78,6 +80,7 @@
   import { takesCheckIns } from '../lib/checkin.js';
   import RunSeatCard from './RunSeatCard.svelte';
   import RunAllLaps from './RunAllLaps.svelte';
+  import TrapBests from './TrapBests.svelte';
 
   let {
     live,
@@ -192,6 +195,8 @@
       ? races.filter((r) => r.state === 'Saved').at(-1)
       : undefined
   );
+  /** Set when the race on the timer is not counted from its primary. */
+  const lapTimer = $derived(lapTimerNotice(race, names));
   const rows: SeatRow[] = $derived(
     race
       ? raceSeatRows(race, names)
@@ -201,6 +206,11 @@
           ? lineupSeatRows(phase, names)
           : []
   );
+  /** The fastest pass through each speed trap of the race the cards show. None on one timer. */
+  const trapBests = $derived.by(() => {
+    const shown = race ?? flown;
+    return shown ? trapBestRows(shown, names) : [];
+  });
   /**
    * What times this heat, by name, and what is wrong with it when something is. A heat is
    * normally on one timer; one put together by hand could be on more, so each is listed.
@@ -507,6 +517,11 @@
     {#each timerTrouble as t (t.key)}
       <Banner tone="warn" title={t.trouble}>{t.detail}</Banner>
     {/each}
+    {#if lapTimer}
+      <div data-testid="lap-timer-notice" title="Change it in Marshal.">
+        <Banner tone="warn">{lapTimer}</Banner>
+      </div>
+    {/if}
     {#if video.kind === 'warning'}
       <div data-testid="video-warning">
         <Banner tone="warn" title={video.title}>{video.detail}</Banner>
@@ -762,6 +777,8 @@
           />
         {/each}
       </ul>
+
+      <TrapBests rows={trapBests} />
 
       {#if race}
         <RunAllLaps {race} {names} />

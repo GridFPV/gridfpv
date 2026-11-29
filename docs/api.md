@@ -220,6 +220,11 @@ Director on a machine with no screen, open an SSH tunnel to it
 | `GET /timers/{id}/profiles`, `POST /timers/{id}/profiles` | A timer's saved seat profiles and which one is active; save settings as a new one |
 | `PUT /timers/{id}/profiles/{pid}`, `DELETE /timers/{id}/profiles/{pid}` | Rename a profile or replace its settings; remove one. Neither writes to the timer |
 | `POST /timers/{id}/profiles/{pid}/apply` | Write a profile to its timer, with the same readback as a settings write. The profile becomes the active one |
+| `GET /timing` | Every saved timing profile, which one new events start with, and `event`: the open event's own timing (`docs/primitives.md` §12.1) |
+| `POST /timing/profiles` | Save a new timing profile. The first one saved is the one new events start with |
+| `PUT /timing/profiles/{pid}`, `DELETE /timing/profiles/{pid}` | Change or remove a timing profile. No event's timing changes with it |
+| `PUT /timing/active` | Choose the profile new events start with a copy of: `{"profile": "<id>"}`, or `{}` for none |
+| `PUT /events/{id}/timing` | Set the event's own timing: `{primary, alternates, splits, traps, speed_unit}`. It holds from the next race started |
 | `GET /formats`, `POST /formats`, `PUT /formats/{id}`, `DELETE /formats/{id}` | The saved formats. A new Director starts with four |
 
 **A timer is followed to a new address.** An OFT timer has an id of its own. The Director
@@ -252,6 +257,33 @@ written to a timer when a race starts.
 `profiles.json`. Applying one is the only profile call that writes to the timer. A console
 compares the active profile with the timer's settings to say whether the timer has been
 changed since.
+
+**An event owns its timing: which timer does what at this event.** It is `timing` in the
+event snapshot, set with `PUT /events/{id}/timing`, and kept in the event's own log. A
+timer is named by its handle and can have one part only. A **saved timing profile**
+(`timing.json`) is a template: a new event starts with a copy of the one marked `active`,
+and a console copies one into an event, or an event's timing into one, with the calls
+above.
+
+A heat seat whose timer is `event-timing` is timed by the event's timing: its seat is a
+number counted from 0, and the Director swaps both for the event's primary whenever the
+heat is worked out. A heat on a named timer is timed by that timer alone.
+
+When a race starts, the timers that time it are written into the race's
+`RaceSetup.timing`, so a later change to the event's timing changes no race already
+flown. In the event snapshot each race then has `timing` (the primary, the alternates,
+the split gates' names, the speed traps, the unit, `lap_timer`: the one timer the laps
+are counted from, and `heard`: how many passes each start/finish timer heard). Each seat
+has `missed` (passes another start/finish timer heard that the counted timer did not),
+`other_timers` (the seat as each timer that is not counted heard it) and `splits` (split
+times and speeds, lap by lap). While a race with split gates is running a seat also has
+`track_position`: its place on the track, for display. A race is switched to another of
+its start/finish timers by recording `LapTimerSet {race, timer}`. A speed is in millimetres a second. `GET /events/{id}/signal` also gives
+each alternate's signal for a seat (`stands_for`), on the primary's clock.
+
+Saving the primary's settings, or changing the open event's timing, also writes the
+primary's channels to every other timer in it; a timer that could not be set says why in
+`follow_problem` on its status. With no event open, no timer follows another.
 
 **A saved format is a template.** Setting one on a phase copies it into the event's log, so
 changing or deleting a saved format never changes a phase that uses it. They are kept in

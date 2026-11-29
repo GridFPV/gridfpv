@@ -37,7 +37,7 @@
   let chosen = $state<PilotId[]>([]);
   /** The source the director picked. Until they pick, the default is used. */
   let pickedSource = $state<AdapterId | undefined>(undefined);
-  const source = $derived(chosenSource(live.seatSources, pickedSource));
+  const source = $derived(chosenSource(live.seatSources, pickedSource, live.defaultTimer));
   const seats = $derived(source.seats);
   const holders = $derived(holderChoices(live.view?.phases ?? []));
   /**

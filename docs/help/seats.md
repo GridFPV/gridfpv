@@ -6,6 +6,54 @@ Setup, is where timers are added and removed.
 
 With more than one timer, a box at the top picks which timer's seats are shown.
 
+## More than one timer
+
+With two or more timers, each one gets a **part**:
+
+- **Primary**: the timer at the start/finish. Lap times are on its clock.
+- **Alternate**: another timer at the start/finish. It is the backup. It listens to every
+  race, but its passes do not count while the primary is working. If the primary drops
+  out during a race, Grid counts that whole race from the alternate. You can also switch a
+  race to the alternate yourself on the Marshal page.
+- **Split gate**: a timer at another gate on the course. A pass there is not a lap. It
+  gives a split time.
+
+A **⚠** next to a timer means its clock is not tied closely to Grid's yet. Its own lap
+times are still right. Split times and speeds that use it with another timer may be off.
+Hover the mark to see by how much.
+
+**Each event has its own timing.** Set it on the event's **Details** page, on the
+**Timing** card. Pick one timer, or pick a saved profile to start from, then change it
+there. See the Details help page.
+
+Seat 2 is seat 2 on every timer. Set the channels on the **primary** of the open event.
+Grid puts the same channels on the other timers. On their Seats pages the channel boxes
+are locked. Each timer still has its own levels, because it stands in a different place,
+so tune each one.
+
+### Saved timing profiles
+
+A timing profile is a saved set of parts, gates and traps. Build one on the **Timers**
+page: pick each timer's part in the box on its row, then name the split gates and add
+speed traps on the **Timing** card. Save one for each course you set up.
+
+A saved profile times nothing by itself. A **new event starts with a copy** of the
+profile picked on the Timing card. Changing a saved profile later does not change any
+event.
+
+### Split gates and speed
+
+The Timing card lists the split gates in the order pilots fly them. Name them, and move
+one up with the arrow.
+
+A **speed trap** is two gates and the distance between them, in metres. Grid divides the
+distance by the time between the two passes. That is the average speed between the gates,
+not a top speed. A longer stretch gives a truer number. Pick **km/h** or **mph** on the
+same card. The start/finish can be either end of a trap.
+
+Split times and speeds show on the Run page as they happen. They are never used to rank
+pilots, and they are not on the Marshal page.
+
 ## Changes are a draft
 
 Nothing reaches the timer while you edit. The bar at the bottom says **Not applied** until

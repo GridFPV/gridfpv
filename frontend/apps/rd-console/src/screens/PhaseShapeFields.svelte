@@ -33,7 +33,7 @@
 
   /** The source the director picked. Until they pick, the default is used. */
   let pickedSource = $state<AdapterId | undefined>(undefined);
-  const source = $derived(chosenSource(live.seatSources, pickedSource));
+  const source = $derived(chosenSource(live.seatSources, pickedSource, live.defaultTimer));
   /** A bracket heat needs two pilots at least; the source's seats set the most. */
   const heatSizes = $derived(
     Array.from({ length: Math.max(0, source.seats.length - 1) }, (_, index) => index + 2)

@@ -154,6 +154,20 @@ pub fn router(registry: EventRegistry) -> Router {
             "/timers/{timer_id}/profiles/{profile_id}/apply",
             post(crate::library::apply_profile),
         )
+        .route("/timing", get(crate::timing::get_timing))
+        .route(
+            "/timing/profiles",
+            post(crate::timing::create_timing_profile),
+        )
+        .route(
+            "/timing/profiles/{profile_id}",
+            put(crate::timing::update_timing_profile).delete(crate::timing::delete_timing_profile),
+        )
+        .route("/timing/active", put(crate::timing::put_active_timing))
+        .route(
+            "/events/{event_id}/timing",
+            put(crate::timing::put_event_timing),
+        )
         .route(
             "/video/settings",
             get(crate::video::get_settings).put(crate::video::put_settings),
@@ -304,6 +318,7 @@ async fn create_event(
     Json(body): Json<CreateEventRequest>,
 ) -> Result<Json<EventMeta>, ProtocolError> {
     let meta = registry.create(&body).map_err(registry_error_to_protocol)?;
+    crate::timing::start_with_default(&registry, &meta.id);
     Ok(Json(meta))
 }
 

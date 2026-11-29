@@ -4,7 +4,14 @@
  * sends writes through the session.
  */
 import { describe, expect, it, vi } from 'vitest';
-import type { EventView, Pilot, SavedFormat, TimerView } from '@gridfpv/types';
+import type {
+  EventTiming,
+  EventView,
+  Pilot,
+  SavedFormat,
+  TimerView,
+  TimingView
+} from '@gridfpv/types';
 import { EventLive, toProtocolError, type LiveSession } from '../src/lib/eventLive.svelte.js';
 import { eventView, heat, SAVED_FORMATS, timerView } from './competition.js';
 import { VIDEO_IDLE, VIDEO_OFF } from './support.js';
@@ -411,6 +418,144 @@ describe('toProtocolError', () => {
       gate.resolve(R1);
       await reading;
       expect(live.channels).toEqual([]);
+    });
+  });
+  describe('the event’s own timing', () => {
+    const GATE = timerView('gate-x1y2', 'Gate', 2);
+    const SPARE = timerView('spare-e5f6', 'Spare', 4);
+    const timedOn = (primary?: string): EventTiming => ({
+      ...(primary === undefined ? {} : { primary }),
+      alternates: [],
+      splits: [],
+      traps: [],
+      speed_unit: 'Kmh'
+    });
+    const open = async (view: EventView, over: Partial<LiveSession> = {}) => {
+      const feed = fakeSession({
+        getEventState: vi.fn(async () => view),
+        listTimers: vi.fn(async () => [SPARE, GATE]),
+        ...over
+      });
+      const live = new EventLive(feed.session, 'evt-1');
+      await live.reload();
+      await live.reloadTimers();
+      return { ...feed, live };
+    };
+
+    it('is the snapshot’s, and "Event timing" is where a new heat starts and is offered first', async () => {
+      const { live } = await open(eventView({ timing: timedOn('gate-x1y2') }));
+      expect(live.eventTiming).toEqual(timedOn('gate-x1y2'));
+      expect(live.defaultTimer).toBe('event-timing');
+      expect(live.seatSources.map((source) => source.name)).toEqual([
+        'Event timing',
+        'Spare',
+        'Gate',
+        'Bench'
+      ]);
+      expect(live.seatSources[0].primary).toBe('Gate');
+      expect(live.seatSources[0].seats.map((seat) => seat.adapter)).toEqual([
+        'event-timing',
+        'event-timing'
+      ]);
+    });
+
+    it('with no timing, or one with no primary, there is no default and no such source', async () => {
+      for (const view of [eventView(), eventView({ timing: timedOn() })]) {
+        const { live } = await open(view);
+        expect(live.defaultTimer).toBeUndefined();
+        expect(live.seatSources.map((source) => source.name)).toEqual(['Spare', 'Gate', 'Bench']);
+      }
+      const { live } = await open(eventView());
+      expect(live.eventTiming).toBeUndefined();
+    });
+
+    it('does not come from the saved profiles: the one marked for new events is not the event’s', async () => {
+      const saved: TimingView = {
+        active: 'timing-field-9z8y',
+        event: timedOn('spare-e5f6'),
+        profiles: [{ id: 'timing-field-9z8y', name: 'Field', ...timedOn('gate-x1y2') }]
+      };
+      // The snapshot says the event has no timing. What `GET /timing` says is kept as the
+      // saved profiles, and gives the event nothing.
+      const { live } = await open(eventView(), { getTiming: vi.fn(async () => saved) });
+      expect(live.timing).toEqual(saved);
+      expect(live.eventTiming).toBeUndefined();
+      expect(live.defaultTimer).toBeUndefined();
+      expect(live.seatSources.map((source) => source.name)).toEqual(['Spare', 'Gate', 'Bench']);
+    });
+
+    it('names a seat timed by the event’s timing with the channel it has on the primary', async () => {
+      const { live } = await open(eventView({ timing: timedOn('gate-x1y2') }), {
+        listChannels: vi.fn(async () => [
+          { adapter: 'gate-x1y2', seat: '1', freq_mhz: 5695 },
+          { adapter: 'spare-e5f6', seat: '1', freq_mhz: 5769 }
+        ])
+      });
+      await live.reloadChannels();
+      expect(live.names.seat('event-timing', '1')).toBe('Seat 2 · R2');
+      expect(live.names.timer('event-timing')).toBe('Event timing');
+    });
+
+    it('setTiming goes through the session for this event, then reads the snapshot and the profiles', async () => {
+      let timing: EventTiming | undefined;
+      const getTiming = vi.fn(async (): Promise<TimingView> => ({ profiles: [] }));
+      const setEventTiming = vi.fn(async (_event: string, next: EventTiming) => {
+        timing = next;
+        return { cursor: 2 };
+      });
+      const { live, session } = await open(eventView(), {
+        getEventState: vi.fn(async () =>
+          eventView({ cursor: timing ? 2 : 1, ...(timing ? { timing } : {}) })
+        ),
+        getTiming,
+        setEventTiming
+      });
+      expect(live.defaultTimer).toBeUndefined();
+      const reads = getTiming.mock.calls.length;
+
+      expect(await live.setTiming(timedOn('gate-x1y2'))).toBe(true);
+      expect(setEventTiming).toHaveBeenCalledTimes(1);
+      expect(setEventTiming).toHaveBeenCalledWith('evt-1', timedOn('gate-x1y2'));
+      expect(session.sendCommand).not.toHaveBeenCalled();
+      // Read back before it resolves: the screen answers the click at once.
+      expect(live.view?.cursor).toBe(2);
+      expect(live.eventTiming).toEqual(timedOn('gate-x1y2'));
+      expect(live.defaultTimer).toBe('event-timing');
+      expect(live.seatSources[0].name).toBe('Event timing');
+      await settle();
+      expect(getTiming.mock.calls.length).toBe(reads + 1);
+    });
+
+    it('setTiming answers false when the token prompt was cancelled, and reads no snapshot', async () => {
+      const { live, session } = await open(eventView(), {
+        setEventTiming: vi.fn(async () => undefined)
+      });
+      vi.mocked(session.getEventState).mockClear();
+      expect(await live.setTiming(timedOn('gate-x1y2'))).toBe(false);
+      expect(session.getEventState).not.toHaveBeenCalled();
+      expect(live.eventTiming).toBeUndefined();
+    });
+
+    it('a refused timing throws the Director’s sentence for the screen to show', async () => {
+      const refusal = Object.assign(new Error('"gate-x1y2" is not a timer'), {
+        status: 409,
+        code: 'Refused'
+      });
+      const { live } = await open(eventView(), {
+        setEventTiming: vi.fn(async () => Promise.reject(refusal))
+      });
+      const thrown = await live.setTiming(timedOn('gate-x1y2')).catch((e: unknown) => e);
+      expect(toProtocolError(thrown)).toEqual({
+        code: 'Refused',
+        message: '"gate-x1y2" is not a timer'
+      });
+      expect(live.eventTiming).toBeUndefined();
+    });
+
+    it('a session that cannot set the timing answers false, and nothing is sent', async () => {
+      const { live, session } = await open(eventView());
+      expect(await live.setTiming(timedOn('gate-x1y2'))).toBe(false);
+      expect(session.sendCommand).not.toHaveBeenCalled();
     });
   });
 });

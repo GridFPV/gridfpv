@@ -383,6 +383,203 @@ pub struct RaceSetup {
     pub lineup: Vec<LineupEntry>,
     /// Who owned the start.
     pub owner: StartOwner,
+    /// The other timers that time this race beside the lineup's own: alternates at the
+    /// start/finish, split gates and speed traps (`docs/primitives.md` §12.1). Fixed when
+    /// the race starts, so a race is always read with the timers it was flown on. `None`
+    /// for a race timed by its lineup's timer alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timing: Option<RaceTiming>,
+}
+
+/// The timers that time a race beside the one its lineup names (`docs/primitives.md`
+/// §12.1). It says nothing about what kind of timer each is: a source is a timer, one of
+/// that timer's own gates, and which of its seats stands for which seat of the lineup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct RaceTiming {
+    /// The **primary**: the timer the lineup's seats are on. Lap times are on its clock.
+    pub primary: AdapterId,
+    /// The **alternates**: other timers at the start/finish, first choice first. They
+    /// listen to the whole race. Their crossings count only when the race's laps are
+    /// switched to one of them ([`Event::LapTimerSet`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternates: Vec<TimingSource>,
+    /// The **split gates** round the course, in the order a pilot meets them after the
+    /// start/finish. A pass at one is never a lap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splits: Vec<SplitGate>,
+    /// The **speed traps**: two gates with a known distance between them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traps: Vec<SpeedTrap>,
+    /// The unit this race's speeds are shown in. For views only: a speed is stored in
+    /// millimetres a second whatever this says.
+    #[serde(default)]
+    pub speed_unit: SpeedUnit,
+}
+
+/// The unit speeds are shown in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub enum SpeedUnit {
+    /// Kilometres an hour.
+    #[default]
+    Kmh,
+    /// Miles an hour.
+    Mph,
+}
+
+impl RaceTiming {
+    /// Every timer named here beside the primary, each once.
+    pub fn other_timers(&self) -> Vec<&AdapterId> {
+        let mut out: Vec<&AdapterId> = Vec::new();
+        let sources = self
+            .alternates
+            .iter()
+            .chain(self.splits.iter().flat_map(|gate| gate.sources.iter()));
+        for source in sources {
+            if source.adapter != self.primary && !out.contains(&&source.adapter) {
+                out.push(&source.adapter);
+            }
+        }
+        out
+    }
+}
+
+/// One timer's part in timing a race: which of its own gates, and which of its seats is
+/// which seat of the lineup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct TimingSource {
+    pub adapter: AdapterId,
+    /// The timer's own gate the passes come from. The lap gate for a timer that is one
+    /// gate; a source that reports several gates itself (a sim) names one of them.
+    #[serde(default, skip_serializing_if = "GateIndex::is_lap_gate")]
+    pub gate: GateIndex,
+    /// Which seat of this timer is which seat of the lineup. A lineup seat that is not
+    /// here has no pass from this timer.
+    pub seats: Vec<SeatPair>,
+}
+
+impl TimingSource {
+    /// The lineup's seat that this timer's seat `theirs` stands for.
+    pub fn lineup_seat(&self, theirs: &SeatRef) -> Option<&SeatRef> {
+        self.seats
+            .iter()
+            .find(|pair| &pair.theirs == theirs)
+            .map(|pair| &pair.seat)
+    }
+}
+
+/// One seat of the lineup, and the seat on another timer that hears the same pilot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SeatPair {
+    /// The seat on the primary, as the lineup names it.
+    pub seat: SeatRef,
+    /// The seat on the other timer.
+    pub theirs: SeatRef,
+}
+
+/// A gate round the course that is not the start/finish, and the timers at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SplitGate {
+    /// The director's name for it ("Split 1", "Back straight").
+    pub name: String,
+    /// The timers at this gate, first choice first.
+    pub sources: Vec<TimingSource>,
+}
+
+/// Two gates a known distance apart. The speed through it is that distance over the time
+/// between the two passes: the average over the stretch, not a top speed.
+///
+/// A gate is named by its number: `0` is the start/finish, and `n` is the nth split gate
+/// (`RaceTiming::splits[n - 1]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct SpeedTrap {
+    pub name: String,
+    /// The gate the stretch starts at.
+    pub from: u32,
+    /// The gate the stretch ends at.
+    pub to: u32,
+    /// The distance between the two, in millimetres.
+    pub distance_mm: u32,
+}
+
+/// The handle a heat's seat carries where a timer's id would be, when the heat is timed
+/// by **the event's timing** and not by one named timer (`docs/primitives.md` §12.1). It
+/// is swapped for the event's primary whenever the heat is worked out, so a heat made
+/// before the event's timing changed is flown on the timers the event has now. Never shown.
+pub const EVENT_TIMING_ADAPTER: &str = "event-timing";
+
+impl AdapterId {
+    /// The stand-in for "the event's timing" (see [`EVENT_TIMING_ADAPTER`]).
+    pub fn event_timing() -> Self {
+        AdapterId(EVENT_TIMING_ADAPTER.to_owned())
+    }
+
+    /// Whether this is the stand-in for the event's timing and not a timer.
+    pub fn is_event_timing(&self) -> bool {
+        self.0 == EVENT_TIMING_ADAPTER
+    }
+}
+
+/// One split gate, as a director sets it up: its name and the timers at it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct ProfileSplit {
+    /// The director's name for it.
+    pub name: String,
+    /// The timers at it, first choice first. At least one.
+    pub timers: Vec<AdapterId>,
+}
+
+/// An event's **timing**: which timer does what at this event (`docs/primitives.md`
+/// §12.1). The event owns it. It may start as a copy of a saved profile, and is then
+/// changed in the event without touching that profile.
+///
+/// It names timers and nothing else: it does not care what kind a timer is.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct EventTiming {
+    /// The timer at the start/finish. Absent while none is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub primary: Option<AdapterId>,
+    /// Other timers at the start/finish, first choice first.
+    #[serde(default)]
+    pub alternates: Vec<AdapterId>,
+    /// The split gates, in the order a pilot meets them after the start/finish.
+    #[serde(default)]
+    pub splits: Vec<ProfileSplit>,
+    /// The speed traps. A gate is named by its number: `0` is the start/finish and `n`
+    /// is the nth split gate.
+    #[serde(default)]
+    pub traps: Vec<SpeedTrap>,
+    #[serde(default)]
+    pub speed_unit: SpeedUnit,
+    /// The primary's seats, by its own handles, in seat order. Only kept for a timer that
+    /// names its seats: a heat timed by the event's timing holds seat numbers, and this is
+    /// how seat 2 is found on such a timer. Empty for a timer that numbers its seats from
+    /// 0, as an OFT timer and a RotorHazard node do. Filled in by the Director.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seats: Vec<SeatRef>,
+}
+
+impl EventTiming {
+    /// The seat of the primary that a heat timed by the event's timing means by `seat`:
+    /// a seat number counted from 0. `None` while the event has no primary.
+    pub fn primary_seat(&self, seat: &SeatRef) -> Option<(AdapterId, SeatRef)> {
+        let primary = self.primary.clone()?;
+        let named = seat
+            .0
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| self.seats.get(index));
+        Some((primary, named.unwrap_or(seat).clone()))
+    }
 }
 
 /// Why a race was discarded. Optional, and one tap to pick (`docs/primitives.md` §5.1).
@@ -850,6 +1047,18 @@ pub enum Event {
     RestartMarked { race: RaceId, crossing: LogRef },
     /// Undo a restart mark.
     RestartUnmarked { race: RaceId, crossing: LogRef },
+    /// Count a race's laps from this timer: the race's primary, or one of its alternates
+    /// (`docs/primitives.md` §12.1). A race's laps come from one timer at the
+    /// start/finish, the primary until this says otherwise. Every timer's crossings are
+    /// kept either way, so this can be changed back.
+    LapTimerSet {
+        race: RaceId,
+        timer: AdapterId,
+        /// Grid did this itself, because the primary went away mid-race. Absent for a
+        /// person's call.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto: bool,
+    },
 
     // --- the phase tree and its rulings (docs/primitives.md §5.2, §5.7, §5.8) ---
     /// A phase was added to the event's tree, or changed.
@@ -984,6 +1193,10 @@ pub enum Event {
     /// one set wins. A format may carry a minimum lap of its own, which then wins for the
     /// heats under it.
     LapRulesSet { rules: LapRules },
+    /// The event set its timing: which timer does what (`docs/primitives.md` §12.1). The
+    /// last one set wins. It holds for races started from then on; a race already started
+    /// keeps the timers written into it ([`RaceSetup::timing`]).
+    TimingSet { timing: EventTiming },
     /// The director set the run queue: the order they mean to fly heats in. Heats not
     /// listed follow after, in the default order. A suggestion only: any ready heat can
     /// be started at any time.
@@ -1395,6 +1608,7 @@ mod tests {
                 },
             ],
             owner: StartOwner::Grid,
+            timing: None,
         }
     }
 

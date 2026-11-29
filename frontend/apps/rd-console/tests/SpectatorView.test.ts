@@ -3,7 +3,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
-import type { EventView, Pilot } from '@gridfpv/types';
+import type { EventView, Pilot, RaceView, SpeedUnit } from '@gridfpv/types';
 import SpectatorView from '../src/screens/SpectatorView.svelte';
 import {
   TWO_MINUTE_QUALI,
@@ -17,6 +17,18 @@ import {
 } from './competition.js';
 import { SIGNUP_PILOTS, signupEvent, signupSheet } from './signupFixtures.js';
 import { openLive } from './support.js';
+import {
+  TIMED_PILOTS,
+  TIMED_RAW,
+  ace,
+  bee,
+  expectNoRaw,
+  forVisitor,
+  lapSplits,
+  onOneTimer,
+  visitorTiming,
+  words
+} from './timingFixtures.js';
 
 beforeEach(() => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -1058,5 +1070,400 @@ describe('SpectatorView: the Sign up tab', () => {
     await fireEvent.click(tab('Sign up'));
     await fireEvent.click(screen.getByRole('button', { name: 'Take Seat 1 in Qualifying Heat 2' }));
     expect(signup.take).toHaveBeenCalledOnce();
+  });
+});
+
+describe('SpectatorView: split times and speeds', () => {
+  const HEAT = 'quali-x9z1';
+  const NEXT = 'quali-k4m2';
+  const RAW = [...TIMED_RAW, HEAT, NEXT, '#1', '#2'];
+  const ACE = { id: 'p-1a', callsign: 'Ace' };
+  const BEE = { id: 'p-2b', callsign: 'Bee' };
+
+  /**
+   * A race as a visitor is given it: its split gates, traps and unit, each seat's splits
+   * and speeds, and no alternate timer anywhere.
+   */
+  const timedRace = (
+    state: RaceView['state'],
+    unit: SpeedUnit = 'Kmh',
+    over: Partial<RaceView> = {}
+  ): RaceView =>
+    race(HEAT, 1, state, {
+      started_at: 0,
+      tone_at: 0,
+      timing: visitorTiming(unit),
+      seats: [forVisitor(ace()), forVisitor(bee())],
+      ...over
+    });
+  /** The same seats and laps on one timer. */
+  const plainRace = (state: RaceView['state'], number = 1): RaceView =>
+    race(HEAT, number, state, {
+      started_at: 0,
+      tone_at: 0,
+      seats: [onOneTimer(ace()), onOneTimer(bee())]
+    });
+  const phases = () => [
+    heat(HEAT, 'Qualifying Heat 1', ['p-1a', 'p-2b'], {
+      ranking: [
+        placed('p-1a', 1, { laps: 2, best_lap_micros: 8 * S }),
+        placed('p-2b', 2, { laps: 1, best_lap_micros: 9 * S })
+      ]
+    }),
+    heat(NEXT, 'Qualifying Heat 2', ['p-3c'])
+  ];
+  /** A race on now. */
+  const racing = (on: RaceView): EventView =>
+    eventView({ now: 20 * S, phases: phases(), races: [on], current_race: on.race });
+  /** Races that are saved, the heat they were flown in still on the timer. */
+  const flownDay = (...races: RaceView[]): EventView =>
+    eventView({ now: 60 * S, phases: phases(), races, on_timer: HEAT });
+
+  async function openTimed(view: EventView, who?: { id: string; callsign: string }) {
+    const { live } = await openLive(view, { listPilots: vi.fn(async () => TIMED_PILOTS) });
+    render(SpectatorView, { live, pilot: who, buzz: vi.fn() });
+  }
+  const traps = (within_: HTMLElement = document.body) =>
+    within(within_).queryByRole('list', { name: 'Fastest through each trap' });
+  const trapLines = (within_?: HTMLElement) =>
+    within(traps(within_)!)
+      .getAllByRole('listitem')
+      .map((line) => words(line));
+  /** A table as words: a string a row, cells joined by " | ". */
+  const rowsOf = (table: HTMLElement): string[] =>
+    within(table)
+      .getAllByRole('row')
+      .map((row) => [...row.querySelectorAll('th, td')].map((cell) => words(cell)).join(' | '));
+  async function showHeatResults() {
+    await fireEvent.click(tab('Results'));
+    await fireEvent.change(screen.getByRole('combobox', { name: 'Show' }), {
+      target: { value: HEAT }
+    });
+    return screen.getByRole('region', { name: 'Results' });
+  }
+
+  describe('the current race', () => {
+    it('names the fastest through each trap under the table of a race that is on', async () => {
+      await openTimed(racing(timedRace('Running')));
+      const section = screen.getByRole('region', { name: 'Current race' });
+      expect(screen.getByTestId('race-word')).toHaveTextContent('Racing');
+      expect(trapLines(section)).toEqual(['Straight 90.0 km/h Ace', 'Home 54.0 km/h Ace']);
+      expect(
+        within(traps(section)!)
+          .getAllByRole('listitem')
+          .map((line) => line.getAttribute('title'))
+      ).toEqual(['Start/finish to Far end, 25 m', 'Tree to Start/finish, 40 m']);
+      const table = within(section).getByRole('table', { name: 'Pilots in this race' });
+      expect(
+        table.compareDocumentPosition(traps(section)!) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy();
+      expectNoRaw(RAW);
+    });
+
+    it('keeps the race table as it was: no trap column on it', async () => {
+      await openTimed(racing(timedRace('Running')));
+      const table = screen.getByRole('table', { name: 'Pilots in this race' });
+      expect(rowsOf(table)).toEqual([
+        'Place | Pilot | Laps | Last | Best',
+        '1st | Ace | 2 | 8.000 | 8.000',
+        '2nd | Bee | 1 | 9.000 | 9.000'
+      ]);
+      expect(table.querySelector('[data-top-speed]')).toBeNull();
+    });
+
+    it('orders a running race by who leads on the track, and a saved race by its result', async () => {
+      const seats = [ace({ track_position: 2 }), bee({ track_position: 1 })];
+      await openTimed(racing(timedRace('Running', 'Kmh', { seats })));
+      expect(rowsOf(screen.getByRole('table', { name: 'Pilots in this race' })).slice(1)).toEqual([
+        '1st | Bee | 1 | 9.000 | 9.000',
+        '2nd | Ace | 2 | 8.000 | 8.000'
+      ]);
+      cleanup();
+      await openTimed(flownDay(timedRace('Saved', 'Kmh', { stopped_at: 30 * S, seats })));
+      const table = await screen.findByRole('table', { name: 'Pilots in this race' });
+      expect(rowsOf(table).slice(1)).toEqual([
+        '1st | Ace | 2 | 8.000 | 8.000',
+        '2nd | Bee | 1 | 9.000 | 9.000'
+      ]);
+    });
+
+    it('still names them for the race just flown', async () => {
+      await openTimed(flownDay(timedRace('Saved', 'Kmh', { stopped_at: 30 * S })));
+      expect(screen.getByTestId('race-word')).not.toHaveTextContent('Up next');
+      expect(screen.getByTestId('race-heat')).toHaveTextContent('Qualifying Heat 1');
+      expect(trapLines(screen.getByRole('region', { name: 'Current race' }))).toEqual([
+        'Straight 79.2 km/h Bee',
+        'Home 54.0 km/h Ace'
+      ]);
+    });
+
+    it('shows miles an hour when the race asks for them', async () => {
+      await openTimed(racing(timedRace('Running', 'Mph')));
+      expect(trapLines()).toEqual(['Straight 55.9 mph Ace', 'Home 33.6 mph Ace']);
+      expect(document.body).not.toHaveTextContent('km/h');
+    });
+
+    it('has no line while nobody has been through a trap', async () => {
+      const early = timedRace('Running', 'Kmh', {
+        seats: [
+          forVisitor(ace({ splits: [lapSplits(undefined, 1, [[1, 2.5]])] })),
+          forVisitor(bee({ splits: [] }))
+        ]
+      });
+      await openTimed(racing(early));
+      expect(screen.getByRole('table', { name: 'Pilots in this race' })).toBeVisible();
+      expect(traps()).toBeNull();
+    });
+
+    it('has no line for a race on one timer', async () => {
+      await openTimed(racing(plainRace('Running')));
+      expect(screen.getByRole('table', { name: 'Pilots in this race' })).toBeVisible();
+      expect(traps()).toBeNull();
+      expect(document.body).not.toHaveTextContent('km/h');
+      expect(document.body).not.toHaveTextContent('mph');
+    });
+
+    it('has no line for the heat that is up next, whatever was flown before it', async () => {
+      const view = flownDay(timedRace('Saved', 'Kmh', { stopped_at: 30 * S }));
+      view.on_timer = NEXT;
+      view.queue = [NEXT];
+      await openTimed(view);
+      expect(screen.getByTestId('race-word')).toHaveTextContent('Up next');
+      expect(screen.getByTestId('race-heat')).toHaveTextContent('Qualifying Heat 2');
+      expect(traps()).toBeNull();
+      expect(screen.getByRole('region', { name: 'Current race' })).not.toHaveTextContent('km/h');
+    });
+
+    it('names an open seat by its seat', async () => {
+      const openSeat = forVisitor(
+        bee({ pilot: undefined, splits: [lapSplits(21, 2, [], [[0, 30_000]])] })
+      );
+      await openTimed(
+        racing(timedRace('Running', 'Kmh', { seats: [forVisitor(ace()), openSeat] }))
+      );
+      expect(trapLines()).toEqual(['Straight 108 km/h Seat 2', 'Home 54.0 km/h Ace']);
+      expectNoRaw(RAW);
+    });
+  });
+
+  describe('a race under Results', () => {
+    it('has a column for each trap, with each pilot’s top speed or a dash', async () => {
+      await openTimed(flownDay(timedRace('Saved')));
+      const section = await showHeatResults();
+      const table = within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' });
+      expect(rowsOf(table)).toEqual([
+        'Place | Pilot | Laps | Best lap | Total | Straight | Back | Home',
+        // Ace's 90.0 km/h was on the lap left in the air: a race that is over does not count it.
+        '1st | Ace | 2 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h',
+        '2nd | Bee | 1 | 9.000 | 9.000 | 79.2 km/h | – | –'
+      ]);
+      expect(table.querySelectorAll('[data-top-speed]')).toHaveLength(6);
+      expect(
+        within(table)
+          .getAllByRole('columnheader')
+          .slice(5)
+          .map((header) => header.getAttribute('title'))
+      ).toEqual(['Top speed through Straight', 'Top speed through Back', 'Top speed through Home']);
+      expectNoRaw(RAW);
+    });
+
+    it('names the fastest through each trap under the race’s table', async () => {
+      await openTimed(flownDay(timedRace('Saved')));
+      const section = await showHeatResults();
+      const table = within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' });
+      expect(trapLines(section)).toEqual(['Straight 79.2 km/h Bee', 'Home 54.0 km/h Ace']);
+      expect(
+        table.compareDocumentPosition(traps(section)!) & Node.DOCUMENT_POSITION_FOLLOWING
+      ).toBeTruthy();
+    });
+
+    it('shows miles an hour when the race asks for them', async () => {
+      await openTimed(flownDay(timedRace('Saved', 'Mph')));
+      const section = await showHeatResults();
+      expect(
+        rowsOf(within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' })).slice(1)
+      ).toEqual([
+        '1st | Ace | 2 | 8.000 | 18.000 | 44.7 mph | – | 33.6 mph',
+        '2nd | Bee | 1 | 9.000 | 9.000 | 49.2 mph | – | –'
+      ]);
+      expect(trapLines(section)).toEqual(['Straight 49.2 mph Bee', 'Home 33.6 mph Ace']);
+      expect(section).not.toHaveTextContent('km/h');
+    });
+
+    it('a race on one timer has the columns it always had, and no line under it', async () => {
+      await openTimed(flownDay(plainRace('Saved')));
+      const section = await showHeatResults();
+      const table = within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' });
+      expect(rowsOf(table)).toEqual([
+        'Place | Pilot | Laps | Best lap | Total',
+        '1st | Ace | 2 | 8.000 | 18.000',
+        '2nd | Bee | 1 | 9.000 | 9.000'
+      ]);
+      expect(section.querySelector('[data-top-speed]')).toBeNull();
+      expect(traps(section)).toBeNull();
+      expect(section).not.toHaveTextContent('km/h');
+    });
+
+    it('gives each race of a heat its own columns and its own line', async () => {
+      const second = { ...timedRace('Saved', 'Mph'), race: `${HEAT}#2` };
+      await openTimed(flownDay(plainRace('Saved'), second));
+      const section = await showHeatResults();
+      expect(
+        rowsOf(within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' }))[0]
+      ).toBe('Place | Pilot | Laps | Best lap | Total');
+      expect(
+        rowsOf(within(section).getByRole('table', { name: 'Qualifying Heat 1 race 2' }))[0]
+      ).toBe('Place | Pilot | Laps | Best lap | Total | Straight | Back | Home');
+      // One line of fastest passes: the timed race's.
+      expect(
+        within(section).getAllByRole('list', { name: 'Fastest through each trap' })
+      ).toHaveLength(1);
+      expect(trapLines(section)).toEqual(['Straight 49.2 mph Bee', 'Home 33.6 mph Ace']);
+      // The heat's own result over both races has no speed in it: a speed is never scored.
+      const overall = within(section).getByRole('table', { name: 'Result of Qualifying Heat 1' });
+      expect(overall.querySelector('[data-top-speed]')).toBeNull();
+      expect(overall).not.toHaveTextContent('mph');
+    });
+
+    it('the overall table says nothing of speeds', async () => {
+      await openTimed(flownDay(timedRace('Saved')));
+      await fireEvent.click(tab('Results'));
+      const section = screen.getByRole('region', { name: 'Results' });
+      expect(within(section).getByRole('table', { name: 'Results' })).toBeVisible();
+      expect(section.querySelector('[data-top-speed]')).toBeNull();
+      expect(traps(section)).toBeNull();
+      expect(section).not.toHaveTextContent('km/h');
+    });
+
+    it('opens to lap times with each lap’s splits and speeds, by name only', async () => {
+      await openTimed(flownDay(timedRace('Saved')));
+      await showHeatResults();
+      await fireEvent.click(
+        screen.getByRole('button', { name: 'Lap times of Qualifying Heat 1 race 1' })
+      );
+      const dialog = screen.getByRole('dialog');
+      const aceLaps = within(dialog).getByRole('region', { name: 'Laps of Ace' });
+      expect(
+        [...aceLaps.querySelectorAll('[data-timing]')].map((part) => [
+          part.getAttribute('data-timing'),
+          words(part)
+        ])
+      ).toEqual([
+        ['split', 'Far end 3.000'],
+        ['split', 'Tree 7.000'],
+        ['speed', 'Straight 72.0 km/h'],
+        ['speed', 'Home 36.0 km/h'],
+        ['split', 'Tree 6.500'],
+        ['speed', 'Home 54.0 km/h']
+      ]);
+      expect([...aceLaps.querySelectorAll('[data-top-speed]')].map(words)).toEqual([
+        '72.0 km/h',
+        '54.0 km/h'
+      ]);
+      expect(trapLines(dialog)).toEqual(['Straight 79.2 km/h Bee', 'Home 54.0 km/h Ace']);
+      expectNoRaw(RAW);
+    });
+  });
+
+  describe('a pilot’s own races', () => {
+    const totals = (name: string) =>
+      screen.getByText(name).closest('li')!.querySelector('.totals') as HTMLElement;
+
+    it('list the pilot’s top speed through each trap after the best lap and the total', async () => {
+      await openTimed(flownDay(timedRace('Saved')), ACE);
+      expect(tab(/^Me/)).toHaveAttribute('aria-selected', 'true');
+      const line = totals('Qualifying Heat 1 · race 1');
+      // The order and the words. How the dots between two traps are spaced is not pinned.
+      expect(words(line)).toMatch(
+        /^Best 8\.000 · Total 18\.000 ?· ?Straight 72\.0 km\/h ?· ?Home 54\.0 km\/h$/
+      );
+      expect([...line.querySelectorAll('[data-top-speed]')].map(words)).toEqual([
+        '72.0 km/h',
+        '54.0 km/h'
+      ]);
+      expect(
+        [...line.querySelectorAll('[title]')].map((part) => [
+          words(part),
+          part.getAttribute('title')
+        ])
+      ).toEqual([
+        ['Straight 72.0 km/h', 'Your top speed through Straight'],
+        ['Home 54.0 km/h', 'Your top speed through Home']
+      ]);
+      expectNoRaw(RAW);
+    });
+
+    it('are the pilot’s own, not the race’s fastest', async () => {
+      await openTimed(flownDay(timedRace('Saved')), BEE);
+      const line = totals('Qualifying Heat 1 · race 1');
+      // Bee never flew through Home: it is left out, not shown as a dash.
+      expect([...line.querySelectorAll('[title]')].map(words)).toEqual(['Straight 79.2 km/h']);
+      // Ace's top speed is not Bee's.
+      expect(line).not.toHaveTextContent('72.0');
+      expect(line).not.toHaveTextContent('Home');
+    });
+
+    it('are in the race’s own unit', async () => {
+      await openTimed(flownDay(timedRace('Saved', 'Mph')), ACE);
+      expect(
+        [...totals('Qualifying Heat 1 · race 1').querySelectorAll('[data-top-speed]')].map(words)
+      ).toEqual(['44.7 mph', '33.6 mph']);
+    });
+
+    it('leave the laps list as it was: no split under a lap', async () => {
+      await openTimed(flownDay(timedRace('Saved')), ACE);
+      const laps = screen.getByRole('list', { name: 'Laps of Qualifying Heat 1 · race 1' });
+      expect(within(laps).getAllByRole('listitem').map(words)).toEqual(['1 10.000', '2 8.000']);
+    });
+
+    it('a race on one timer has the best lap and the total, and nothing after', async () => {
+      await openTimed(flownDay(plainRace('Saved')), ACE);
+      const line = totals('Qualifying Heat 1 · race 1');
+      expect(words(line)).toBe('Best 8.000 · Total 18.000');
+      expect(document.body.querySelector('[data-top-speed]')).toBeNull();
+      expect(document.body).not.toHaveTextContent('km/h');
+    });
+
+    it('open to lap times with the pilot’s own column marked', async () => {
+      await openTimed(flownDay(timedRace('Saved')), BEE);
+      await fireEvent.click(
+        screen.getByRole('button', { name: 'Lap times of Qualifying Heat 1 · race 1' })
+      );
+      const dialog = screen.getByRole('dialog');
+      expect(within(dialog).getByRole('region', { name: 'Laps of Bee' })).toHaveClass('me');
+      expect(within(dialog).getByRole('region', { name: 'Laps of Ace' })).not.toHaveClass('me');
+      expect(dialog.querySelectorAll('[data-lap-timing]')).toHaveLength(3);
+    });
+  });
+
+  it('shows none of it differently when the race names its alternates', async () => {
+    // What the Director's own pages read: the same race, with the alternates in it.
+    const full = race(HEAT, 1, 'Saved', {
+      started_at: 0,
+      stopped_at: 30 * S,
+      timing: { ...visitorTiming(), alternates: ['backup-c3d4', 'spare-e5f6'] },
+      seats: [ace(), bee()]
+    });
+    await openTimed(flownDay(full), ACE);
+    const mine = words(screen.getByRole('region', { name: 'Me' }));
+    await fireEvent.click(tab('Current race'));
+    const now = trapLines();
+    const section = await showHeatResults();
+    const results = rowsOf(
+      within(section).getByRole('table', { name: 'Qualifying Heat 1 race 1' })
+    );
+    expectNoRaw(RAW);
+    for (const timer of ['Backup', 'Spare']) expect(document.body).not.toHaveTextContent(timer);
+    cleanup();
+
+    await openTimed(flownDay(timedRace('Saved', 'Kmh', { stopped_at: 30 * S })), ACE);
+    expect(words(screen.getByRole('region', { name: 'Me' }))).toBe(mine);
+    await fireEvent.click(tab('Current race'));
+    expect(trapLines()).toEqual(now);
+    const again = await showHeatResults();
+    expect(rowsOf(within(again).getByRole('table', { name: 'Qualifying Heat 1 race 1' }))).toEqual(
+      results
+    );
+    expect(results[1]).toBe('1st | Ace | 2 | 8.000 | 18.000 | 72.0 km/h | – | 54.0 km/h');
   });
 });

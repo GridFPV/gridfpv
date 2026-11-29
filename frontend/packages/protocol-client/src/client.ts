@@ -12,11 +12,12 @@
  */
 
 import type {
-  AddressRequest,
-  BuiltinClasses,
   ActiveEvent,
+  ActiveTimingRequest,
   AdapterId,
+  AddressRequest,
   BracketRequest,
+  BuiltinClasses,
   Class,
   ClassId,
   Command,
@@ -25,11 +26,12 @@ import type {
   CreateEventRequest,
   CreatePilotRequest,
   CreateTimerRequest,
-  RenameTimerRequest,
   DataCopy,
   DataExport,
   DataInfo,
   DiscoveredTimer,
+  Door,
+  DoorRequest,
   EventId,
   EventMeta,
   EventView,
@@ -37,11 +39,7 @@ import type {
   KioskPassView,
   KioskView,
   MainsRequest,
-  RoundRobinRequest,
-  Door,
-  DoorRequest,
   NetworkView,
-  TokenRequest,
   OverlayLook,
   OverlayPlacement,
   PassRequest,
@@ -56,12 +54,15 @@ import type {
   PublicPilot,
   RaceId,
   RaceSignal,
+  RenameTimerRequest,
   RenderRequest,
+  RoundRobinRequest,
   SavedFormat,
   SeatChannel,
   SeatLevels,
   SeatProfile,
   SeatProfileRequest,
+  SeatRef,
   SetClassHiddenRequest,
   SignalChunk,
   SignupSeat,
@@ -69,12 +70,16 @@ import type {
   TimerConfig,
   TimerProfiles,
   TimerView,
+  TimingProfile,
+  TimingProfileRequest,
+  TimingView,
+  EventTiming,
+  TokenRequest,
   UpdateClassRequest,
   UpdatePilotRequest,
   VideoSettings,
   VideoSettingsRequest,
-  VideoStatus,
-  SeatRef
+  VideoStatus
 } from '@gridfpv/types';
 
 /** Minimal `fetch` surface this client needs (injectable for tests / Node). */
@@ -687,6 +692,105 @@ export async function applyProfile(
     `/timers/${encodeURIComponent(timer)}/profiles/${encodeURIComponent(profile)}/apply`,
     { method: 'POST', token, fetch: options.fetch },
     'apply the profile'
+  );
+}
+
+/**
+ * Every saved timing profile, which one new events start with, and the open event's own
+ * timing (`GET /timing`). An open read. A timing profile says which timer does what: the
+ * primary, its alternates, the split gates and the speed traps (docs/primitives.md §12.1).
+ */
+export async function getTiming(
+  baseUrl: string,
+  options: { token?: string; fetch?: FetchLike } = {}
+): Promise<TimingView> {
+  return apiJson<TimingView>(baseUrl, '/timing', options, 'read the timing profiles');
+}
+
+/**
+ * Save a new timing profile (`POST /timing/profiles`). RD-gated. The first one saved is
+ * the one new events start with.
+ */
+export async function createTimingProfile(
+  baseUrl: string,
+  request: TimingProfileRequest,
+  token?: string,
+  options: { fetch?: FetchLike } = {}
+): Promise<TimingProfile> {
+  return apiJson<TimingProfile>(
+    baseUrl,
+    '/timing/profiles',
+    { method: 'POST', body: request, token, fetch: options.fetch },
+    'save the timing profile'
+  );
+}
+
+/** Change a timing profile (`PUT /timing/profiles/{id}`). RD-gated. */
+export async function updateTimingProfile(
+  baseUrl: string,
+  profile: string,
+  request: TimingProfileRequest,
+  token?: string,
+  options: { fetch?: FetchLike } = {}
+): Promise<TimingProfile> {
+  return apiJson<TimingProfile>(
+    baseUrl,
+    `/timing/profiles/${encodeURIComponent(profile)}`,
+    { method: 'PUT', body: request, token, fetch: options.fetch },
+    'change the timing profile'
+  );
+}
+
+/** Remove a timing profile (`DELETE /timing/profiles/{id}`). RD-gated. */
+export async function deleteTimingProfile(
+  baseUrl: string,
+  profile: string,
+  token?: string,
+  options: { fetch?: FetchLike } = {}
+): Promise<void> {
+  await apiRequest(
+    baseUrl,
+    `/timing/profiles/${encodeURIComponent(profile)}`,
+    { method: 'DELETE', token, fetch: options.fetch },
+    'delete the timing profile'
+  );
+}
+
+/**
+ * Choose the timing profile new events start with a copy of, or none
+ * (`PUT /timing/active`). RD-gated. Resolves to every profile and the one now chosen.
+ */
+export async function useTimingProfile(
+  baseUrl: string,
+  profile: string | undefined,
+  token?: string,
+  options: { fetch?: FetchLike } = {}
+): Promise<TimingView> {
+  const body: ActiveTimingRequest = profile === undefined ? {} : { profile };
+  return apiJson<TimingView>(
+    baseUrl,
+    '/timing/active',
+    { method: 'PUT', body, token, fetch: options.fetch },
+    'choose the timing profile'
+  );
+}
+
+/**
+ * Set an event's own timing: which timer does what at this event
+ * (`PUT /events/{id}/timing`). RD-gated. It holds from the next race started.
+ */
+export async function setEventTiming(
+  baseUrl: string,
+  eventId: string,
+  timing: EventTiming,
+  token?: string,
+  options: { fetch?: FetchLike } = {}
+): Promise<CommandOutcome> {
+  return apiJson<CommandOutcome>(
+    baseUrl,
+    `/events/${encodeURIComponent(eventId)}/timing`,
+    { method: 'PUT', body: timing, token, fetch: options.fetch },
+    "set the event's timing"
   );
 }
 

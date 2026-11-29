@@ -6,11 +6,14 @@
    * A seat card lists only its latest laps, so it stays one size in a long practice. This
    * is where the rest are: every seat's laps, shut until opened so it never clutters the
    * page. It can be narrowed to one seat or one pilot, and put fastest first.
+   *
+   * A race with split gates or speed traps has a column for each. A race on one timer has
+   * none of them.
    */
   import { Collapsible, Select, formatMicros } from '@gridfpv/components';
   import type { PilotId, RaceView } from '@gridfpv/types';
   import type { Names } from '../lib/names.js';
-  import { allLapRows, filterLapRows, type LapOrder } from '../lib/run.js';
+  import { allLapRows, filterLapRows, lapColumns, type LapOrder } from '../lib/run.js';
 
   let { race, names }: { race: RaceView; names: Names } = $props();
 
@@ -20,6 +23,7 @@
   let order = $state<LapOrder>('flown');
 
   const rows = $derived(allLapRows(race, names));
+  const columns = $derived(lapColumns(race));
   /** The seats and pilots that have a lap, for the two pickers. */
   const seats = $derived([...new Map(rows.map((row) => [row.seatKey, row.seatName]))]);
   const pilots = $derived(
@@ -90,6 +94,12 @@
             <th scope="col">Pilot</th>
             <th scope="col" class="num">Lap</th>
             <th scope="col" class="num">Time</th>
+            {#each columns.splits as column (column.gate)}
+              <th scope="col" class="num" data-col="split">{column.name}</th>
+            {/each}
+            {#each columns.traps as column (column.trap)}
+              <th scope="col" class="num" data-col="speed" title={column.stretch}>{column.name}</th>
+            {/each}
           </tr>
         </thead>
         <tbody>
@@ -99,6 +109,21 @@
               <td class:muted={row.pilot === undefined}>{row.who}</td>
               <td class="num">{row.number}</td>
               <td class="num time">{formatMicros(row.micros)}</td>
+              {#each columns.splits as column (column.gate)}
+                {@const cell = row.splits.find((split) => split.gate === column.gate)}
+                <td
+                  class="num time"
+                  data-col="split"
+                  title={cell?.sectorMicros === undefined
+                    ? undefined
+                    : `Sector ${formatMicros(cell.sectorMicros)}`}>{formatMicros(cell?.micros)}</td
+                >
+              {/each}
+              {#each columns.traps as column (column.trap)}
+                <td class="num time" data-col="speed"
+                  >{row.speeds.find((speed) => speed.trap === column.trap)?.text ?? '—'}</td
+                >
+              {/each}
             </tr>
           {/each}
         </tbody>

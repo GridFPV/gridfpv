@@ -57,6 +57,11 @@ pub trait Inputs {
     fn last_seat(&self, _pilot: &PilotId) -> Option<(AdapterId, SeatRef)> {
         None
     }
+    /// The timer and seat a seat timed by **the event's timing** is on now: the event's
+    /// primary, and its seat with that number. `None` while the event has no primary.
+    fn event_seat(&self, _seat: &SeatRef) -> Option<(AdapterId, SeatRef)> {
+        None
+    }
     /// The positions the director set by hand in a heat (1 for the top).
     fn positions_set(&self, _heat: &PhaseId) -> Vec<(PilotId, u32)> {
         Vec::new()
@@ -352,9 +357,17 @@ impl Eval<'_> {
                 SeatWho::Waiting { .. } => out.waiting = true,
                 _ => {}
             }
+            // A seat timed by the event's timing is on the event's primary, as it is now.
+            // With no primary it keeps the stand-in, and the heat cannot be started.
+            let (adapter, on) = seat
+                .adapter
+                .is_event_timing()
+                .then(|| self.inputs.event_seat(&seat.seat))
+                .flatten()
+                .unwrap_or_else(|| (seat.adapter.clone(), seat.seat.clone()));
             out.lineup.push(ResolvedSeat {
-                adapter: seat.adapter.clone(),
-                seat: seat.seat.clone(),
+                adapter,
+                seat: on,
                 who,
             });
         }
@@ -427,9 +440,13 @@ impl Eval<'_> {
             let Some((adapter, seat)) = self.inputs.last_seat(pilot) else {
                 continue;
             };
-            let wanted = movable
-                .iter()
-                .position(|i| lineup[*i].adapter == adapter && lineup[*i].seat == seat);
+            // A seat timed by the event's timing is the same seat whichever timer the
+            // event's primary is now: seat 2 is seat 2 on every timer. So a pilot keeps
+            // their seat, and with it their channel, when the primary is swapped.
+            let wanted = movable.iter().position(|i| {
+                lineup[*i].seat == seat
+                    && (lineup[*i].adapter == adapter || seats[*i].adapter.is_event_timing())
+            });
             if let Some(slot) = wanted.filter(|slot| !taken[*slot]) {
                 taken[slot] = true;
                 seat_of[who] = Some(slot);

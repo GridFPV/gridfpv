@@ -79,9 +79,13 @@ fn seat_for_visitors(seat: RaceSeatView) -> RaceSeatView {
         holder,
         stints,
         finish,
+        track_position,
         hole_shot,
         laps,
         uncounted: _,
+        missed: _,
+        other_timers: _,
+        splits,
         best_lap_micros,
         total_micros,
     } = seat;
@@ -95,10 +99,17 @@ fn seat_for_visitors(seat: RaceSeatView) -> RaceSeatView {
         holder,
         stints,
         finish,
+        // Who leads on the track is plain to see at the track.
+        track_position,
         hole_shot,
         laps,
         // What the marshal set aside is the marshal's business.
         uncounted: Vec::new(),
+        // Which timer heard a pass is the marshal's business too.
+        missed: Vec::new(),
+        other_timers: Vec::new(),
+        // Split times and speeds are part of the race, like lap times.
+        splits,
         best_lap_micros,
         total_micros,
     }
@@ -120,6 +131,7 @@ fn race_for_visitors(race: RaceView) -> RaceView {
         note: _,
         discard_reason,
         locked,
+        timing,
         seats,
     } = race;
     RaceView {
@@ -138,6 +150,16 @@ fn race_for_visitors(race: RaceView) -> RaceView {
         note: None,
         discard_reason,
         locked,
+        // What the gates and traps are called. Which timers back the primary up is not
+        // a visitor's business.
+        timing: timing.map(|timing| crate::view::RaceTimingView {
+            alternates: Vec::new(),
+            // Nor which timer the laps were counted from, or how the timers compare.
+            lap_timer: timing.primary.clone(),
+            lap_timer_auto: false,
+            heard: Vec::new(),
+            ..timing
+        }),
         seats: seats.into_iter().map(seat_for_visitors).collect(),
     }
 }
@@ -148,6 +170,7 @@ pub fn for_visitors(view: EventView) -> EventView {
         cursor,
         now,
         lap_rules,
+        timing,
         rosters,
         phases,
         races,
@@ -161,6 +184,13 @@ pub fn for_visitors(view: EventView) -> EventView {
         cursor,
         now,
         lap_rules,
+        // Which timer is the primary, and nothing else: a seat timed by the event's timing
+        // is a seat of the primary, and a visitor is shown that seat's channel.
+        timing: timing.map(|timing| gridfpv_events::EventTiming {
+            primary: timing.primary,
+            seats: timing.seats,
+            ..Default::default()
+        }),
         rosters,
         phases,
         races: races.into_iter().map(race_for_visitors).collect(),
@@ -251,6 +281,7 @@ pub fn timer_for_visitors(view: TimerView) -> TimerView {
         timer_problems: _,
         // Where the timer is on the director's network.
         manage_url: _,
+        follow_problem: _,
     } = status;
     TimerView {
         timer: Timer {
@@ -277,6 +308,7 @@ pub fn timer_for_visitors(view: TimerView) -> TimerView {
             config_rev: None,
             timer_problems: Vec::new(),
             manage_url: None,
+            follow_problem: None,
         },
     }
 }
@@ -338,9 +370,21 @@ fn open_event(registry: &EventRegistry) -> Result<EventId, ProtocolError> {
 /// The open event's snapshot for a visitor.
 fn open_view(registry: &EventRegistry) -> Result<EventView, ProtocolError> {
     let id = open_event(registry)?;
-    crate::control::with_event(registry, &id, |session| {
+    let mut view = crate::control::with_event(registry, &id, |session| {
         Ok(for_visitors(EventView::build(session.state(), session.now)))
-    })
+    })?;
+    // The log may still name a timer that has been removed. Nobody is shown one.
+    let known: Vec<gridfpv_events::AdapterId> = registry
+        .timers()
+        .records()
+        .into_iter()
+        .map(|timer| timer.id)
+        .collect();
+    view.timing = view.timing.map(|timing| gridfpv_events::EventTiming {
+        primary: timing.primary.filter(|primary| known.contains(primary)),
+        ..timing
+    });
+    Ok(view)
 }
 
 /// `GET /public/event` — which event is open.

@@ -65,8 +65,13 @@ own line and page have no **+ Heat**. Open a round to see or add its heats.
 
 A phase's own page has **+ Add phase** too. It adds the new phase inside that phase.
 
-**Timed by** picks the timer. **Bench** is not a timer. On a Bench heat you log passes by
-hand on the Run page, which is handy for trying things with no hardware.
+**Timed by** picks what times the heat.
+
+- **Event timing** is the usual choice. The heat uses the event's timers, set on the
+  Details page. If the event's timing changes later, the heat follows.
+- A **timer's name** puts the heat on that one timer alone.
+- **Bench** is not a timer. On a Bench heat you log passes by hand on the Run page, which
+  is handy for trying things with no hardware.
 
 ## Formats here
 

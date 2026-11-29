@@ -37,6 +37,7 @@ use crate::auth::ControlAuth;
 use crate::error::{ErrorCode, ProtocolError};
 use crate::events::EventRegistry;
 use crate::timers::TimerConfig;
+use crate::timing::{TIMING_FILE, TimingProfile, TimingProfileRequest, TimingProfiles};
 
 /// File name of the saved formats under the data directory.
 pub const FORMATS_FILE: &str = "formats.json";
@@ -111,6 +112,8 @@ pub enum LibraryError {
         saved: &'static str,
         now: &'static str,
     },
+    #[error("{0}")]
+    BadTiming(String),
     #[error("Could not save it: {0}")]
     Io(String),
 }
@@ -118,7 +121,7 @@ pub enum LibraryError {
 impl From<LibraryError> for ProtocolError {
     fn from(error: LibraryError) -> Self {
         let code = match error {
-            LibraryError::NoName => ErrorCode::BadRequest,
+            LibraryError::NoName | LibraryError::BadTiming(_) => ErrorCode::BadRequest,
             LibraryError::NameTaken(_) | LibraryError::OtherUnit { .. } => ErrorCode::Refused,
             LibraryError::NoFormat | LibraryError::NoProfile | LibraryError::NoTimer => {
                 ErrorCode::UnknownScope
@@ -133,6 +136,7 @@ impl From<LibraryError> for ProtocolError {
 struct Inner {
     formats: Vec<SavedFormat>,
     profiles: BTreeMap<AdapterId, TimerProfiles>,
+    timing: TimingProfiles,
     data_dir: Option<PathBuf>,
 }
 
@@ -273,10 +277,15 @@ impl Library {
             .as_deref()
             .and_then(|dir| read_file(dir, PROFILES_FILE))
             .unwrap_or_default();
+        let timing = data_dir
+            .as_deref()
+            .and_then(|dir| read_file(dir, TIMING_FILE))
+            .unwrap_or_default();
         Self {
             inner: Arc::new(RwLock::new(Inner {
                 formats,
                 profiles,
+                timing,
                 data_dir,
             })),
         }
@@ -441,13 +450,121 @@ impl Library {
         })
     }
 
-    /// Forget a removed timer's profiles.
+    /// Forget a removed timer's profiles, and take it out of every timing profile.
     pub fn forget_timer(&self, timer: &AdapterId) -> Result<(), LibraryError> {
         self.change_profiles(|all| {
             all.remove(timer);
             Ok(())
+        })?;
+        self.change_timing(|all| {
+            for profile in &mut all.profiles {
+                profile.timing.forget(timer);
+            }
+            Ok(())
         })
     }
+
+    /// Change the timing profiles, and keep the change only if it could be saved.
+    fn change_timing<R>(
+        &self,
+        change: impl FnOnce(&mut TimingProfiles) -> Result<R, LibraryError>,
+    ) -> Result<R, LibraryError> {
+        let mut inner = self.write();
+        let mut timing = inner.timing.clone();
+        let out = change(&mut timing)?;
+        if timing != inner.timing {
+            write_file(&inner.data_dir, TIMING_FILE, &timing)?;
+            inner.timing = timing;
+        }
+        Ok(out)
+    }
+
+    /// Every timing profile, and which is in use (`docs/primitives.md` §12.1).
+    pub fn timing(&self) -> TimingProfiles {
+        self.read().timing.clone()
+    }
+
+    /// Save a new timing profile, already checked. Its name must be its own. The first
+    /// profile saved is put in use: one profile is the usual case, and it should not
+    /// need a second step.
+    pub fn create_timing(
+        &self,
+        timing: TimingProfileRequest,
+    ) -> Result<TimingProfile, LibraryError> {
+        self.change_timing(|all| {
+            timing_name_free(&timing.name, all, None)?;
+            let saved = TimingProfile {
+                id: format!("timing-{}", tail()),
+                timing,
+            };
+            if all.profiles.is_empty() {
+                all.active = Some(saved.id.clone());
+            }
+            all.profiles.push(saved.clone());
+            Ok(saved)
+        })
+    }
+
+    /// Change a timing profile, already checked.
+    pub fn update_timing(
+        &self,
+        id: &str,
+        timing: TimingProfileRequest,
+    ) -> Result<TimingProfile, LibraryError> {
+        self.change_timing(|all| {
+            timing_name_free(&timing.name, all, Some(id))?;
+            let found = all
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.id == id)
+                .ok_or(LibraryError::NoProfile)?;
+            found.timing = timing;
+            Ok(found.clone())
+        })
+    }
+
+    /// Remove a timing profile. If it was the one in use, none is.
+    pub fn delete_timing(&self, id: &str) -> Result<(), LibraryError> {
+        self.change_timing(|all| {
+            let before = all.profiles.len();
+            all.profiles.retain(|profile| profile.id != id);
+            if all.profiles.len() == before {
+                return Err(LibraryError::NoProfile);
+            }
+            if all.active.as_deref() == Some(id) {
+                all.active = None;
+            }
+            Ok(())
+        })
+    }
+
+    /// Choose the timing profile in use, or none.
+    pub fn use_timing(&self, id: Option<&str>) -> Result<TimingProfiles, LibraryError> {
+        self.change_timing(|all| {
+            if let Some(id) = id
+                && !all.profiles.iter().any(|profile| profile.id == id)
+            {
+                return Err(LibraryError::NoProfile);
+            }
+            all.active = id.map(str::to_owned);
+            Ok(all.clone())
+        })
+    }
+}
+
+/// Refuse a timing profile name another profile already has.
+fn timing_name_free(
+    name: &str,
+    all: &TimingProfiles,
+    except: Option<&str>,
+) -> Result<(), LibraryError> {
+    let taken = all.profiles.iter().any(|profile| {
+        Some(profile.id.as_str()) != except && same_name(&profile.timing.name, name)
+    });
+    if taken {
+        return Err(LibraryError::NameTaken(name.to_owned()));
+    }
+    Ok(())
 }
 
 /// `format` with its name trimmed, if no other saved format has that name.

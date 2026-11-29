@@ -317,6 +317,45 @@ describe('the rules form', () => {
     });
   });
 
+  it('keeps a seat the form holds that the timer does not list right now, after the listed ones', () => {
+    // The rules were made on four seats; the timer now shows two (it is off, or was swapped).
+    const two = seatSources([timerView('gate', 'Gate', 2)]);
+    const form = { ...rulesForm(undefined, sources), seats: ['3', '1', '2', '0'], open: true };
+    expect(rulesFrom(form, two).seats).toEqual([
+      // Listed: in the timer's own order.
+      { adapter: 'gate', seat: '0' },
+      { adapter: 'gate', seat: '1' },
+      // Not listed: kept, in the order the form holds them.
+      { adapter: 'gate', seat: '3' },
+      { adapter: 'gate', seat: '2' }
+    ]);
+    // Saving another rule does not take seats away.
+    const rules: SignupRules = {
+      ...RULES,
+      seats: [...RULES.seats, { adapter: 'gate', seat: '3' }]
+    };
+    const edited = { ...rulesForm(rules, two), rest: '2' };
+    expect(rulesFrom(edited, two)).toEqual({ ...rules, rest_heats: 2 });
+  });
+
+  it('keeps every seat of the form when its timer is not in the list at all', () => {
+    const form = { ...rulesForm(RULES, []), seats: ['2', '0'] };
+    expect(rulesFrom(form, []).seats).toEqual([
+      { adapter: 'gate', seat: '2' },
+      { adapter: 'gate', seat: '0' }
+    ]);
+    const other = seatSources([timerView('spare', 'Spare', 4)]);
+    expect(rulesFrom(form, other).seats).toEqual([
+      { adapter: 'gate', seat: '2' },
+      { adapter: 'gate', seat: '0' }
+    ]);
+  });
+
+  it('adds no seat the form does not hold', () => {
+    const form = { ...rulesForm(undefined, sources), seats: ['1'] };
+    expect(rulesFrom(form, sources).seats).toEqual([{ adapter: 'gate', seat: '1' }]);
+  });
+
   it('round-trips rules through the form', () => {
     const rules: SignupRules = { ...RULES, held_limit: 2, run_limit: 5, rest_heats: 1 };
     expect(rulesFrom(rulesForm(rules, sources), sources)).toEqual(rules);

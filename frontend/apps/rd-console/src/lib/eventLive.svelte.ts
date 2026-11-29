@@ -32,13 +32,16 @@ import type {
   RaceId,
   RaceSignal,
   SavedFormat,
+  AdapterId,
   SeatChannel,
   TimerView,
+  TimingView,
+  EventTiming,
   VideoSettings,
   VideoStatus
 } from '@gridfpv/types';
 import { buildNames, type Names } from './names.js';
-import { seatSources, type SeatSource } from './seats.js';
+import { EVENT_TIMING_ADAPTER, seatSources, type SeatSource } from './seats.js';
 import type { Session } from './session.svelte.js';
 import { TIMER_POLL_MS } from './timers.js';
 
@@ -65,6 +68,13 @@ export type LiveSession = Pick<
    * has no timers; seats are then named without a channel.
    */
   listChannels?: () => Promise<SeatChannel[]>;
+  /**
+   * The timing profiles and which is in use. Left out by a stand-in that has none; there
+   * is then no default timer and speeds are shown in km/h.
+   */
+  getTiming?: () => Promise<TimingView>;
+  /** Set the event's own timing. Left out by a stand-in that cannot. */
+  setEventTiming?: (event: string, timing: EventTiming) => Promise<{ cursor: number } | undefined>;
 };
 
 /** How often to ask which channel each seat is on, in milliseconds. They change rarely. */
@@ -108,11 +118,33 @@ export class EventLive {
    * every seat's name (see `names.seat`). A read that fails keeps the last answer.
    */
   channels = $state.raw<SeatChannel[]>([]);
-  /** What a heat can be timed by: every timer, then the bench. */
-  seatSources: SeatSource[] = $derived(seatSources(this.timers));
+  /**
+   * The saved timing profiles (docs/primitives.md §12.1), read with the timer list: what
+   * the event's timing can be loaded from and saved to. `undefined` until read. A read
+   * that fails keeps the last answer.
+   */
+  timing = $state.raw<TimingView | undefined>(undefined);
+  /** The event's own timing: which timer does what at this event. */
+  eventTiming: EventTiming | undefined = $derived(this.view?.timing);
+  /**
+   * What a new heat is timed by unless another is picked: the event's timing, once it
+   * has a primary.
+   */
+  defaultTimer: AdapterId | undefined = $derived(
+    this.eventTiming?.primary ? EVENT_TIMING_ADAPTER : undefined
+  );
+  /** What a heat can be timed by: the event's timing, every timer, then the bench. */
+  seatSources: SeatSource[] = $derived(seatSources(this.timers, this.eventTiming?.primary));
   /** The one resolver from ids to names for this event. */
   names: Names = $derived(
-    buildNames(this.view?.phases ?? [], this.pilots, this.timers, this.classes, this.channels)
+    buildNames(
+      this.view?.phases ?? [],
+      this.pilots,
+      this.timers,
+      this.classes,
+      this.channels,
+      this.eventTiming
+    )
   );
 
   readonly eventId: EventId;
@@ -317,6 +349,13 @@ export class EventLive {
     } catch {
       // Keep what we have.
     }
+    try {
+      const timing = await this.#session.getTiming?.();
+      if (this.#stopped || timing === undefined) return;
+      if (JSON.stringify(timing) !== JSON.stringify(this.timing)) this.timing = timing;
+    } catch {
+      // Keep what we have.
+    }
   }
 
   /**
@@ -325,6 +364,17 @@ export class EventLive {
    */
   async send(command: Command): Promise<boolean> {
     return this.#wrote(await this.#session.sendCommand(this.eventId, command));
+  }
+
+  /**
+   * Set the event's own timing: which timer does what at this event. Same answers as
+   * {@link send}. It holds from the next race started.
+   */
+  async setTiming(timing: EventTiming): Promise<boolean> {
+    const wrote = await this.#wrote(await this.#session.setEventTiming?.(this.eventId, timing));
+    // The saved profiles' answer carries the open event's timing too.
+    void this.reloadTimers();
+    return wrote;
   }
 
   /** Generate a bracket. Same answers as {@link send}. */
