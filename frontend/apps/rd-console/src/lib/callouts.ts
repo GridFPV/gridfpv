@@ -28,13 +28,22 @@ export function lapCounts(rows: readonly SeatRow[]): Map<string, number> {
   return new Map(rows.map((row) => [seatKey(row), row.laps.length]));
 }
 
+/** Who each seat's laps belonged to, by {@link seatKey}: a pilot, or nobody on an open seat. */
+export type SeatHolders = ReadonlyMap<string, string | undefined>;
+
+export function seatHolders(rows: readonly SeatRow[]): Map<string, string | undefined> {
+  return new Map(rows.map((row) => [seatKey(row), row.pilot]));
+}
+
 /**
  * What to say for the laps that are new since `before`. One line per seat that gained a
  * lap, for its latest lap only: a seat that gained two at once (a reconnect) is not read
  * out twice. With one seat in the heat the line is just the time. With more it names the
  * pilot and the lap: "Ana, lap 3, 31.20".
  *
- * A seat that lost laps (a ruling removed one) says nothing.
+ * A seat that lost laps (a ruling removed one) says nothing. Nor does an open seat that
+ * changed hands since `holders` (a pilot checked in to it, or was dropped): its card went
+ * from one set of laps to another, and none of them is a lap just flown.
  *
  * `spoken` gives how a row's pilot is said out loud (a pilot's phonetic spelling). Left
  * out, or with nothing to say for a row, the name on screen is used.
@@ -42,7 +51,8 @@ export function lapCounts(rows: readonly SeatRow[]): Map<string, number> {
 export function newLapLines(
   before: LapCounts,
   rows: readonly SeatRow[],
-  spoken?: (row: SeatRow) => string | undefined
+  spoken?: (row: SeatRow) => string | undefined,
+  holders?: SeatHolders
 ): string[] {
   const alone = rows.length === 1;
   const lines: string[] = [];
@@ -50,6 +60,7 @@ export function newLapLines(
     const had = before.get(seatKey(row)) ?? 0;
     const lap = row.laps.at(-1);
     if (row.laps.length <= had || !lap) continue;
+    if (holders?.has(seatKey(row)) && holders.get(seatKey(row)) !== row.pilot) continue;
     const time = spokenLap(lap.micros);
     const who = spoken?.(row)?.trim() || row.who;
     lines.push(alone ? time : `${who}, lap ${row.laps.length}, ${time}`);
@@ -114,6 +125,7 @@ export class Caller {
   #speaker: Speaker | undefined;
   #race: string | undefined;
   #counts: LapCounts = new Map();
+  #holders: SeatHolders = new Map();
 
   constructor(speaker: Speaker | undefined = browserSpeaker()) {
     this.#speaker = speaker;
@@ -133,16 +145,19 @@ export class Caller {
     if (race === undefined) {
       this.#race = undefined;
       this.#counts = new Map();
+      this.#holders = new Map();
       return;
     }
     if (race !== this.#race) {
       // A race this caller has not seen: what it already has is not news.
       this.#race = race;
       this.#counts = lapCounts(rows);
+      this.#holders = seatHolders(rows);
       return;
     }
-    const lines = newLapLines(this.#counts, rows, spoken);
+    const lines = newLapLines(this.#counts, rows, spoken, this.#holders);
     this.#counts = lapCounts(rows);
+    this.#holders = seatHolders(rows);
     if (!on) return;
     for (const line of lines) this.#speaker?.speak(line);
   }

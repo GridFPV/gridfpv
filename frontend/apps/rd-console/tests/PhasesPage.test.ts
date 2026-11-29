@@ -370,8 +370,70 @@ describe('Add a heat', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
     expect(await screen.findByText('Give the heat a name.')).toBeVisible();
     await fireEvent.input(within(form).getByLabelText('Heat name'), { target: { value: 'H1' } });
+    // The first saved format ranks nobody, so Open seats starts on. Off, a pilot is needed.
+    await fireEvent.click(within(form).getByLabelText('Open seats'));
     await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
-    expect(await within(form).findByRole('alert')).toHaveTextContent('Choose at least one pilot.');
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      'Choose at least one pilot, or switch on Open seats.'
+    );
+    expect(session.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('makes a practice heat of open seats with no pilot chosen', async () => {
+    const { session } = await open(eventView({ phases: [RACES] }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    // Open practice ranks nobody, so the switch is on without being touched.
+    expect(within(form).getByLabelText('Open seats')).toBeChecked();
+    await fireEvent.input(within(form).getByLabelText('Heat name'), { target: { value: 'Fly' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
+    await waitFor(() => expect(session.sendCommand).toHaveBeenCalled());
+    const kind = definedPhase(sent(session)[0], 'fly').kind as {
+      Heat: { lineup: { seat: string; source: unknown }[] };
+    };
+    // Every seat of the source, all open.
+    expect(kind.Heat.lineup.length).toBeGreaterThan(1);
+    expect(kind.Heat.lineup[0]).toEqual({ adapter: 'bench', seat: 'seat-1', source: 'Open' });
+    expect(kind.Heat.lineup.every((seat) => seat.source === 'Open')).toBe(true);
+  });
+
+  it('names the chosen pilots on the first seats and leaves the rest open', async () => {
+    const { session } = await open(eventView({ phases: [RACES] }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    await fireEvent.input(within(form).getByLabelText('Heat name'), { target: { value: 'Fly' } });
+    await fireEvent.click(within(form).getByRole('button', { name: 'Ace' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
+    await waitFor(() => expect(session.sendCommand).toHaveBeenCalled());
+    const kind = definedPhase(sent(session)[0], 'fly').kind as {
+      Heat: { lineup: { seat: string; source: unknown }[] };
+    };
+    expect(kind.Heat.lineup[0].source).toEqual({ Pilot: 'p-1a' });
+    expect(kind.Heat.lineup.length).toBeGreaterThan(1);
+    expect(kind.Heat.lineup.slice(1).every((seat) => seat.source === 'Open')).toBe(true);
+  });
+
+  it('follows the format until the switch is set by hand', async () => {
+    const { session } = await open(eventView({ phases: [RACES] }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    const openSeats = within(form).getByLabelText('Open seats');
+    expect(openSeats).toBeChecked();
+    // A format that ranks: off, and only the chosen pilots are in the lineup.
+    await fireEvent.change(within(form).getByLabelText('Format'), {
+      target: { value: 'fmt-first3-7q1x' }
+    });
+    expect(openSeats).not.toBeChecked();
+    // Set by hand, it stays whatever the format.
+    await fireEvent.click(openSeats);
+    expect(openSeats).toBeChecked();
+    await fireEvent.change(within(form).getByLabelText('Format'), {
+      target: { value: 'fmt-practice-9k2d' }
+    });
+    await fireEvent.change(within(form).getByLabelText('Format'), {
+      target: { value: 'fmt-first3-7q1x' }
+    });
+    expect(openSeats).toBeChecked();
     expect(session.sendCommand).not.toHaveBeenCalled();
   });
 
@@ -1115,6 +1177,8 @@ describe('Timed by', () => {
     expect(within(form).getByText(/Up to 8\./)).toBeVisible();
     await fireEvent.input(within(form).getByLabelText('Heat name'), { target: { value: 'H1' } });
     await fireEvent.click(within(form).getByRole('button', { name: 'Ace' }));
+    // Only the named pilots: the practice format would leave the other seats open.
+    await fireEvent.click(within(form).getByLabelText('Open seats'));
     await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
     await waitFor(() => expect(session.sendCommand).toHaveBeenCalled());
     expect(definedPhase(sent(session)[0], 'h1').kind).toEqual({
@@ -1217,6 +1281,8 @@ describe('Timed by, at an event with its own timing', () => {
     expect(within(form).getByText(/Up to 4\./)).toBeVisible();
     await fireEvent.input(within(form).getByLabelText('Heat name'), { target: { value: 'H1' } });
     await fireEvent.click(within(form).getByRole('button', { name: 'Ace' }));
+    // Only the named pilots: the practice format would leave the other seats open.
+    await fireEvent.click(within(form).getByLabelText('Open seats'));
     await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
     await waitFor(() => expect(session.sendCommand).toHaveBeenCalled());
     expect(definedPhase(sent(session)[0], 'h1').kind).toEqual({
@@ -1332,6 +1398,8 @@ describe('starting from a class', () => {
     const chosen = within(form).getByRole('list', { name: 'Chosen pilots' });
     expect(within(chosen).getAllByRole('listitem')).toHaveLength(2);
     await fireEvent.click(within(form).getByRole('button', { name: 'Cat' }));
+    // Only the named pilots: the practice format would leave the other seats open.
+    await fireEvent.click(within(form).getByLabelText('Open seats'));
     await fireEvent.click(screen.getByRole('button', { name: 'Add heat' }));
     await waitFor(() => expect(session.sendCommand).toHaveBeenCalled());
     const kind = definedPhase(sent(session)[0], 'open-1').kind as {

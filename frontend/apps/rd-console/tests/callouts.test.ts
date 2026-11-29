@@ -208,6 +208,45 @@ describe('Caller', () => {
     expect(voice.said).toEqual(['29.50']);
   });
 
+  it('calls the laps of an open seat nobody holds, by the seat', () => {
+    const voice = speaker();
+    const caller = new Caller(voice);
+    const open = (seat: number, ...seconds: number[]): SeatRow => ({
+      ...row(seat, `Seat ${seat + 1}`, ...seconds),
+      open: true
+    });
+    caller.update('p-1#1', [open(0), open(1)], true);
+    caller.update('p-1#1', [open(0, 30), open(1)], true);
+    caller.update('p-1#1', [open(0, 30), open(1, 28.5)], true);
+    expect(voice.said).toEqual(['Seat 1, lap 1, 30.00', 'Seat 2, lap 1, 28.50']);
+  });
+
+  it('says nothing when an open seat changes hands, then calls the new laps', () => {
+    const voice = speaker();
+    const caller = new Caller(voice);
+    const nobody = (...seconds: number[]): SeatRow => ({
+      ...row(0, 'Seat 1', ...seconds),
+      open: true
+    });
+    const ana = (...seconds: number[]): SeatRow => ({
+      ...row(0, 'Ana', ...seconds),
+      open: true,
+      pilot: 'p-ana'
+    });
+    const other = row(1, 'Bee');
+    caller.update('p-1#1', [nobody(30, 31, 32), other], true);
+    // Ana checks in: the card now shows her stint, which has no lap yet.
+    caller.update('p-1#1', [ana(), other], true);
+    caller.update('p-1#1', [ana(29), other], true);
+    caller.update('p-1#1', [ana(29, 28), other], true);
+    expect(voice.said).toEqual(['Ana, lap 1, 29.00', 'Ana, lap 2, 28.00']);
+    // She is dropped: the card shows every lap of the seat again. None of them is new.
+    caller.update('p-1#1', [nobody(30, 31, 32, 29, 28), other], true);
+    expect(voice.said).toHaveLength(2);
+    caller.update('p-1#1', [nobody(30, 31, 32, 29, 28, 27), other], true);
+    expect(voice.said.at(-1)).toBe('Seat 1, lap 6, 27.00');
+  });
+
   it('starts over on another race without reciting it', () => {
     const voice = speaker();
     const caller = new Caller(voice);

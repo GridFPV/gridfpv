@@ -323,6 +323,12 @@ A heat is the leaf phase. It holds a **lineup** and an ordered list of **races**
 **Open seats in practice:** in an unranked phase a seat may be left open, with no pilot
 named. Whoever flies on it is timed, and nothing is ranked.
 
+In the console, **Add a heat** has an **Open seats** switch (built 2026-11-29). On, every
+seat of the timer with no pilot named on it is left open, and the heat needs no pilot at
+all. It starts on when the heat's format ranks nobody, and off otherwise. This is the only
+setup check-in needs (§11.9): it is a thing of the heat's lineup, not of the format or the
+phase. A heat already made cannot have seats opened from the console yet.
+
 **Channels when a lineup resolves:** each pilot keeps the channel they had in their previous
 heat where possible. When two pilots in a heat collide, the **lower seed moves**. The
 director can override the result, and the override is a ruling.
@@ -1401,8 +1407,9 @@ same network, or the laptop is switched off.
 - What the server stores, and how a Director sends it when there is internet. Future work.
 - Which long-term records come first: results per pilot, seasons, records per track.
 
-One thing to check in the code before sign-up is built: lap callouts for an open seat
-should say the seat or channel. Today a callout is written for a named pilot.
+Lap callouts on an open seat (checked 2026-11-29): a seat nobody holds is called by its
+seat, "Seat 2, lap 3, 31.20". Once a pilot checks in, their laps are called by callsign.
+Nothing is said at the moment a seat changes hands. The channel is not spoken.
 
 ### 11.9 Check-in to an open seat (Built 2026-11-18, #399)
 
