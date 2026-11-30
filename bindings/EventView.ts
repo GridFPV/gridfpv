@@ -3,6 +3,7 @@ import type { EventTiming } from "./EventTiming";
 import type { LapRules } from "./LapRules";
 import type { PhaseId } from "./PhaseId";
 import type { PhaseView } from "./PhaseView";
+import type { PilotId } from "./PilotId";
 import type { ProposedDisqualificationView } from "./ProposedDisqualificationView";
 import type { ProtestView } from "./ProtestView";
 import type { RaceId } from "./RaceId";
@@ -32,6 +33,12 @@ lap_rules: LapRules,
  * is given its primary only.
  */
 timing?: EventTiming, 
+/**
+ * The event's pilot list: who is at the event, in the director's order (see
+ * `Event::EventPilotsSet`). A pilot in a class roster or a heat is in the event
+ * whether or not they are listed here.
+ */
+pilots?: Array<PilotId>, 
 /**
  * The classes in the event and their rosters.
  */

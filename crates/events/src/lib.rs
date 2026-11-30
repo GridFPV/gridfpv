@@ -1144,6 +1144,12 @@ pub enum Event {
     },
     /// The event dropped a class.
     RosterRemoved { class: ClassId },
+    /// The event set its pilot list: the pilots who are at this event, in the order the
+    /// director put them. It is a part of Grid's whole pilot list. A pilot on it is in
+    /// the event whether or not they are in a class or a heat, so a day of open practice
+    /// with no class still has pilots, and they can sign in on their phones. The whole
+    /// list is given each time.
+    EventPilotsSet { pilots: Vec<PilotId> },
     /// The director put a class's phases in an order of their own for its standings. The
     /// first decides. A later one in the list is only reached back to for pilots the ones
     /// before it leave unplaced (`docs/primitives.md` §5.3).

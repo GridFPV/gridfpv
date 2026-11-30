@@ -39,6 +39,12 @@ pub struct EventView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub timing: Option<gridfpv_events::EventTiming>,
+    /// The event's pilot list: who is at the event, in the director's order (see
+    /// `Event::EventPilotsSet`). A pilot in a class roster or a heat is in the event
+    /// whether or not they are listed here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<PilotId>>", optional)]
+    pub pilots: Vec<PilotId>,
     /// The classes in the event and their rosters.
     pub rosters: Vec<RosterView>,
     /// Every phase, in the order they were added (a parent before its children).
@@ -830,6 +836,7 @@ impl EventView {
             now,
             lap_rules: state.lap_rules,
             timing: state.timing.clone(),
+            pilots: state.event_pilots.clone(),
             rosters: state
                 .rosters
                 .iter()
