@@ -94,6 +94,7 @@ export const flownLap = (
   micros: (to - from) * S,
   restart: false,
   timer_restarted: false,
+  gap: false,
   ...over
 });
 

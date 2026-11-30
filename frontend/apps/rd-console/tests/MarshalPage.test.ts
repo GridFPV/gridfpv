@@ -41,7 +41,8 @@ const lap = (crossing: number, from: number, to: number, restart = false): LapVi
   ended_at: START + to * S,
   micros: (to - from) * S,
   restart,
-  timer_restarted: false
+  timer_restarted: false,
+  gap: false
 });
 
 const placed = (pilot: string, position: number, laps: number, over = {}) => ({

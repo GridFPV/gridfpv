@@ -26,7 +26,8 @@ const laps = (...seconds: number[]): LapView[] => {
       ended_at: at + length * S,
       micros: length * S,
       restart: false,
-      timer_restarted: false
+      timer_restarted: false,
+      gap: false
     };
     at += length * S;
     return lap;

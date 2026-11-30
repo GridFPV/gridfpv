@@ -576,6 +576,7 @@ fn event_with_seat(registry: &EventRegistry, timer: &AdapterId, source: SeatSour
         format: Some(Format {
             name: "Open".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::Open,
                 staging_micros: 0,
                 min_lap_micros: None,

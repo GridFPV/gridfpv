@@ -102,7 +102,8 @@ const flownLap = (crossing: number, from: number, to: number): LapView => ({
   ended_at: to * S,
   micros: (to - from) * S,
   restart: false,
-  timer_restarted: false
+  timer_restarted: false,
+  gap: false
 });
 
 /** A lap's splits (`[gate, seconds from the lap's start]`) and speeds (`[trap, mm/s]`). */

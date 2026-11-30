@@ -26,6 +26,7 @@ import type { Names } from './names.js';
 import { racesOfHeat } from './phases.js';
 import { raceStateLabel } from './run.js';
 import { isBench } from './seats.js';
+import { isLap } from './laps.js';
 
 /** A race's number in its heat, counted from 1, discarded races included. 0 if not found. */
 export function raceNumber(view: EventView, race: RaceView): number {
@@ -201,11 +202,13 @@ export function uncountedLabel(why: UncountedWhy, reason?: RemovalReason): strin
 }
 
 /**
- * One row of a seat's lap list: the hole shot, a lap, a marked restart, or the stretch the
- * timer restarted in (its clock began again, so the time across it is not known).
+ * One row of a seat's lap list: the hole shot, a lap, a marked restart, the stretch the
+ * timer restarted in (its clock began again, so the time across it is not known), or a
+ * gap (the seat was quiet for the format's "new lap after a gap" time, and the crossing
+ * that ended the quiet started a lap).
  */
 export interface LapRow {
-  kind: 'holeshot' | 'lap' | 'restart' | 'timerRestart';
+  kind: 'holeshot' | 'lap' | 'restart' | 'timerRestart' | 'gap';
   /** The crossing a ruling about this row names. */
   crossing: LogRef;
   /** When the crossing was made, on the timer's clock. */
@@ -235,9 +238,9 @@ export function lapRows(seat: RaceSeatView): LapRow[] {
   let number = 0;
   let bestMarked = false;
   for (const lap of seat.laps) {
-    if (lap.restart || lap.timer_restarted) {
+    if (!isLap(lap)) {
       rows.push({
-        kind: lap.restart ? 'restart' : 'timerRestart',
+        kind: lap.restart ? 'restart' : lap.timer_restarted ? 'timerRestart' : 'gap',
         crossing: lap.crossing,
         at: lap.ended_at,
         best: false
@@ -267,7 +270,9 @@ export function rowWords(row: LapRow): string {
       ? 'the restart'
       : row.kind === 'timerRestart'
         ? 'the crossing after the timer restarted'
-        : `lap ${row.number}`;
+        : row.kind === 'gap'
+          ? 'the crossing after the gap'
+          : `lap ${row.number}`;
 }
 
 /** What moving a crossing would do, shown before the marshal confirms it. */
@@ -312,7 +317,7 @@ export function movePreview(
 
 /** How many laps of a seat count. */
 export function countedLaps(seat: RaceSeatView): number {
-  return seat.laps.filter((lap) => !lap.restart && !lap.timer_restarted).length;
+  return seat.laps.filter((lap) => isLap(lap)).length;
 }
 
 /** The moment a seat's times are read from, and what to call it. */
@@ -440,9 +445,7 @@ export function hitRateLine(race: Pick<RaceView, 'timing'>, names: Pick<Names, '
 export function seatAsHeardBy(seat: RaceSeatView, timer: AdapterId): RaceSeatView {
   const { finish: _finish, total_micros: _total, hole_shot: _shot, ...rest } = seat;
   const heard = seat.other_timers.find((other) => other.timer === timer);
-  const times = (heard?.laps ?? [])
-    .filter((lap) => !lap.restart && !lap.timer_restarted)
-    .map((lap) => lap.micros);
+  const times = (heard?.laps ?? []).filter((lap) => isLap(lap)).map((lap) => lap.micros);
   return {
     ...rest,
     ...(heard?.hole_shot === undefined ? {} : { hole_shot: heard.hole_shot }),
@@ -460,7 +463,7 @@ export function missedPasses(seat: Pick<RaceSeatView, 'missed'>): RaceSeatView['
 
 /** A mark on a seat's trace: the start, or one crossing. */
 export interface TraceMark {
-  kind: 'start' | 'holeshot' | 'lap' | 'restart' | 'timerRestart' | 'uncounted';
+  kind: 'start' | 'holeshot' | 'lap' | 'restart' | 'timerRestart' | 'gap' | 'uncounted';
   /** On the timer's clock. */
   at: SourceTime;
   /** The crossing behind it. The start has none. */
@@ -485,7 +488,9 @@ export function traceMarks(seat: RaceSeatView, startAt?: SourceTime): TraceMark[
             ? 'R'
             : row.kind === 'timerRestart'
               ? 'T'
-              : String(row.number)
+              : row.kind === 'gap'
+                ? 'G'
+                : String(row.number)
     });
   }
   for (const crossing of seat.uncounted) {

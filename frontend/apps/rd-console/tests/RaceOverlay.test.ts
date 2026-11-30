@@ -51,7 +51,8 @@ const lap = (crossing: number, seconds: number): LapView => ({
   ended_at: 0,
   micros: seconds * S,
   restart: false,
-  timer_restarted: false
+  timer_restarted: false,
+  gap: false
 });
 /** The Director's clock right now, as a snapshot carries it. */
 const directorNow = (): number => Date.now() * 1000;

@@ -915,6 +915,7 @@ mod tests {
         Format {
             name: "First to 1".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::FirstToLaps(1),
                 staging_micros,
                 min_lap_micros: None,

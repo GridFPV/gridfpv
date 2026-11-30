@@ -21,6 +21,7 @@ const lap = (crossing: number, from: number, to: number, over: Partial<LapView> 
   micros: (to - from) * S,
   restart: false,
   timer_restarted: false,
+  gap: false,
   ...over
 });
 

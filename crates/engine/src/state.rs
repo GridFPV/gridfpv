@@ -796,6 +796,7 @@ impl EventState {
             min_lap_micros: rules
                 .and_then(|rules| rules.min_lap_micros)
                 .or(self.lap_rules.min_lap_micros),
+            lap_reset_micros: rules.and_then(|rules| rules.lap_reset_micros),
             ignore_before_micros: self.lap_rules.ignore_before_micros,
             start_at: start.map(|(at, _)| *at),
             first_lap: rules.map(|rules| rules.first_lap).unwrap_or_default(),
@@ -1634,6 +1635,7 @@ mod tests {
         Format {
             name: "test".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end,
                 staging_micros,
                 min_lap_micros: None,

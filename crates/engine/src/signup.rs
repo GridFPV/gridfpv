@@ -956,6 +956,7 @@ mod tests {
         Format {
             name: "one race each".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::Open,
                 staging_micros: 0,
                 min_lap_micros: None,

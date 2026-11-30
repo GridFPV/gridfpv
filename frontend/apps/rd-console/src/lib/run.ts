@@ -30,6 +30,7 @@ import {
   type SpeedCell,
   type SplitCell
 } from './timing.js';
+import { isLap } from './laps.js';
 
 /** What the big clock shows. Times are in milliseconds, as `RaceClock` takes them. */
 export interface ClockReading {
@@ -207,9 +208,7 @@ export function raceSeatRows(race: RaceView, names: Names): SeatRow[] {
     // An open seat a pilot has taken shows that pilot and the laps of their stint. With
     // nobody on it, it shows every lap flown on the seat, as an open seat always has.
     const stint = seat.holder === undefined ? undefined : seat.stints.at(-1);
-    const counted = (stint?.laps ?? seat.laps).filter(
-      (lap) => !lap.restart && !lap.timer_restarted
-    );
+    const counted = (stint?.laps ?? seat.laps).filter((lap) => isLap(lap));
     if (seat.pilot === undefined && stint !== undefined) {
       return {
         adapter: seat.adapter,
@@ -457,7 +456,7 @@ export function trapBestRows(race: RaceView, names: Names): TrapBestRow[] {
  * listed as nobody's, since it counts for nobody.
  */
 export function allLapRows(race: RaceView, names: Names): LapRow[] {
-  const counts = (lap: LapView) => !lap.restart && !lap.timer_restarted;
+  const counts = (lap: LapView) => isLap(lap);
   const rows: LapRow[] = [];
   race.seats.forEach((seat, index) => {
     const seatKey = `${seat.adapter}/${seat.seat}`;
