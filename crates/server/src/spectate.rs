@@ -171,6 +171,7 @@ pub fn for_visitors(view: EventView) -> EventView {
         now,
         lap_rules,
         timing,
+        pilots,
         rosters,
         phases,
         races,
@@ -191,6 +192,8 @@ pub fn for_visitors(view: EventView) -> EventView {
             seats: timing.seats,
             ..Default::default()
         }),
+        // Who is at the event is no more a secret than who is in a class.
+        pilots,
         rosters,
         phases,
         races: races.into_iter().map(race_for_visitors).collect(),
@@ -324,6 +327,7 @@ pub struct Mentioned {
 /// Collect what a snapshot refers to, so only those names are given out.
 pub fn mentioned(view: &EventView) -> Mentioned {
     let mut found = Mentioned::default();
+    found.pilots.extend(view.pilots.iter().cloned());
     for roster in &view.rosters {
         found.classes.insert(roster.class.clone());
         found.pilots.extend(roster.pilots.iter().cloned());

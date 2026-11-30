@@ -168,6 +168,10 @@ pub struct EventState {
     pub rulings: Rulings,
     /// Each class in the event and its roster, in roster order.
     pub rosters: BTreeMap<ClassId, Vec<PilotId>>,
+    /// The event's pilot list: who is at the event, in the director's order. A pilot who
+    /// is only in a class roster or a heat is in the event too; this is the list for the
+    /// ones who are in neither yet.
+    pub event_pilots: Vec<PilotId>,
     /// Each timer's clock minus the Director's, as last measured.
     pub clock_offsets: BTreeMap<AdapterId, i64>,
     /// Each race's start on each of its timers' own clocks, where the offset was known,
@@ -257,6 +261,15 @@ impl EventState {
             }
             Event::RosterRemoved { class } => {
                 self.rosters.remove(class);
+            }
+            Event::EventPilotsSet { pilots } => {
+                // A pilot is on the list once, at the place they were first given.
+                let mut seen = BTreeSet::new();
+                self.event_pilots = pilots
+                    .iter()
+                    .filter(|pilot| seen.insert((*pilot).clone()))
+                    .cloned()
+                    .collect();
             }
             Event::QueueSet { heats } => self.queue_order = heats.clone(),
             Event::LapRulesSet { rules } => self.lap_rules = *rules,
@@ -1194,6 +1207,8 @@ impl EventState {
                 Ok(())
             }
             Event::RosterSet { .. } | Event::RosterRemoved { .. } => Ok(()),
+            // Taking a pilot off the list never takes them out of a class or a heat.
+            Event::EventPilotsSet { .. } => Ok(()),
             // The Director checks a timing against its timers before it records one.
             Event::TimingSet { .. } => Ok(()),
             Event::LapRulesSet { rules } => {

@@ -195,6 +195,30 @@ trace, and adjust the thresholds against it.
 
 A class simply has a roster (Agreed). There is no separate "entry" record.
 
+### 4.1 The event's pilot list (Ryan, 2026-11-30; built, #617)
+
+There are three lists, each a part of the one before:
+
+1. **Grid's pilot list.** Every pilot Grid knows, for every event.
+2. **The event's pilot list.** The pilots who are at this event. The director ticks them
+   on the event's Details page.
+3. **A class's roster.** The pilots racing in that class at this event. A pilot can be in
+   many classes.
+
+- A pilot on the event's list is **in the event** with no class and no heat. So a day of
+  open practice, with no class set up, still has pilots: they get sign-in codes and can
+  check in to an open seat from their phones. (This is what went wrong on the first whoop
+  night: no class, so no pilots, so no codes.)
+- A pilot in a class roster or named in a heat is in the event too, listed or not. Taking
+  a pilot off the list never takes them out of a class or a heat; the dialog will not
+  untick a pilot a class holds.
+- The list keeps the director's order. It is one fact, `EventPilotsSet`, with the whole
+  list each time.
+- **Imports, later** (the server, MultiGP): into Grid's list first, then into the event's
+  list when what is being imported is for one event.
+- **Not built yet:** the class roster and heat pickers still offer every pilot Grid has,
+  not just the ones at the event. Picking one puts them in the event, by the rule above.
+
 - **Check-in** to a class roster comes later. When it does, a pilot joins a class roster at
   check-in. (Checking in to an open **seat** during practice is built: §11.9.)
 - **Pilots and spectators on their own phones**, and pilots signing up for heats, are in §11.

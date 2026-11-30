@@ -292,6 +292,130 @@ async fn the_director_reads_a_code_for_every_pilot_in_the_event_and_no_other() {
     assert_eq!(codes(&rig).await, listed);
 }
 
+/// The pilots of the event's pilot list, as the snapshot gives them.
+async fn listed_pilots(rig: &Rig) -> Vec<String> {
+    let state = send(
+        rig,
+        call(Method::GET, &format!("/events/{}/state", rig.event)),
+    )
+    .await
+    .json();
+    state["pilots"]
+        .as_array()
+        .map(|pilots| {
+            pilots
+                .iter()
+                .map(|p| p.as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_pilot_on_the_events_pilot_list_is_in_the_event_with_no_class_and_no_heat() {
+    // A day of open practice: nobody is in a class, and the heats name nobody. The pilots
+    // who are there are put on the event's pilot list, and that alone gives them a code.
+    let rig = rig().await;
+    let commands = format!("/events/{}/commands", rig.event);
+    let cat = direct(&rig.app, Method::GET, "/pilots", Value::Null).await;
+    let cat = cat
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|pilot| pilot["callsign"] == "Cat")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The class is dropped: with only the list to go on, the event is empty.
+    direct(
+        &rig.app,
+        Method::POST,
+        &commands,
+        json!({"Record": {"RosterRemoved": {"class": rig.open}}}),
+    )
+    .await;
+    assert_eq!(codes(&rig).await["pilots"], json!([]));
+    assert!(listed_pilots(&rig).await.is_empty());
+
+    // Cat and Ace are at the field. Said twice, a pilot is on the list once.
+    direct(
+        &rig.app,
+        Method::POST,
+        &commands,
+        json!({"Record": {"EventPilotsSet": {"pilots": [cat, rig.ace, cat]}}}),
+    )
+    .await;
+    assert_eq!(listed_pilots(&rig).await, [cat.clone(), rig.ace.clone()]);
+    let listed = codes(&rig).await;
+    let mut with_codes: Vec<&str> = listed["pilots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["pilot"].as_str().unwrap())
+        .collect();
+    with_codes.sort_unstable();
+    let mut expected = [cat.as_str(), rig.ace.as_str()];
+    expected.sort_unstable();
+    assert_eq!(with_codes, expected, "Bee is not at the event");
+
+    // Cat signs in on a phone and is known by name.
+    let code = code_of(&rig, &cat).await;
+    let answer = send(&rig, sign_in(&code)).await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(answer.json(), json!({"id": cat, "callsign": "Cat"}));
+    let session = answer.session();
+    assert_eq!(
+        pilot_of(&rig, PHONE, &session).await.as_deref(),
+        Some("Cat")
+    );
+    // A visitor is told who is at the event, as they are told who is in a class.
+    let public = send(&rig, call(Method::GET, "/public/event/state").from(TABLET))
+        .await
+        .json();
+    assert_eq!(public["pilots"], json!([cat, rig.ace]));
+
+    // Cat goes home and is taken off the list: no longer in the event, so the sign-in
+    // and the code are worth nothing.
+    direct(
+        &rig.app,
+        Method::POST,
+        &commands,
+        json!({"Record": {"EventPilotsSet": {"pilots": [rig.ace]}}}),
+    )
+    .await;
+    assert_eq!(pilot_of(&rig, PHONE, &session).await, None);
+    assert_eq!(
+        send(&rig, sign_in(&code)).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // A pilot in a class is in the event whatever the list says: emptying the list does
+    // not put Bee out once Bee is back in a class.
+    direct(
+        &rig.app,
+        Method::POST,
+        &commands,
+        json!({"Record": {"RosterSet": {"class": rig.open, "pilots": [rig.bee]}}}),
+    )
+    .await;
+    direct(
+        &rig.app,
+        Method::POST,
+        &commands,
+        json!({"Record": {"EventPilotsSet": {"pilots": []}}}),
+    )
+    .await;
+    let listed = codes(&rig).await;
+    let left: Vec<&str> = listed["pilots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["pilot"].as_str().unwrap())
+        .collect();
+    assert_eq!(left, [rig.bee.as_str()]);
+}
+
 #[tokio::test]
 async fn a_pilot_signs_in_with_their_code_and_is_known_by_name() {
     let rig = rig().await;
