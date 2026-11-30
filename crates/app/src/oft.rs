@@ -106,6 +106,7 @@ pub(crate) async fn hold(registry: EventRegistry, timer: Timer) {
             .list()
             .iter()
             .any(|view| view.timer.id == timer.id && view.status.connected);
+        let problem_was = problem.clone();
         registry.timers().report(&timer.id, |status| {
             status.connected = false;
             status.problem = Some(problem);
@@ -116,6 +117,12 @@ pub(crate) async fn hold(registry: EventRegistry, timer: Timer) {
             status.control = None;
         });
         if was_connected {
+            // The reason is not in the fact below, so it is written here (#619): after a
+            // night of drops this line is the only record of why each one happened.
+            eprintln!(
+                "WARNING: lost timer {:?} at {}: {problem_was}",
+                timer.name, timer.address
+            );
             link.log(Event::AdapterDisconnected {
                 adapter: timer.id.clone(),
             });
@@ -406,6 +413,7 @@ impl Link {
                             }
                             let config_rev = self.config_rev;
                             let seats = seats.iter().map(|s| seat_ref(s.seat)).collect();
+                            eprintln!("timer {:?} at {} connected", timer.name, timer.address);
                             self.registry.timers().report(&self.id, |status| {
                                 status.connected = true;
                                 status.problem = None;

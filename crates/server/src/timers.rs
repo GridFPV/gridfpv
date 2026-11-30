@@ -931,12 +931,31 @@ fn config_url(timer: &Timer) -> String {
     format!("http://{}/oft/v1/config", timer.address)
 }
 
+/// Why a request failed, for the log: the error and everything under it. On its own a
+/// `reqwest` error says only "error sending request"; whether the timer was slow or
+/// refused the connection is further down.
+fn why(cause: &reqwest::Error) -> String {
+    let mut said = if cause.is_timeout() {
+        format!("no answer in {} s: {cause}", TIMER_ANSWER.as_secs())
+    } else {
+        cause.to_string()
+    };
+    let mut under = std::error::Error::source(cause);
+    while let Some(next) = under {
+        said.push_str(&format!(": {next}"));
+        under = next.source();
+    }
+    said
+}
+
 /// The sentence for a timer that did not answer. The technical cause goes to the
 /// diagnostics log, not the screen: it names URLs and socket errors a director cannot act on.
 fn unreachable(timer: &Timer, cause: &reqwest::Error) -> TimerError {
     eprintln!(
-        "WARNING: timer {:?} at {} did not answer: {cause}",
-        timer.name, timer.address
+        "WARNING: timer {:?} at {} did not answer: {}",
+        timer.name,
+        timer.address,
+        why(cause)
     );
     TimerError::Unreachable(format!(
         "Could not reach {}. Check that it is switched on and on the network.",
@@ -944,38 +963,83 @@ fn unreachable(timer: &Timer, cause: &reqwest::Error) -> TimerError {
     ))
 }
 
-/// Read a timer's settings from the timer.
+/// How many times a read is tried before the timer is said not to answer. A read changes
+/// nothing on the timer, so asking again is safe. One lost answer on a busy network, or
+/// from a timer busy with a race, must not put an error on the screen (#619).
+const READ_TRIES: u32 = 3;
+
+/// The wait between two tries of a read.
+const READ_PAUSE: Duration = Duration::from_millis(300);
+
+/// `GET` a JSON document from a timer, trying up to [`READ_TRIES`] times.
+async fn read_json<T: serde::de::DeserializeOwned>(
+    timer: &Timer,
+    url: &str,
+) -> Result<T, TimerError> {
+    let once = || async {
+        reqwest::Client::new()
+            .get(url)
+            .timeout(TIMER_ANSWER)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<T>()
+            .await
+    };
+    let mut tried = 1;
+    loop {
+        match once().await {
+            Ok(read) => {
+                if tried > 1 {
+                    eprintln!(
+                        "timer {:?} at {} answered on try {tried}",
+                        timer.name, timer.address
+                    );
+                }
+                return Ok(read);
+            }
+            Err(cause) if tried >= READ_TRIES => return Err(unreachable(timer, &cause)),
+            Err(cause) => {
+                eprintln!(
+                    "WARNING: timer {:?} at {} did not answer (try {tried} of {READ_TRIES}): {}",
+                    timer.name,
+                    timer.address,
+                    why(&cause)
+                );
+                tried += 1;
+                tokio::time::sleep(READ_PAUSE).await;
+            }
+        }
+    }
+}
+
 /// Read what an OFT timer says about its receivers (`GET /oft/v1/info`). A timer's `hello`
 /// carries the same list, but only once per connection, and a receiver can report in, or
 /// come back from a firmware update measuring in another unit, after that.
 pub async fn read_info(timer: &Timer) -> Result<OftInfo, TimerError> {
-    let unreachable = |e: reqwest::Error| unreachable(timer, &e);
-    reqwest::Client::new()
-        .get(format!("http://{}/oft/v1/info", timer.address))
-        .timeout(TIMER_ANSWER)
-        .send()
-        .await
-        .map_err(unreachable)?
-        .error_for_status()
-        .map_err(unreachable)?
-        .json()
-        .await
-        .map_err(unreachable)
+    read_json(timer, &format!("http://{}/oft/v1/info", timer.address)).await
 }
 
 async fn read_config(timer: &Timer) -> Result<OftConfig, TimerError> {
-    let unreachable = |e: reqwest::Error| unreachable(timer, &e);
-    reqwest::Client::new()
-        .get(config_url(timer))
-        .timeout(TIMER_ANSWER)
-        .send()
-        .await
-        .map_err(unreachable)?
-        .error_for_status()
-        .map_err(unreachable)?
-        .json()
-        .await
-        .map_err(unreachable)
+    read_json(timer, &config_url(timer)).await
+}
+
+/// Read a timer's settings for a person who is looking at them. When the timer's stream
+/// is up, "check that it is switched on" is the wrong thing to say: the timer is there
+/// and did not answer this one request.
+async fn read_config_shown(
+    directory: &TimerDirectory,
+    timer: &Timer,
+) -> Result<OftConfig, TimerError> {
+    match read_config(timer).await {
+        Err(TimerError::Unreachable(_)) if directory.status(&timer.id).connected => {
+            Err(TimerError::Unreachable(format!(
+                "{} is connected but did not answer. It may be busy. Try again.",
+                timer.name
+            )))
+        }
+        other => other,
+    }
 }
 
 /// The header a write carries while a claim holds control of the timer (OFT spec §6.6).
@@ -1214,7 +1278,7 @@ pub async fn get_timer_config(
     if timer.kind != TimerKind::Oft {
         return Err(TimerError::NotBuilt.into());
     }
-    let config: TimerConfig = read_config(&timer).await?.into();
+    let config: TimerConfig = read_config_shown(&registry.timers(), &timer).await?.into();
     registry
         .timers()
         .note_channels(&timer_id, &config, Instant::now());
@@ -1276,7 +1340,7 @@ pub async fn apply_config(
     // Said before anything is read, so a director is not told about a typing mistake in a
     // change the timer would refuse anyway.
     may_write(&registry.timers(), &timer)?;
-    let config = body.to_oft(&read_config(&timer).await?)?;
+    let config = body.to_oft(&read_config_shown(&registry.timers(), &timer).await?)?;
     let written = write_config(&registry.timers(), &timer, &config).await?;
     // A timer that can keep its settings is asked to, every time: after "Apply" the timer
     // is set, and a power cycle at the field must not quietly put its defaults back.
@@ -2390,6 +2454,80 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// A fake OFT timer whose first `failures` answers to a settings read are errors. Gives
+    /// its `host:port` and how often it was asked.
+    async fn fake_flaky_timer(failures: u32) -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        use std::sync::atomic::Ordering;
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let read = {
+            let asked = asked.clone();
+            move || {
+                let asked = asked.clone();
+                async move {
+                    if asked.fetch_add(1, Ordering::SeqCst) < failures {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "seats": [{"seat": 0, "freq_mhz": 5800, "enabled": true}],
+                            "threshold": {"mode": "auto", "snr_enter": 150, "hysteresis": 50},
+                            "min_lap_ms": 2000,
+                        })),
+                    )
+                }
+            }
+        };
+        let app = axum::Router::new().route("/oft/v1/config", axum::routing::get(read));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr.to_string(), asked)
+    }
+
+    #[tokio::test]
+    async fn a_settings_read_is_tried_again_before_the_timer_is_said_not_to_answer() {
+        use std::sync::atomic::Ordering;
+        // Two lost answers, then a good one: the director sees the settings, not an error.
+        let registry = EventRegistry::new(None).unwrap();
+        let (address, asked) = fake_flaky_timer(READ_TRIES - 1).await;
+        let timer = registry
+            .timers()
+            .create(&request("Gate", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(asked.load(Ordering::SeqCst), READ_TRIES);
+
+        // A timer that never answers is asked exactly that many times, then given up on.
+        let (address, asked) = fake_flaky_timer(u32::MAX).await;
+        let timer = registry
+            .timers()
+            .create(&request("Spare", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(asked.load(Ordering::SeqCst), READ_TRIES);
+        // Its stream is not up, so it may well be off.
+        assert_eq!(
+            body["message"],
+            "Could not reach Spare. Check that it is switched on and on the network."
+        );
+
+        // With its stream up it is plainly on: the words say so.
+        registry
+            .timers()
+            .report(&timer.id, |status| status.connected = true);
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(
+            body["message"],
+            "Spare is connected but did not answer. It may be busy. Try again."
+        );
     }
 
     async fn with_timer(kind: Fake) -> (EventRegistry, String) {
