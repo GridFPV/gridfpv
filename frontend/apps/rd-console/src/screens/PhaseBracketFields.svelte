@@ -85,6 +85,7 @@
 <Field label="Pilots, in seed order" hint="The first pilot is the top seed.">
   <PilotPicker
     pilots={live.pilots}
+    only={live.here}
     bind:chosen
     slotLabel={(index) => `Seed ${index + 1}`}
     disabled={busy}

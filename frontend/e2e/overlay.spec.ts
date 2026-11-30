@@ -18,7 +18,7 @@ import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Locator, Page } from '@playwright/test';
-import { heatOnTimer, openEvent } from './nav.js';
+import { heatOnTimer, openEvent, tickEventPilots } from './nav.js';
 import { expect, test } from './observability.js';
 
 const STAMP = Date.now();
@@ -88,6 +88,12 @@ test('the overlay follows a heat as it is raced, then follows the Director to an
     expect(backgrounds).toEqual(['rgba(0, 0, 0, 0)', 'rgba(0, 0, 0, 0)', 'none']);
 
     // ── The console: the event's Phases page, add a heat, open it on the Run page ────────
+    // Both pilots are at the event, ticked on its Details page.
+    await page.goto('/#/event');
+    await expect(page.getByRole('heading', { name: EVENT, level: 1 })).toBeVisible({
+      timeout: 15_000
+    });
+    await tickEventPilots(page, [ACE, BEE]);
     await page.goto('/#/event/phases');
     await expect(page.getByRole('heading', { name: 'Phases', level: 1 })).toBeVisible({
       timeout: 15_000

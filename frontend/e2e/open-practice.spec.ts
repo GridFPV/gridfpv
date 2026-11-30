@@ -14,7 +14,7 @@
  * made and puts the active event back.
  */
 import { expect, test } from './observability.js';
-import { gotoEvents, gotoPage, heatOnTimer, openPage } from './nav.js';
+import { gotoEvents, gotoPage, heatOnTimer, openPage, tickEventPilots } from './nav.js';
 
 const STAMP = Date.now();
 const EVENT = `Fly Night ${STAMP}`;
@@ -51,6 +51,7 @@ test('RD makes a practice heat of open seats and checks a pilot in while it runs
     await expect(page.getByRole('heading', { name: EVENT, level: 1 })).toBeVisible({
       timeout: 15_000
     });
+    await tickEventPilots(page, [ACE]);
     const active = (await (await page.request.get('/active-event')).json()) as {
       event: { id: string } | null;
     };

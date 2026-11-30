@@ -44,8 +44,11 @@ const CLASSES: Class[] = [
   { id: 'cls-spec', name: 'Spec' }
 ];
 
+/** Every pilot is at the event unless a test says who is. */
+const here = (view: EventView): EventView => ({ pilots: PILOTS.map((pilot) => pilot.id), ...view });
+
 async function open(view: EventView, over: Partial<LiveSession> = {}) {
-  const { session, live } = await openLive(view, {
+  const { session, live } = await openLive(here(view), {
     listPilots: vi.fn(async () => PILOTS),
     listClasses: vi.fn(async () => CLASSES),
     ...over
@@ -57,7 +60,7 @@ async function open(view: EventView, over: Partial<LiveSession> = {}) {
 
 /** One phase's own page, which is where its heats, rulings and sign-up are. */
 async function openPhase(view: EventView, phase: string, over: Partial<LiveSession> = {}) {
-  const { session, live } = await openLive(view, {
+  const { session, live } = await openLive(here(view), {
     listPilots: vi.fn(async () => PILOTS),
     listClasses: vi.fn(async () => CLASSES),
     ...over
@@ -397,6 +400,38 @@ describe('Add a heat', () => {
     expect(kind.Heat.lineup.every((seat) => seat.source === 'Open')).toBe(true);
   });
 
+  it('offers only the pilots at the event, on the list or in a class', async () => {
+    await open(
+      eventView({
+        pilots: ['p-3c'],
+        rosters: [
+          { class: 'cls-open', pilots: ['p-1a'], counted_phases: [], phases: [], standings: [] }
+        ],
+        phases: [RACES]
+      })
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    const offered = within(form).getByRole('group', { name: 'Pilots to choose from' });
+    expect(
+      within(offered)
+        .getAllByRole('button')
+        .map((button) => button.textContent)
+    ).toEqual([
+      PILOTS.find((pilot) => pilot.id === 'p-1a')!.callsign,
+      PILOTS.find((pilot) => pilot.id === 'p-3c')!.callsign
+    ]);
+  });
+
+  it('with nobody at the event, says where to tick them', async () => {
+    await open({ ...eventView({ phases: [RACES] }), pilots: [] });
+    await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
+    const form = await screen.findByRole('form', { name: 'Add a heat' });
+    expect(within(form).getByTestId('nobody-here')).toHaveTextContent(
+      'Nobody is at this event yet. Tick who is here on the Details page.'
+    );
+  });
+
   it('names the chosen pilots on the first seats and leaves the rest open', async () => {
     const { session } = await open(eventView({ phases: [RACES] }));
     await fireEvent.click(screen.getByRole('button', { name: 'Add a heat under Races' }));
@@ -560,7 +595,7 @@ describe('Under a phase', () => {
         const def = (command as { Record: { PhaseDefined: { def: PhaseDef } } }).Record.PhaseDefined
           .def;
         made.push(def);
-        now = eventView({ phases: [...now.phases, { ...group(def.id, def.label), def }] });
+        now = here(eventView({ phases: [...now.phases, { ...group(def.id, def.label), def }] }));
         return { cursor: made.length + 1 };
       })
     });

@@ -17,6 +17,7 @@
  * Writes go through the {@link Session}, so they get its token handling: sent without a
  * token first, and the token dialog opens only if the Director asks for one.
  */
+import { eventPilots } from './eventPilots.js';
 import { isRequestFailure } from '@gridfpv/protocol-client';
 import type {
   BracketRequest,
@@ -27,6 +28,7 @@ import type {
   EventId,
   EventView,
   PassRequest,
+  PilotId,
   Pilot,
   ProtocolError,
   RaceId,
@@ -105,6 +107,11 @@ export class EventLive {
   loadError = $state<string | undefined>(undefined);
   /** The pilot directory, for callsigns and the pilot pickers. */
   pilots = $state.raw<Pilot[]>([]);
+  /**
+   * The pilots at this event (docs/primitives.md §4.1): the only ones a class roster or a
+   * heat can be filled from.
+   */
+  here: ReadonlySet<PilotId> = $derived(new Set(eventPilots(this.view).map((pilot) => pilot.id)));
   /** Director clock minus browser clock, in microseconds. */
   clockOffsetMicros = $state(0);
   /** The timer directory with each timer's status, for seat and timer names and the pickers. */

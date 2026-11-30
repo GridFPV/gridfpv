@@ -225,6 +225,7 @@
         >
           <PilotPicker
             pilots={live.pilots}
+            only={live.here}
             bind:chosen
             max={source.seats.length}
             slotLabel={(index) => source.seats[index]?.label ?? 'No seat'}

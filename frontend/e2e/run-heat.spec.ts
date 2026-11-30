@@ -17,7 +17,7 @@
  */
 import type { Locator, Page } from '@playwright/test';
 import { expect, test } from './observability.js';
-import { gotoEvents, gotoPage, heatOnTimer, openEvent, openPage } from './nav.js';
+import { gotoEvents, gotoPage, heatOnTimer, openEvent, openPage, tickEventPilots } from './nav.js';
 
 const STAMP = Date.now();
 const EVENT = `Run Heat Night ${STAMP}`;
@@ -67,6 +67,7 @@ test('RD adds a heat, runs one race with bench crossings, saves it, and sees the
     await expect(page.getByRole('heading', { name: EVENT, level: 1 })).toBeVisible({
       timeout: 15_000
     });
+    await tickEventPilots(page, [ACE, BEE]);
     const active = (await (await page.request.get('/active-event')).json()) as {
       event: { id: string } | null;
     };
