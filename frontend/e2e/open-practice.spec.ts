@@ -5,6 +5,7 @@
  * A person adds a pilot, creates an event, presses "Add a practice phase" and adds the heat
  * with no pilot chosen: the format ranks nobody, so "Open seats" is already on. They start
  * the race, check the pilot in to Seat 1 on the Run page, log crossings, and drop them.
+ * Then, with the race saved, they edit the heat and name the pilot on Seat 1.
  *
  * Nothing is mocked: real commands to a real Director. The crossings come from the bench
  * buttons, as in `run-heat.spec.ts`.
@@ -120,7 +121,26 @@ test('RD makes a practice heat of open seats and checks a pilot in while it runs
     for (const handle of ['bench', 'seat-1', '#1']) expect(text).not.toContain(handle);
 
     await stop.click();
-    await page.getByRole('button', { name: 'Discard', exact: true }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+
+    // ── The heat was flown and saved, and can still be changed: practice ranks nobody ────
+    await openPage(page, 'Phases');
+    await page.getByRole('link', { name: 'Open Practice', exact: true }).click();
+    await phase.getByRole('button', { name: `Edit ${HEAT}` }).click();
+    const edit = page.getByRole('form', { name: `Edit ${HEAT}` });
+    await expect(edit.getByLabel('Open seats')).toBeChecked();
+    await edit.getByRole('button', { name: ACE, exact: true }).click();
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(edit).toBeHidden({ timeout: 15_000 });
+    // The pilot is named on Seat 1 now, and the other seven seats are still open.
+    const edited = phase.getByRole('list', { name: `Lineup of ${HEAT}` }).getByRole('listitem');
+    await expect(edited.nth(0)).toHaveText(`Seat 1 ${ACE}`);
+    await expect(edited).toHaveCount(8);
+    const after = (await (await page.request.get(`/events/${eventId}/state`)).json()) as {
+      phases: { def: { label: string; kind: { Heat?: { lineup: { source: unknown }[] } } } }[];
+    };
+    const now = after.phases.find((entry) => entry.def.label === HEAT)!.def.kind.Heat!.lineup;
+    expect(now.filter((seat) => seat.source === 'Open')).toHaveLength(7);
   } finally {
     if (eventId) await page.request.delete(`/events/${eventId}`);
     const pilots = (await (await page.request.get('/pilots')).json()) as {

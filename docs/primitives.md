@@ -327,7 +327,7 @@ In the console, **Add a heat** has an **Open seats** switch (built 2026-11-29). 
 seat of the timer with no pilot named on it is left open, and the heat needs no pilot at
 all. It starts on when the heat's format ranks nobody, and off otherwise. This is the only
 setup check-in needs (§11.9): it is a thing of the heat's lineup, not of the format or the
-phase. A heat already made cannot have seats opened from the console yet.
+phase. A heat already made has the same switch in Edit (§12.4).
 
 **Channels when a lineup resolves:** each pilot keeps the channel they had in their previous
 heat where possible. When two pilots in a heat collide, the **lower seed moves**. The
@@ -1889,7 +1889,12 @@ phase that exists is the edit; there is no other fact for it.
 - **A locked phase** takes no edit at all until it is unlocked (§5.8).
 - **Marshal's rulings** on a flown race are a separate thing and stay allowed.
 
-In the console, **Edit** offers the name, the format and "Under". For a phase a generator
+In the console, **Edit** offers the name, the format and "Under". For a heat it also
+offers the **lineup**: the pilots in seat order and the Open seats switch (built
+2026-11-30, #616). There is no "can be changed" switch on a heat: the rules above decide,
+so a practice heat can always be changed. A lineup Grid fills in (a seat that waits on
+another phase, a sign-up heat) is not offered. A race already started keeps the lineup it
+started with. For a phase a generator
 made (a bracket, mains, a round robin), and for everything inside one, it offers the name
 alone: the generator gave it its shape. That last rule is the console's; the Director
 would take any edit the rules above allow.
