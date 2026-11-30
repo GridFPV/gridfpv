@@ -151,6 +151,7 @@ fn no_format() -> Format {
     Format {
         name: String::new(),
         race: RaceRules {
+            lap_reset_micros: None,
             end: EndCondition::Open,
             staging_micros: 0,
             min_lap_micros: None,
@@ -834,6 +835,7 @@ mod tests {
         Format {
             name: "one race".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::FirstToLaps(laps),
                 staging_micros: 0,
                 min_lap_micros: None,
@@ -1143,6 +1145,7 @@ mod tests {
         let run = Format {
             name: "run".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::Open,
                 staging_micros: 0,
                 min_lap_micros: None,

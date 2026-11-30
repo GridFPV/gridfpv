@@ -206,6 +206,7 @@ async fn races_are_timed_by_the_real_oft_daemon() {
         format: Some(Format {
             name: "Open".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::Open,
                 staging_micros: 1_000_000,
                 min_lap_micros: Some(500_000),

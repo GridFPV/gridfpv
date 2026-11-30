@@ -55,6 +55,10 @@ pub struct LapFilters {
     /// The shortest time a lap may take, in microseconds. A crossing that follows the
     /// counted crossing before it by less than this is filtered out. `None` filters nothing.
     pub min_lap_micros: Option<i64>,
+    /// Start a new lap after a gap. A crossing that follows the counted crossing before it
+    /// by this long or longer starts a lap and does not end one: the time between them is
+    /// a [`LapKind::Gap`]. `None` never does this.
+    pub lap_reset_micros: Option<i64>,
     /// The start tone on the timer's clock, when the timer can give it. Crossings before it
     /// are left out. `None` (a timer whose clock Grid cannot line up with the tone) leaves
     /// every crossing in and times lap 1 from the hole shot.
@@ -109,6 +113,10 @@ pub enum LapKind {
     /// between them is not known. Like a restart, it has no lap time, does not count, and
     /// consecutive laps may not span it. Nobody rules this: it is what happened.
     TimerRestarted,
+    /// The seat went quiet for as long as the format's "new lap after a gap" time, or
+    /// longer. The crossing that ended the quiet starts a lap. Like a restart, the quiet
+    /// has no lap time, does not count, and consecutive laps may not span it.
+    Gap,
 }
 
 /// Why a crossing does not count.
@@ -876,6 +884,23 @@ impl RaceLaps {
                 previous = Some((Some(*offset), at, clock_run));
                 continue;
             }
+            // A long quiet is not a lap: the pilot landed, or the seat changed hands. What a
+            // person ruled stays what they called it: a marked restart, and a long lap they
+            // put in or ruled to count.
+            let quiet = filters
+                .lap_reset_micros
+                .is_some_and(|reset| reset > 0 && at.micros_since(started_at) >= reset);
+            if quiet && !ruled {
+                out.intervals.push(Lap {
+                    start,
+                    end: *offset,
+                    started_at,
+                    ended_at: at,
+                    kind: LapKind::Gap,
+                });
+                previous = Some((Some(*offset), at, clock_run));
+                continue;
+            }
             let too_short = filters
                 .min_lap_micros
                 .is_some_and(|min| at.micros_since(started_at) < min);
@@ -1546,6 +1571,115 @@ mod tests {
         assert!(!fold.is_crossing_of(&RaceId("other".into()), &LogRef(1)));
         assert!(!fold.is_crossing_of(&race(), &LogRef(99)));
         assert_eq!(times(&read(&events, none())), vec![10 * S, 9 * S]);
+    }
+
+    fn kinds(laps: &SeatLaps) -> Vec<LapKind> {
+        laps.intervals.iter().map(|lap| lap.kind).collect()
+    }
+
+    #[test]
+    fn a_long_quiet_starts_a_new_lap_and_is_not_a_lap_itself() {
+        let reset = LapFilters {
+            lap_reset_micros: Some(20 * S),
+            ..LapFilters::default()
+        };
+        // Three passes, a battery swap, then three more.
+        let events = [
+            pass(0),
+            pass(6 * S),
+            pass(13 * S),
+            pass(70 * S),
+            pass(75 * S),
+            pass(81 * S),
+        ];
+        let laps = read(&events, reset);
+        assert_eq!(times(&laps), vec![6 * S, 7 * S, 5 * S, 6 * S]);
+        assert_eq!(
+            kinds(&laps),
+            vec![
+                LapKind::Lap,
+                LapKind::Lap,
+                LapKind::Gap,
+                LapKind::Lap,
+                LapKind::Lap
+            ]
+        );
+        assert_eq!(laps.lap_count(), 4);
+        assert_eq!(laps.best_lap_micros(), Some(5 * S));
+        // A run of laps in a row does not reach across the quiet.
+        assert_eq!(laps.best_consecutive_micros(2), Some(11 * S));
+        assert_eq!(laps.best_consecutive_micros(3), None);
+        // Nothing was left out: the crossing after the quiet is where the next lap starts.
+        assert!(laps.uncounted.is_empty());
+
+        // With no reset set the same passes hold one 57 second lap.
+        let plain = read(&events, none());
+        assert_eq!(times(&plain), vec![6 * S, 7 * S, 57 * S, 5 * S, 6 * S]);
+    }
+
+    #[test]
+    fn the_quiet_is_measured_from_the_last_counted_crossing_and_the_limit_itself_is_a_gap() {
+        let reset = LapFilters {
+            lap_reset_micros: Some(20 * S),
+            min_lap_micros: Some(3 * S),
+            ..LapFilters::default()
+        };
+        // 19.999 s is a lap. Exactly 20 s is a gap.
+        let laps = read(&[pass(0), pass(20 * S - 1000), pass(40 * S - 1000)], reset);
+        assert_eq!(kinds(&laps), vec![LapKind::Lap, LapKind::Gap]);
+        // A crossing the minimum lap leaves out does not restart the wait: 0 to 21 s is
+        // still a gap, though something crossed at 19 s and 20 s.
+        let laps = read(&[pass(0), pass(S), pass(2 * S), pass(21 * S)], reset);
+        assert_eq!(kinds(&laps), vec![LapKind::Gap]);
+        // And the minimum lap still holds after a gap.
+        let laps = read(&[pass(0), pass(30 * S), pass(31 * S), pass(36 * S)], reset);
+        assert_eq!(kinds(&laps), vec![LapKind::Gap, LapKind::Lap]);
+        assert_eq!(times(&laps), vec![6 * S]);
+        assert_eq!(laps.uncounted.len(), 1);
+        // Zero is not a setting: it would make every lap a gap.
+        let zero = LapFilters {
+            lap_reset_micros: Some(0),
+            ..LapFilters::default()
+        };
+        assert_eq!(
+            kinds(&read(&[pass(0), pass(6 * S)], zero)),
+            vec![LapKind::Lap]
+        );
+    }
+
+    #[test]
+    fn a_late_first_crossing_after_the_tone_starts_the_first_lap() {
+        let reset = LapFilters {
+            lap_reset_micros: Some(20 * S),
+            start_at: Some(SourceTime::from_micros(0)),
+            first_lap: FirstLap::FromTone,
+            ..LapFilters::default()
+        };
+        // The pilot took off 45 s after the tone. That wait is not their first lap.
+        let laps = read(&[pass(45 * S), pass(52 * S)], reset);
+        assert_eq!(kinds(&laps), vec![LapKind::Gap, LapKind::Lap]);
+        assert_eq!(times(&laps), vec![7 * S]);
+        // A prompt start is still timed from the tone.
+        let laps = read(&[pass(8 * S), pass(15 * S)], reset);
+        assert_eq!(times(&laps), vec![8 * S, 7 * S]);
+    }
+
+    #[test]
+    fn a_long_lap_a_person_ruled_to_count_is_a_lap_whatever_the_reset_says() {
+        let reset = LapFilters {
+            lap_reset_micros: Some(20 * S),
+            ..LapFilters::default()
+        };
+        let mut events = vec![pass(0), pass(6 * S), pass(36 * S), pass(42 * S)];
+        assert_eq!(times(&read(&events, reset)), vec![6 * S, 6 * S]);
+        // The pilot crashed, got going again and finished the lap: the marshal says so.
+        events.push(Event::LapCounted {
+            race: race(),
+            crossing: LogRef(2),
+        });
+        let laps = read(&events, reset);
+        assert_eq!(times(&laps), vec![6 * S, 30 * S, 6 * S]);
+        assert!(laps.intervals.iter().all(Lap::is_lap));
     }
 
     #[test]

@@ -43,7 +43,8 @@
         ended_at: at,
         micros: Math.round(seconds * S),
         restart: false,
-        timer_restarted: false
+        timer_restarted: false,
+        gap: false
       };
     });
     return {

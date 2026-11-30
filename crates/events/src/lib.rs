@@ -663,6 +663,14 @@ pub struct RaceRules {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub drop_idle_seat_micros: Option<i64>,
+    /// Start a new lap after a gap: when a seat has gone this many microseconds with no
+    /// counted crossing, the next crossing starts a lap and does not end one. The time
+    /// in between is not a lap. For practice, where a pilot lands, swaps a battery or
+    /// hands the seat on, and the wait must not show up as one long lap. Nobody is
+    /// dropped from a seat by it. `None`, the default, never does this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub lap_reset_micros: Option<i64>,
     /// For a race that is not timed (first-to-N or open): the longest it may run, in
     /// microseconds from the start. The race stops by itself when it gets there, whoever
     /// has or has not finished. `None`, the default, sets no limit.
@@ -1739,6 +1747,7 @@ mod tests {
         let chase_the_ace = Format {
             name: "Chase the Ace".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::FirstToLaps(3),
                 staging_micros: 5_000_000,
                 min_lap_micros: Some(2_000_000),

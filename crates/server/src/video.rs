@@ -1233,6 +1233,7 @@ mod playback_tests {
             format: Some(Format {
                 name: "Open".into(),
                 race: RaceRules {
+                    lap_reset_micros: None,
                     end: EndCondition::Open,
                     staging_micros: 1_000_000,
                     min_lap_micros: None,

@@ -333,6 +333,7 @@ mod tests {
         Format {
             name: "test".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end,
                 staging_micros: 0,
                 min_lap_micros: None,

@@ -12,6 +12,7 @@ import {
   missedPasses,
   seatAsHeardBy,
   lapRows,
+  rowWords,
   movePreview,
   lockedBy,
   marshalCount,
@@ -48,12 +49,34 @@ const lap = (crossing: number, from: number, to: number, restart = false): LapVi
   ended_at: to,
   micros: to - from,
   restart,
-  timer_restarted: false
+  timer_restarted: false,
+  gap: false
 });
 const protest = (id: string, raceId: string, over: Partial<ProtestView> = {}): ProtestView => ({
   protest: id,
   race: raceId,
   ...over
+});
+
+describe('a gap in a seat', () => {
+  it('is a row of its own, with no lap number, and the laps after it keep counting', () => {
+    const seat = raceSeat(0, 'p-1a', {
+      hole_shot: { crossing: 1, at: 0 },
+      laps: [lap(2, 0, 6 * S), { ...lap(3, 6 * S, 60 * S), gap: true }, lap(4, 60 * S, 65 * S)],
+      best_lap_micros: 5 * S
+    });
+    const rows = lapRows(seat);
+    expect(rows.map((row) => [row.kind, row.number])).toEqual([
+      ['holeshot', undefined],
+      ['lap', 1],
+      ['gap', undefined],
+      ['lap', 2]
+    ]);
+    // The 54 second wait is never the best lap, or a lap at all.
+    expect(rows.find((row) => row.best)?.crossing).toBe(4);
+    expect(rowWords(rows[2])).toBe('the crossing after the gap');
+    expect(traceMarks(seat).map((mark) => mark.text)).toEqual(['HS', '1', 'G', '2']);
+  });
 });
 
 describe('race names', () => {

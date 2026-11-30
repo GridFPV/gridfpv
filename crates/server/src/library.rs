@@ -152,6 +152,7 @@ const SECOND: i64 = 1_000_000;
 /// changed or deleted.
 fn starting_formats() -> Vec<SavedFormat> {
     let rules = |end, staging_micros| RaceRules {
+        lap_reset_micros: None,
         end,
         staging_micros,
         min_lap_micros: None,

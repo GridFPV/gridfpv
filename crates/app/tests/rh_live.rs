@@ -145,6 +145,7 @@ async fn a_grid_race_is_timed_by_a_stock_rotorhazard() {
         format: Some(Format {
             name: "Open".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::Open,
                 // A two second countdown: RotorHazard needs the start to be ahead of it.
                 staging_micros: 2_000_000,

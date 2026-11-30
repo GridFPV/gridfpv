@@ -19,6 +19,7 @@ import { bestLapRun, consecutiveLaps, holeShot, type LapRun } from './overlay.js
 import { isHeat, phaseTree } from './phases.js';
 import { livePlace } from './run.js';
 import { lapTiming, topSpeeds, type SpeedCell, type SplitCell } from './timing.js';
+import { isLap } from './laps.js';
 
 /** A phase the Results page can show, with its place in the tree spelled out. */
 export interface ResultChoice {
@@ -201,7 +202,7 @@ export function bestLapSource(races: readonly PhaseRace[], pilot: PilotId): Sour
     for (const seat of entry.view.seats) {
       if (seat.pilot !== pilot) continue;
       for (const lap of seat.laps) {
-        if (lap.restart || lap.timer_restarted) continue;
+        if (!isLap(lap)) continue;
         if (best === undefined || lap.micros < best.micros) {
           best = { micros: lap.micros, from: refOf(entry) };
         }
@@ -304,7 +305,7 @@ export interface RaceDetailRow {
  */
 export function raceDetail(race: RaceView, names: Names, runLength?: number): RaceDetailRow[] {
   const rows = race.seats.map((seat, index): RaceDetailRow => {
-    const counted = seat.laps.filter((lap) => !lap.restart && !lap.timer_restarted);
+    const counted = seat.laps.filter((lap) => isLap(lap));
     const bestRun = runLength === undefined ? undefined : bestLapRun(seat.laps, runLength);
     const fastest = counted.length ? Math.min(...counted.map((lap) => lap.micros)) : undefined;
     const shot = holeShot(seat);

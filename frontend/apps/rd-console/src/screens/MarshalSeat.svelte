@@ -397,7 +397,7 @@
                 onclick={() => pickRow(row.crossing)}
               >
                 {#if row.kind === 'holeshot'}Hole shot{:else if row.kind === 'restart'}Restart{:else if row.kind === 'timerRestart'}Timer
-                  restarted{:else}Lap
+                  restarted{:else if row.kind === 'gap'}Gap{:else}Lap
                   {row.number}{/if}
               </button>
             </th>
@@ -409,6 +409,8 @@
                 <span class="muted">No lap time</span>
               {:else if row.kind === 'timerRestart'}
                 <span class="muted">No lap time: the timer's clock started again</span>
+              {:else if row.kind === 'gap'}
+                <span class="muted">No lap time: starts a new lap after a gap</span>
               {:else}
                 <span class="muted">Starts lap 1</span>
               {/if}

@@ -37,7 +37,8 @@ const lap = (
   ended_at: 0,
   micros: kind === 'lap' ? seconds * S : 0,
   restart: kind === 'restart',
-  timer_restarted: kind === 'timer'
+  timer_restarted: kind === 'timer',
+  gap: false
 });
 const BEST_3: Format = {
   name: 'Best 3 consecutive',

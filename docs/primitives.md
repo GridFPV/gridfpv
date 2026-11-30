@@ -254,6 +254,21 @@ format in force for the heat (§5.6).
   timer reports. A crossing they leave out stays in the log as "not counted", so nothing is
   lost. Nothing is written to a timer when a race starts.
 
+- **New lap after a gap** (Ryan, 2026-11-30; built, #620). A format may set a time, in
+  seconds. When a seat has had no counted crossing for that long, the next crossing
+  **starts** a lap. It does not end one. The quiet in between is a **gap**: it has no lap
+  time, does not count, and a run of laps in a row may not reach across it, like a
+  restart. This is for practice, where a pilot lands, swaps a battery or hands the seat
+  on, and the wait must not show as one long lap.
+  - Nobody is dropped from a seat by it. A seat keeps its pilot (he liked that on the
+    first whoop night). "Drop an idle seat" is a separate setting and stays empty.
+  - It is measured from the last crossing that **counted**. A crossing the minimum lap
+    left out does not start the wait again. A quiet of exactly the time is a gap.
+  - With the first lap timed from the tone, a first crossing that late starts lap 1.
+  - A person's ruling wins: a long lap the marshal put in or ruled to count is a lap.
+  - Any format may set it, ranked or not. It must be longer than the minimum lap.
+  - Marshal shows the gap as its own row ("Gap", no lap time) and a "G" on the trace.
+
 ### 5.2 Phase (Agreed)
 
 A phase takes a **field** in and gives a **ranking** out. A phase may hold other phases, to

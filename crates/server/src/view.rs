@@ -418,6 +418,7 @@ pub fn laps_key(laps: &[SeatLaps]) -> String {
                 LapKind::Lap => 0,
                 LapKind::Restart => 1,
                 LapKind::TimerRestarted => 2,
+                LapKind::Gap => 3,
             });
         }
     }
@@ -706,6 +707,10 @@ pub struct LapView {
     /// The timer restarted between the two crossings, so the time between them is not
     /// known. Like a restart it has no lap time and does not count.
     pub timer_restarted: bool,
+    /// The seat was quiet for as long as the format's "new lap after a gap" time. Like a
+    /// restart it has no lap time and does not count.
+    #[serde(default)]
+    pub gap: bool,
 }
 
 /// Why a crossing does not count.
@@ -1240,6 +1245,7 @@ fn lap_view(lap: &gridfpv_engine::laps::Lap) -> LapView {
         micros: lap.micros(),
         restart: lap.kind == LapKind::Restart,
         timer_restarted: lap.kind == LapKind::TimerRestarted,
+        gap: lap.kind == LapKind::Gap,
     }
 }
 

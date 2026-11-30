@@ -63,7 +63,8 @@ const laps = (...seconds: number[]): LapView[] => {
       ended_at: at + length * S,
       micros: length * S,
       restart: false,
-      timer_restarted: false
+      timer_restarted: false,
+      gap: false
     };
     at += length * S;
     return lap;
@@ -299,7 +300,8 @@ describe('where a best came from, and one race in full', () => {
     ended_at: seconds * S,
     micros: restart ? 0 : seconds * S,
     restart,
-    timer_restarted: false
+    timer_restarted: false,
+    gap: false
   });
   const phases = [
     group('quali', 'Qualifying'),
