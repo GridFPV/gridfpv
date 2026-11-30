@@ -27,7 +27,7 @@
 //! **Live signal is not logged.** It goes from the connection straight to whoever is
 //! listening and is then gone. (A race's signal is logged; see `gridfpv_adapters::oft`.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -491,6 +491,9 @@ struct Inner {
     live: BTreeMap<AdapterId, broadcast::Sender<TimerLive>>,
     /// Timers found on the network, by the full name they advertise under.
     discovered: BTreeMap<String, DiscoveredTimer>,
+    /// Every id and address a timer has been found on the network under, since the
+    /// Director started. A timer in here that is no longer in `discovered` has gone quiet.
+    heard: BTreeSet<String>,
     /// Each timer's seat channels, as last read from it. See [`seat_channels`].
     channels: BTreeMap<AdapterId, KnownChannels>,
     /// The key each timer gave Grid while Grid has control of it (OFT spec §6.6). Every
@@ -572,6 +575,7 @@ impl TimerDirectory {
                 status: BTreeMap::new(),
                 live: BTreeMap::new(),
                 discovered: BTreeMap::new(),
+                heard: BTreeSet::new(),
                 channels: BTreeMap::new(),
                 control_keys: BTreeMap::new(),
                 data_dir,
@@ -878,6 +882,8 @@ impl TimerDirectory {
                 moved = false;
             }
         }
+        inner.heard.extend(timer.id.clone());
+        inner.heard.insert(timer.address.clone());
         inner.discovered.insert(key.to_owned(), timer);
         drop(inner);
         if moved {
@@ -912,6 +918,36 @@ impl TimerDirectory {
     /// A timer found earlier has gone from the network.
     pub fn lost(&self, key: &str) {
         self.write().discovered.remove(key);
+    }
+
+    /// Whether a timer in the directory is being heard on the network right now.
+    ///
+    /// - `Some(true)`: it is announcing itself. It is there.
+    /// - `Some(false)`: it was heard earlier and has gone quiet. It is most likely off.
+    /// - `None`: Grid has never heard it on the network since it started, so the network
+    ///   cannot say. Discovery does not work everywhere, and a timer can be added by
+    ///   typing its address.
+    ///
+    /// A timer is matched by the id it gives itself, or by its address.
+    pub fn on_network(&self, id: &AdapterId) -> Option<bool> {
+        let inner = self.read();
+        let timer = inner.timers.get(id)?;
+        let is_it = |found_id: Option<&str>, address: &str| {
+            address == timer.address || (found_id.is_some() && found_id == timer.own_id.as_deref())
+        };
+        if inner
+            .discovered
+            .values()
+            .any(|found| is_it(found.id.as_deref(), &found.address))
+        {
+            return Some(true);
+        }
+        let heard = inner.heard.contains(&timer.address)
+            || timer
+                .own_id
+                .as_ref()
+                .is_some_and(|own| inner.heard.contains(own));
+        heard.then_some(false)
     }
 
     /// The timers found on the network, by name, each marked if a timer at its address is
@@ -1838,6 +1874,40 @@ mod tests {
         directory.note_channels(&gate, &settings(&[Some(5800)]), Instant::now());
         assert_eq!(directory.known_channels(&gate).len(), 1);
         assert_eq!(directory.known_channels(&gate)[0].freq_mhz, 5800);
+    }
+
+    #[test]
+    fn the_directory_says_whether_a_timer_is_heard_on_the_network() {
+        let directory = TimerDirectory::new(None);
+        let gate = directory
+            .create(&request("Gate", "10.0.0.5:7270"))
+            .unwrap()
+            .id;
+        let found = |address: &str, id: Option<&str>| DiscoveredTimer {
+            name: "oft-gate".into(),
+            id: id.map(str::to_owned),
+            address: address.into(),
+            seats: None,
+            added: false,
+        };
+        // Never heard: the network cannot say. A timer that is not in the directory: nothing.
+        assert_eq!(directory.on_network(&gate), None);
+        assert_eq!(directory.on_network(&AdapterId("nope".into())), None);
+        // Another timer being heard says nothing about this one.
+        directory.found(
+            "other._oft._tcp.local.",
+            found("10.0.0.9:7270", Some("oft-other")),
+        );
+        assert_eq!(directory.on_network(&gate), None);
+        // Heard at its address.
+        directory.found("gate._oft._tcp.local.", found("10.0.0.5:7270", None));
+        assert_eq!(directory.on_network(&gate), Some(true));
+        // Gone quiet: it was heard, and is not now.
+        directory.lost("gate._oft._tcp.local.");
+        assert_eq!(directory.on_network(&gate), Some(false));
+        // Back.
+        directory.found("gate._oft._tcp.local.", found("10.0.0.5:7270", None));
+        assert_eq!(directory.on_network(&gate), Some(true));
     }
 
     #[test]

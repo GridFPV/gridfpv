@@ -1949,6 +1949,12 @@ Grid made it worse. So Grid asks a timer for as little as it can.
 - **A read a person is waiting for is tried three times**, half a second and then a second
   and a half apart. Grid's own reads are tried once. After two reads in a row fail, the
   timer is taken to be struggling and nothing is tried twice until a read works.
+- **Finding timers does not knock on them.** Grid asks the network for timers every five
+  seconds. It used to open and close a bare connection to every timer it heard from, each
+  time: twelve a minute to each timer, race or no race, and a bare connection is the kind
+  a small timer handles worst. Now a timer Grid has a stream open to is never checked, and
+  any other is checked when it is first heard from, when its addresses change, and every
+  ten minutes.
 - **Something else on the stream is said.** The timer counts its stream's clients. More
   than Grid itself is shown as a problem on the Timers and Run pages: "Something else is
   connected to Gate." Most often it is the timer's own page left open in a browser. Every

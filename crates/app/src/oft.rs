@@ -96,6 +96,8 @@ pub(crate) async fn hold(registry: EventRegistry, timer: Timer) {
         held_back: None,
     };
     let mut wait = Duration::from_millis(500);
+    // When the timer was last connected, or when this began.
+    let mut up_at = tokio::time::Instant::now();
     loop {
         let problem = match link.run(&timer, &mut adapter).await {
             Ok(()) => "The timer closed the connection.".to_owned(),
@@ -133,9 +135,70 @@ pub(crate) async fn hold(registry: EventRegistry, timer: Timer) {
             });
             // It was up, so try again soon.
             wait = Duration::from_millis(500);
+            up_at = tokio::time::Instant::now();
         }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(Duration::from_secs(10));
+        let down_for = up_at.elapsed();
+        match retry(registry.timers().on_network(&timer.id), down_for, wait) {
+            Retry::After(wait) => tokio::time::sleep(wait).await,
+            Retry::WhenHeard => {
+                // It was on the network and has gone quiet: it is off, or out of reach.
+                // Wait for it to announce itself again, looking once a second, and knock
+                // anyway once in a long while in case the network has stopped carrying
+                // announcements.
+                let knock = tokio::time::Instant::now() + QUIET_KNOCK;
+                while tokio::time::Instant::now() < knock
+                    && registry.timers().on_network(&timer.id) == Some(false)
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        wait = (wait * 2).min(RETRY_MOST);
+    }
+}
+
+/// The longest wait between two tries to connect while a timer is thought to be there.
+const RETRY_MOST: Duration = Duration::from_secs(10);
+/// For this long after a timer drops, Grid tries to get it back at the usual pace whatever
+/// the network says: in a race a quick return matters more than a few connections.
+const RETRY_EAGERLY_FOR: Duration = Duration::from_secs(30);
+/// After this long with no connection, a timer the network cannot speak for is tried less
+/// often. Every try is a connection opened on the timer.
+const RETRY_SLOWLY_AFTER: Duration = Duration::from_secs(300);
+/// The wait between tries once a timer has been down that long.
+const RETRY_SLOW: Duration = Duration::from_secs(60);
+/// How often a timer that has gone quiet on the network is tried anyway.
+const QUIET_KNOCK: Duration = Duration::from_secs(60);
+
+/// What to do before the next try to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// Wait this long, then try.
+    After(Duration),
+    /// Wait until the timer is heard on the network again (or [`QUIET_KNOCK`] has passed).
+    WhenHeard,
+}
+
+/// Decide how to wait before trying a timer again (#619, Ryan 2026-11-30).
+///
+/// `on_network` is [`TimerDirectory::on_network`](gridfpv_server::timers::TimerDirectory::on_network),
+/// `down_for` how long the timer has been without a connection, and `backoff` the wait the
+/// usual doubling has reached.
+///
+/// - Just dropped: the usual pace, whatever the network says.
+/// - Heard on the network: it is there, so keep the usual pace.
+/// - Was heard and has gone quiet: it is most likely switched off. Wait to hear it.
+/// - Never heard (discovery may not work here): the usual pace for five minutes, then
+///   once a minute. Grid never gives up: a timer switched on an hour late still connects.
+fn retry(on_network: Option<bool>, down_for: Duration, backoff: Duration) -> Retry {
+    if down_for < RETRY_EAGERLY_FOR {
+        return Retry::After(backoff);
+    }
+    match on_network {
+        Some(true) => Retry::After(backoff),
+        Some(false) => Retry::WhenHeard,
+        None if down_for < RETRY_SLOWLY_AFTER => Retry::After(backoff),
+        None => Retry::After(RETRY_SLOW),
     }
 }
 
@@ -616,5 +679,55 @@ impl Link {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_timer_that_just_dropped_is_tried_at_the_usual_pace_whatever_the_network_says() {
+        for on_network in [None, Some(true), Some(false)] {
+            assert_eq!(retry(on_network, S, S / 2), Retry::After(S / 2));
+            assert_eq!(
+                retry(on_network, RETRY_EAGERLY_FOR - S, RETRY_MOST),
+                Retry::After(RETRY_MOST)
+            );
+        }
+    }
+
+    #[test]
+    fn a_timer_that_went_quiet_on_the_network_is_waited_for_and_one_still_heard_is_tried() {
+        // Heard: it is there, so keep trying, however long it has been.
+        assert_eq!(
+            retry(Some(true), 3600 * S, RETRY_MOST),
+            Retry::After(RETRY_MOST)
+        );
+        // Was heard, now quiet: nothing is opened on it until it is heard again.
+        assert_eq!(
+            retry(Some(false), RETRY_EAGERLY_FOR, RETRY_MOST),
+            Retry::WhenHeard
+        );
+        assert_eq!(retry(Some(false), 3600 * S, RETRY_MOST), Retry::WhenHeard);
+    }
+
+    #[test]
+    fn a_timer_the_network_cannot_speak_for_is_tried_less_often_after_a_while_and_never_dropped() {
+        assert_eq!(
+            retry(None, RETRY_SLOWLY_AFTER - S, RETRY_MOST),
+            Retry::After(RETRY_MOST)
+        );
+        assert_eq!(
+            retry(None, RETRY_SLOWLY_AFTER, RETRY_MOST),
+            Retry::After(RETRY_SLOW)
+        );
+        // A day later it is still tried.
+        assert_eq!(
+            retry(None, 86_400 * S, RETRY_MOST),
+            Retry::After(RETRY_SLOW)
+        );
     }
 }
