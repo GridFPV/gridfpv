@@ -119,7 +119,7 @@ describe('controlTrouble', () => {
     ).toEqual({
       trouble: '“RotorHazard pi-timer” has control of Gate.',
       detail:
-        "Grid still shows its settings and takes its laps, but cannot change it. To change it from here, open the timer's own page and give control to “GridFPV race-laptop”.",
+        "Grid still shows its settings and takes its laps, but cannot change it. To change it from here, open the timer's own page, give control to “GridFPV race-laptop”, then close the page.",
       page: 'http://192.168.1.50:7270/'
     });
   });
@@ -131,7 +131,7 @@ describe('controlTrouble', () => {
       control: { holder: 'Other', name: '  ' }
     });
     expect(said?.trouble).toBe('Another program has control of Gate.');
-    expect(said?.detail).toContain('give control to Grid.');
+    expect(said?.detail).toContain('give control to Grid, then close the page.');
     // The timer named no page of its own: none is made up from its address.
     expect(said?.page).toBeUndefined();
   });
@@ -152,6 +152,23 @@ describe('timerProblems', () => {
     const { timerProblems } = await import('../src/lib/timers.js');
     expect(timerProblems('Gate', { connected: true })).toEqual([]);
     expect(timerProblems('Gate', { connected: true, timer_problems: [] })).toEqual([]);
+  });
+
+  it('says first when something else is on the timer’s stream, and what to do', async () => {
+    const { timerProblems, OTHER_CLIENT } = await import('../src/lib/timers.js');
+    const said = timerProblems('Gate', {
+      connected: true,
+      other_clients: 1,
+      timer_problems: ['node_missing']
+    });
+    expect(said.map((p) => p.code)).toEqual([OTHER_CLIENT, 'node_missing']);
+    expect(said[0].trouble).toBe('Something else is connected to Gate.');
+    expect(said[0].detail).toMatch(/timer's own page.*Close it/);
+    // None, or a timer that does not say: nothing.
+    expect(timerProblems('Gate', { connected: true, other_clients: 0 })).toEqual([]);
+    expect(timerProblems('Gate', { connected: true })).toEqual([]);
+    // Not connected is the bigger problem, and the count is old by then.
+    expect(timerProblems('Gate', { connected: false, other_clients: 2 })).toEqual([]);
   });
 
   it('puts each problem the timer names into words, in the timer’s order', async () => {

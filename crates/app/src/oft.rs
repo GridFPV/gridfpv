@@ -31,7 +31,7 @@
 //!
 //! The translation itself is pure and lives in `gridfpv_adapters::oft`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -64,7 +64,11 @@ const SILENCE: Duration = Duration::from_secs(8);
 /// How often the timer is asked again what its receivers are. Its `hello` lists them once,
 /// but one can report in later, or come back from a firmware update measuring its levels
 /// in another unit; a level logged under the wrong unit would mislead a marshal.
-const INFO_EVERY: Duration = Duration::from_secs(15);
+const INFO_EVERY: Duration = Duration::from_secs(300);
+/// How soon the list is tried again when its turn came while a race was on. Nothing is
+/// read from a timer in a race that can wait (#619): every request costs a small timer
+/// something while it is streaming.
+const INFO_AFTER_RACE: Duration = Duration::from_secs(30);
 /// How soon it is asked when its status names a receiver the list does not have.
 const INFO_SOON: Duration = Duration::from_secs(1);
 
@@ -92,6 +96,8 @@ pub(crate) async fn hold(registry: EventRegistry, timer: Timer) {
         held_back: None,
     };
     let mut wait = Duration::from_millis(500);
+    // When the timer was last connected, or when this began.
+    let mut up_at = tokio::time::Instant::now();
     loop {
         let problem = match link.run(&timer, &mut adapter).await {
             Ok(()) => "The timer closed the connection.".to_owned(),
@@ -106,24 +112,93 @@ pub(crate) async fn hold(registry: EventRegistry, timer: Timer) {
             .list()
             .iter()
             .any(|view| view.timer.id == timer.id && view.status.connected);
+        let problem_was = problem.clone();
         registry.timers().report(&timer.id, |status| {
             status.connected = false;
             status.problem = Some(problem);
             // What the timer said was wrong may not be true by the time it is back.
             status.timer_problems.clear();
+            status.other_clients = None;
             // Who has control is not known while the timer cannot say. The key is kept:
             // the timer holds Grid's place for ten seconds, and takes writes with it.
             status.control = None;
         });
         if was_connected {
+            // The reason is not in the fact below, so it is written here (#619): after a
+            // night of drops this line is the only record of why each one happened.
+            eprintln!(
+                "WARNING: lost timer {:?} at {}: {problem_was}",
+                timer.name, timer.address
+            );
             link.log(Event::AdapterDisconnected {
                 adapter: timer.id.clone(),
             });
             // It was up, so try again soon.
             wait = Duration::from_millis(500);
+            up_at = tokio::time::Instant::now();
         }
-        tokio::time::sleep(wait).await;
-        wait = (wait * 2).min(Duration::from_secs(10));
+        let down_for = up_at.elapsed();
+        match retry(registry.timers().on_network(&timer.id), down_for, wait) {
+            Retry::After(wait) => tokio::time::sleep(wait).await,
+            Retry::WhenHeard => {
+                // It was on the network and has gone quiet: it is off, or out of reach.
+                // Wait for it to announce itself again, looking once a second, and knock
+                // anyway once in a long while in case the network has stopped carrying
+                // announcements.
+                let knock = tokio::time::Instant::now() + QUIET_KNOCK;
+                while tokio::time::Instant::now() < knock
+                    && registry.timers().on_network(&timer.id) == Some(false)
+                {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+        wait = (wait * 2).min(RETRY_MOST);
+    }
+}
+
+/// The longest wait between two tries to connect while a timer is thought to be there.
+const RETRY_MOST: Duration = Duration::from_secs(10);
+/// For this long after a timer drops, Grid tries to get it back at the usual pace whatever
+/// the network says: in a race a quick return matters more than a few connections.
+const RETRY_EAGERLY_FOR: Duration = Duration::from_secs(30);
+/// After this long with no connection, a timer the network cannot speak for is tried less
+/// often. Every try is a connection opened on the timer.
+const RETRY_SLOWLY_AFTER: Duration = Duration::from_secs(300);
+/// The wait between tries once a timer has been down that long.
+const RETRY_SLOW: Duration = Duration::from_secs(60);
+/// How often a timer that has gone quiet on the network is tried anyway.
+const QUIET_KNOCK: Duration = Duration::from_secs(60);
+
+/// What to do before the next try to connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// Wait this long, then try.
+    After(Duration),
+    /// Wait until the timer is heard on the network again (or [`QUIET_KNOCK`] has passed).
+    WhenHeard,
+}
+
+/// Decide how to wait before trying a timer again (#619, Ryan 2026-11-30).
+///
+/// `on_network` is [`TimerDirectory::on_network`](gridfpv_server::timers::TimerDirectory::on_network),
+/// `down_for` how long the timer has been without a connection, and `backoff` the wait the
+/// usual doubling has reached.
+///
+/// - Just dropped: the usual pace, whatever the network says.
+/// - Heard on the network: it is there, so keep the usual pace.
+/// - Was heard and has gone quiet: it is most likely switched off. Wait to hear it.
+/// - Never heard (discovery may not work here): the usual pace for five minutes, then
+///   once a minute. Grid never gives up: a timer switched on an hour late still connects.
+fn retry(on_network: Option<bool>, down_for: Duration, backoff: Duration) -> Retry {
+    if down_for < RETRY_EAGERLY_FOR {
+        return Retry::After(backoff);
+    }
+    match on_network {
+        Some(true) => Retry::After(backoff),
+        Some(false) => Retry::WhenHeard,
+        None if down_for < RETRY_SLOWLY_AFTER => Retry::After(backoff),
+        None => Retry::After(RETRY_SLOW),
     }
 }
 
@@ -292,6 +367,30 @@ impl Link {
         }
     }
 
+    /// Take in how many clients the timer's stream has. One is Grid. Any more is said in
+    /// the timer's status, and in the log when it changes: a second client on the stream
+    /// can make a timer too busy to answer anything else (#619).
+    fn learn_clients(&mut self, timer: &Timer, clients: Option<u32>) {
+        let others = clients.map(|all| all.saturating_sub(1)).filter(|n| *n > 0);
+        let before = self.registry.timers().status(&self.id).other_clients;
+        if before == others {
+            return;
+        }
+        match others {
+            Some(n) => eprintln!(
+                "WARNING: timer {:?} at {} has {n} other client(s) on its stream besides Grid. If its own page is open in a browser, close it.",
+                timer.name, timer.address
+            ),
+            None => eprintln!(
+                "timer {:?} at {}: Grid is the only client on its stream again",
+                timer.name, timer.address
+            ),
+        }
+        self.registry.timers().report(&self.id, |status| {
+            status.other_clients = others;
+        });
+    }
+
     /// Take in the timer's `config_rev`. When it has moved, the timer's settings changed:
     /// its seat channels are read again by the next asker, and the event's pass window is
     /// checked. Grid's own writes move it too; checking again after those costs one read.
@@ -327,10 +426,25 @@ impl Link {
         let mut next_info = tokio::time::Instant::now();
         // Whether this connection has asked for control.
         let mut claimed = false;
+        // The first read has no race to wait for: nothing is known about the timer yet.
+        let mut info_read = false;
+        // The receivers Grid has already gone back to `/info` for. Each is asked about
+        // soon once. A receiver the timer's list never comes to name must not have the
+        // list read again after every `status`.
+        let mut asked_about: BTreeSet<String> = BTreeSet::new();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(next_info) => {
-                    next_info += INFO_EVERY;
+                    if info_read && self.registry.race_on() {
+                        next_info = tokio::time::Instant::now() + INFO_AFTER_RACE;
+                        continue;
+                    }
+                    info_read = true;
+                    next_info = tokio::time::Instant::now() + INFO_EVERY;
+                    // How hard Grid has leaned on the timer since the last turn.
+                    if let Some(tally) = gridfpv_server::timers::take_request_tally(timer) {
+                        eprintln!("{tally}");
+                    }
                     let (timer, tx) = (timer.clone(), info_tx.clone());
                     tokio::spawn(async move {
                         // A read that fails is tried again at the next turn; the link's
@@ -406,6 +520,11 @@ impl Link {
                             }
                             let config_rev = self.config_rev;
                             let seats = seats.iter().map(|s| seat_ref(s.seat)).collect();
+                            eprintln!("timer {:?} at {} connected", timer.name, timer.address);
+                            // Its settings may have moved while Grid was not listening,
+                            // and a timer that started again has its defaults back. Its
+                            // channels are not read on a clock any more, so say so here.
+                            self.registry.timers().age_channels(&self.id);
                             self.registry.timers().report(&self.id, |status| {
                                 status.connected = true;
                                 status.problem = None;
@@ -456,8 +575,9 @@ impl Link {
                             );
                             self.claim_refused();
                         }
-                        OftMessage::Status { seats, config_rev, problems } => {
+                        OftMessage::Status { seats, config_rev, problems, clients } => {
                             self.learn_config_rev(*config_rev);
+                            self.learn_clients(timer, *clients);
                             if let Some(problems) = problems {
                                 self.registry.timers().report(&self.id, |status| {
                                     if status.timer_problems != *problems {
@@ -511,9 +631,11 @@ impl Link {
                             .timers()
                             .publish(&self.id, TimerLive::Levels(levels));
                         self.log_levels();
-                        if adapter.has_unlisted_node() {
+                        let unlisted = adapter.unlisted_nodes();
+                        if unlisted.iter().any(|node| !asked_about.contains(node)) {
                             // A receiver the list does not have: ask soon, not at the
-                            // next slow turn.
+                            // next slow turn. Once for each such receiver.
+                            asked_about.extend(unlisted);
                             next_info = next_info.min(tokio::time::Instant::now() + INFO_SOON);
                         }
                     }
@@ -557,5 +679,55 @@ impl Link {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn a_timer_that_just_dropped_is_tried_at_the_usual_pace_whatever_the_network_says() {
+        for on_network in [None, Some(true), Some(false)] {
+            assert_eq!(retry(on_network, S, S / 2), Retry::After(S / 2));
+            assert_eq!(
+                retry(on_network, RETRY_EAGERLY_FOR - S, RETRY_MOST),
+                Retry::After(RETRY_MOST)
+            );
+        }
+    }
+
+    #[test]
+    fn a_timer_that_went_quiet_on_the_network_is_waited_for_and_one_still_heard_is_tried() {
+        // Heard: it is there, so keep trying, however long it has been.
+        assert_eq!(
+            retry(Some(true), 3600 * S, RETRY_MOST),
+            Retry::After(RETRY_MOST)
+        );
+        // Was heard, now quiet: nothing is opened on it until it is heard again.
+        assert_eq!(
+            retry(Some(false), RETRY_EAGERLY_FOR, RETRY_MOST),
+            Retry::WhenHeard
+        );
+        assert_eq!(retry(Some(false), 3600 * S, RETRY_MOST), Retry::WhenHeard);
+    }
+
+    #[test]
+    fn a_timer_the_network_cannot_speak_for_is_tried_less_often_after_a_while_and_never_dropped() {
+        assert_eq!(
+            retry(None, RETRY_SLOWLY_AFTER - S, RETRY_MOST),
+            Retry::After(RETRY_MOST)
+        );
+        assert_eq!(
+            retry(None, RETRY_SLOWLY_AFTER, RETRY_MOST),
+            Retry::After(RETRY_SLOW)
+        );
+        // A day later it is still tried.
+        assert_eq!(
+            retry(None, 86_400 * S, RETRY_MOST),
+            Retry::After(RETRY_SLOW)
+        );
     }
 }

@@ -1933,3 +1933,36 @@ reported.
   Grid sees the crossings.
 - **Later, not built:** Grid merging close crossings itself, so the window holds on every
   kind of timer and can be changed after the race.
+
+### 12.7 How Grid leans on a timer (Built 2026-11-30, #619)
+
+A small timer has little to spare while it streams. On a race night a timer showed
+"Connected" and would not give its settings; on the bench the cause was the timer, and
+Grid made it worse. So Grid asks a timer for as little as it can.
+
+- **One stream, kept open.** Passes, signal, status and the clock all ride on it.
+- **Nothing is read on a clock.** The timer's settings are read when it connects and when
+  it says they moved (`config_rev`). Its list of receivers is read when it connects, once
+  for a receiver the list did not name, and every five minutes, never while a race is on.
+  A timer that gives no `config_rev` cannot say when its settings move: it is asked once a
+  minute, and not during a race.
+- **A read a person is waiting for is tried three times**, half a second and then a second
+  and a half apart. Grid's own reads are tried once. After two reads in a row fail, the
+  timer is taken to be struggling and nothing is tried twice until a read works.
+- **Finding timers does not knock on them.** Grid asks the network for timers every five
+  seconds. It used to open and close a bare connection to every timer it heard from, each
+  time: twelve a minute to each timer, race or no race, and a bare connection is the kind
+  a small timer handles worst. Now a timer Grid has a stream open to is never checked, and
+  any other is checked when it is first heard from, when its addresses change, and every
+  ten minutes.
+- **Something else on the stream is said.** The timer counts its stream's clients. More
+  than Grid itself is shown as a problem on the Timers and Run pages: "Something else is
+  connected to Gate." Most often it is the timer's own page left open in a browser. Every
+  link to that page says to close it again.
+- **Busy is not off.** A timer whose stream is up and that does not answer a request is
+  "connected but too busy to answer", not "check that it is switched on".
+- **The log says what happened**: each connect, each drop and why, each failed read and
+  why (no answer in 3 s, or refused), other clients coming and going, and every five
+  minutes how many requests Grid made and how many failed.
+
+Not built: one HTTP connection reused for every request (sockets were not what ran out).

@@ -27,7 +27,7 @@
 //! **Live signal is not logged.** It goes from the connection straight to whoever is
 //! listening and is then gone. (A race's signal is logged; see `gridfpv_adapters::oft`.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -171,6 +171,12 @@ pub struct TimerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub control_name: Option<String>,
+    /// How many other clients are on the timer's stream, besides Grid. A second client can
+    /// make a timer too busy to answer, and is most often the timer's own page left open
+    /// in a browser. Absent while there are none, and on a timer that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub other_clients: Option<u32>,
     /// A number the timer changes whenever its settings change, whoever changed them. A
     /// console that shows the settings reads them again when it moves. It starts again
     /// when the timer does. Absent on a timer that does not give one.
@@ -454,7 +460,7 @@ fn controlled(timer: &Timer, holder: &str) -> TimerError {
         format!("\u{201c}{holder}\u{201d} has")
     };
     TimerError::Controlled(format!(
-        "{who} control of {}, so Grid cannot change it. Open the timer's own page and give control to Grid.",
+        "{who} control of {}, so Grid cannot change it. Open the timer's own page, give control to Grid, then close the page.",
         timer.name
     ))
 }
@@ -485,6 +491,9 @@ struct Inner {
     live: BTreeMap<AdapterId, broadcast::Sender<TimerLive>>,
     /// Timers found on the network, by the full name they advertise under.
     discovered: BTreeMap<String, DiscoveredTimer>,
+    /// Every id and address a timer has been found on the network under, since the
+    /// Director started. A timer in here that is no longer in `discovered` has gone quiet.
+    heard: BTreeSet<String>,
     /// Each timer's seat channels, as last read from it. See [`seat_channels`].
     channels: BTreeMap<AdapterId, KnownChannels>,
     /// The key each timer gave Grid while Grid has control of it (OFT spec §6.6). Every
@@ -502,11 +511,23 @@ struct KnownChannels {
     asked_at: Instant,
     /// Whether someone is asking right now, so two askers do not both go to the timer.
     asking: bool,
+    /// Whether what is known may be out of date: the timer said its settings moved, or it
+    /// connected again, or the last read failed.
+    stale: bool,
 }
 
-/// How long a timer's seat channels are taken as read before the Director asks it again.
-/// However many phones are watching, a timer is asked at most once in this long.
+/// The shortest time between two reads of a timer's seat channels. However many phones
+/// are watching, a timer is asked at most once in this long.
+///
+/// A timer that reports a `config_rev` is not asked on a clock at all (#619): it says
+/// when its settings move, and it is read then, and after it connects. Every request
+/// costs a small timer something, most of all in a race. A timer that gives no
+/// `config_rev` cannot say, so it is asked again once what is known is
+/// [`CHANNELS_OLD_AFTER`] old, and never while a race is on.
 pub const CHANNELS_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// How old the channels of a timer with no `config_rev` may get before it is asked again.
+pub const CHANNELS_OLD_AFTER: Duration = Duration::from_secs(60);
 
 /// The video channel of one seat: which frequency a pilot on that seat flies on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -554,6 +575,7 @@ impl TimerDirectory {
                 status: BTreeMap::new(),
                 live: BTreeMap::new(),
                 discovered: BTreeMap::new(),
+                heard: BTreeSet::new(),
                 channels: BTreeMap::new(),
                 control_keys: BTreeMap::new(),
                 data_dir,
@@ -694,6 +716,7 @@ impl TimerDirectory {
                     .collect(),
                 asked_at: now,
                 asking: false,
+                stale: false,
             },
         );
         // The settings list every seat the timer has. The list it gave when it connected
@@ -728,14 +751,30 @@ impl TimerDirectory {
     /// asking, and it has not been asked within [`CHANNELS_MAX_AGE`]. A `true` answer marks
     /// the timer as being asked; the caller must end with [`note_channels`](Self::note_channels)
     /// or [`channels_not_read`](Self::channels_not_read).
-    pub fn should_ask_channels(&self, id: &AdapterId, now: Instant) -> bool {
+    ///
+    /// `race_on` is whether a race is being flown. See [`CHANNELS_MAX_AGE`] for when a
+    /// timer is asked.
+    pub fn should_ask_channels(&self, id: &AdapterId, now: Instant, race_on: bool) -> bool {
         let mut inner = self.write();
         if !inner.timers.contains_key(id) {
             return false;
         }
+        let says_when_it_changes = inner
+            .status
+            .get(id)
+            .is_some_and(|status| status.connected && status.config_rev.is_some());
         match inner.channels.get_mut(id) {
             Some(known) if known.asking => false,
             Some(known) if now.duration_since(known.asked_at) < CHANNELS_MAX_AGE => false,
+            // Nothing says it moved, and the timer would have said.
+            Some(known) if !known.stale && says_when_it_changes => false,
+            // It cannot say. Ask now and then, but not in the middle of a race.
+            Some(known)
+                if !known.stale
+                    && (race_on || now.duration_since(known.asked_at) < CHANNELS_OLD_AFTER) =>
+            {
+                false
+            }
             Some(known) => {
                 known.asking = true;
                 true
@@ -747,6 +786,7 @@ impl TimerDirectory {
                         seats: Vec::new(),
                         asked_at: now,
                         asking: true,
+                        stale: true,
                     },
                 );
                 true
@@ -761,6 +801,8 @@ impl TimerDirectory {
         if let Some(known) = self.write().channels.get_mut(id) {
             known.asked_at = now;
             known.asking = false;
+            // Still not known to be right: ask again, after the usual gap.
+            known.stale = true;
         }
     }
 
@@ -793,6 +835,7 @@ impl TimerDirectory {
     /// settings changed, or a test wants it asked.
     pub fn age_channels(&self, id: &AdapterId) {
         if let Some(known) = self.write().channels.get_mut(id) {
+            known.stale = true;
             known.asked_at = known
                 .asked_at
                 .checked_sub(CHANNELS_MAX_AGE * 2)
@@ -839,6 +882,8 @@ impl TimerDirectory {
                 moved = false;
             }
         }
+        inner.heard.extend(timer.id.clone());
+        inner.heard.insert(timer.address.clone());
         inner.discovered.insert(key.to_owned(), timer);
         drop(inner);
         if moved {
@@ -873,6 +918,36 @@ impl TimerDirectory {
     /// A timer found earlier has gone from the network.
     pub fn lost(&self, key: &str) {
         self.write().discovered.remove(key);
+    }
+
+    /// Whether a timer in the directory is being heard on the network right now.
+    ///
+    /// - `Some(true)`: it is announcing itself. It is there.
+    /// - `Some(false)`: it was heard earlier and has gone quiet. It is most likely off.
+    /// - `None`: Grid has never heard it on the network since it started, so the network
+    ///   cannot say. Discovery does not work everywhere, and a timer can be added by
+    ///   typing its address.
+    ///
+    /// A timer is matched by the id it gives itself, or by its address.
+    pub fn on_network(&self, id: &AdapterId) -> Option<bool> {
+        let inner = self.read();
+        let timer = inner.timers.get(id)?;
+        let is_it = |found_id: Option<&str>, address: &str| {
+            address == timer.address || (found_id.is_some() && found_id == timer.own_id.as_deref())
+        };
+        if inner
+            .discovered
+            .values()
+            .any(|found| is_it(found.id.as_deref(), &found.address))
+        {
+            return Some(true);
+        }
+        let heard = inner.heard.contains(&timer.address)
+            || timer
+                .own_id
+                .as_ref()
+                .is_some_and(|own| inner.heard.contains(own));
+        heard.then_some(false)
     }
 
     /// The timers found on the network, by name, each marked if a timer at its address is
@@ -931,12 +1006,31 @@ fn config_url(timer: &Timer) -> String {
     format!("http://{}/oft/v1/config", timer.address)
 }
 
+/// Why a request failed, for the log: the error and everything under it. On its own a
+/// `reqwest` error says only "error sending request"; whether the timer was slow or
+/// refused the connection is further down.
+fn why(cause: &reqwest::Error) -> String {
+    let mut said = if cause.is_timeout() {
+        format!("no answer in {} s: {cause}", TIMER_ANSWER.as_secs())
+    } else {
+        cause.to_string()
+    };
+    let mut under = std::error::Error::source(cause);
+    while let Some(next) = under {
+        said.push_str(&format!(": {next}"));
+        under = next.source();
+    }
+    said
+}
+
 /// The sentence for a timer that did not answer. The technical cause goes to the
 /// diagnostics log, not the screen: it names URLs and socket errors a director cannot act on.
 fn unreachable(timer: &Timer, cause: &reqwest::Error) -> TimerError {
     eprintln!(
-        "WARNING: timer {:?} at {} did not answer: {cause}",
-        timer.name, timer.address
+        "WARNING: timer {:?} at {} did not answer: {}",
+        timer.name,
+        timer.address,
+        why(cause)
     );
     TimerError::Unreachable(format!(
         "Could not reach {}. Check that it is switched on and on the network.",
@@ -944,38 +1038,192 @@ fn unreachable(timer: &Timer, cause: &reqwest::Error) -> TimerError {
     ))
 }
 
-/// Read a timer's settings from the timer.
-/// Read what an OFT timer says about its receivers (`GET /oft/v1/info`). A timer's `hello`
-/// carries the same list, but only once per connection, and a receiver can report in, or
-/// come back from a firmware update measuring in another unit, after that.
-pub async fn read_info(timer: &Timer) -> Result<OftInfo, TimerError> {
-    let unreachable = |e: reqwest::Error| unreachable(timer, &e);
-    reqwest::Client::new()
-        .get(format!("http://{}/oft/v1/info", timer.address))
-        .timeout(TIMER_ANSWER)
-        .send()
-        .await
-        .map_err(unreachable)?
-        .error_for_status()
-        .map_err(unreachable)?
-        .json()
-        .await
-        .map_err(unreachable)
+/// Who a read from a timer is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// A person is looking at the answer, or just made a change and is waiting to see it
+    /// land. Worth a second and a third try.
+    Person,
+    /// Grid's own housekeeping. Tried once: the next turn asks again anyway.
+    Background,
 }
 
+/// What a read asks for, for the tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Info,
+    Config,
+}
+
+/// The waits before a person's second and third try. They grow: a timer that did not
+/// answer is most likely busy, and asking again at once only adds to its load (#619: a
+/// timer under load resets a request after about a second).
+const READ_PAUSES: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
+
+/// After this many reads in a row have failed, the timer is taken to be struggling and
+/// nothing is tried twice until one read works again.
+const STRUGGLING_AFTER: u32 = 2;
+
+/// What Grid has asked one timer over HTTP since the tally was last taken, and how its
+/// reads have gone lately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Requests {
+    /// Reads that failed in a row, up to now.
+    strikes: u32,
+    info: u32,
+    config: u32,
+    writes: u32,
+    failed: u32,
+}
+
+static REQUESTS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<AdapterId, Requests>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn requests<R>(id: &AdapterId, change: impl FnOnce(&mut Requests) -> R) -> R {
+    let mut all = REQUESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    change(all.entry(id.clone()).or_default())
+}
+
+/// Whether a timer's last reads all failed. A person's read is then tried once, like any
+/// other: three tries each time would be three times the load on a timer that is down.
+fn struggling(id: &AdapterId) -> bool {
+    requests(id, |r| r.strikes >= STRUGGLING_AFTER)
+}
+
+/// What Grid asked a timer over HTTP since this was last called, as one line for the log.
+/// `None` when it asked nothing. Whoever holds the timer's connection logs it now and
+/// then, so a log shows how hard Grid leans on a timer and how often it got no answer.
+pub fn take_request_tally(timer: &Timer) -> Option<String> {
+    let taken = requests(&timer.id, |r| {
+        let taken = *r;
+        *r = Requests {
+            strikes: r.strikes,
+            ..Requests::default()
+        };
+        taken
+    });
+    let total = taken.info + taken.config + taken.writes;
+    (total > 0).then(|| {
+        format!(
+            "timer {:?} at {}: {total} HTTP requests since the last count (info {}, settings {}, writes {}), {} failed",
+            timer.name, timer.address, taken.info, taken.config, taken.writes, taken.failed
+        )
+    })
+}
+
+/// `GET` a JSON document from a timer. A person's read is tried up to three times, with a
+/// growing wait between; a background read once. Either way a read changes nothing on the
+/// timer, so asking again is safe.
+async fn read_json<T: serde::de::DeserializeOwned>(
+    timer: &Timer,
+    url: &str,
+    asked: Asked,
+    asker: Asker,
+) -> Result<T, TimerError> {
+    let once = || async {
+        requests(&timer.id, |r| match asked {
+            Asked::Info => r.info += 1,
+            Asked::Config => r.config += 1,
+        });
+        let read = async {
+            reqwest::Client::new()
+                .get(url)
+                .timeout(TIMER_ANSWER)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<T>()
+                .await
+        }
+        .await;
+        requests(&timer.id, |r| match &read {
+            Ok(_) => r.strikes = 0,
+            Err(_) => {
+                r.strikes = r.strikes.saturating_add(1);
+                r.failed += 1;
+            }
+        });
+        read
+    };
+    let pauses: &[Duration] = if asker == Asker::Person && !struggling(&timer.id) {
+        &READ_PAUSES
+    } else {
+        &[]
+    };
+    let tries = pauses.len() + 1;
+    let mut tried = 1;
+    loop {
+        match once().await {
+            Ok(read) => {
+                if tried > 1 {
+                    eprintln!(
+                        "timer {:?} at {} answered on try {tried}",
+                        timer.name, timer.address
+                    );
+                }
+                return Ok(read);
+            }
+            Err(cause) if tried >= tries => return Err(unreachable(timer, &cause)),
+            Err(cause) => {
+                eprintln!(
+                    "WARNING: timer {:?} at {} did not answer (try {tried} of {tries}): {}",
+                    timer.name,
+                    timer.address,
+                    why(&cause)
+                );
+                tokio::time::sleep(pauses[tried - 1]).await;
+                tried += 1;
+            }
+        }
+    }
+}
+
+/// Read what an OFT timer says about its receivers (`GET /oft/v1/info`). A timer's `hello`
+/// carries the same list, but only once per connection, and a receiver can report in, or
+/// come back from a firmware update measuring in another unit, after that. Tried once.
+pub async fn read_info(timer: &Timer) -> Result<OftInfo, TimerError> {
+    let url = format!("http://{}/oft/v1/info", timer.address);
+    read_json(timer, &url, Asked::Info, Asker::Background).await
+}
+
+/// Read a timer's settings for Grid's own housekeeping. Tried once.
 async fn read_config(timer: &Timer) -> Result<OftConfig, TimerError> {
-    let unreachable = |e: reqwest::Error| unreachable(timer, &e);
-    reqwest::Client::new()
-        .get(config_url(timer))
-        .timeout(TIMER_ANSWER)
-        .send()
-        .await
-        .map_err(unreachable)?
-        .error_for_status()
-        .map_err(unreachable)?
-        .json()
-        .await
-        .map_err(unreachable)
+    read_json(timer, &config_url(timer), Asked::Config, Asker::Background).await
+}
+
+/// Read a timer's settings for a person who is looking at them, or waiting to see a
+/// change land. When the timer's stream is up, "check that it is switched on" is the
+/// wrong thing to say: the timer is there and did not answer this one request. And when
+/// something else is on its stream too, that is the likely reason, so it is named.
+async fn read_config_shown(
+    directory: &TimerDirectory,
+    timer: &Timer,
+) -> Result<OftConfig, TimerError> {
+    let read = read_json(timer, &config_url(timer), Asked::Config, Asker::Person).await;
+    let status = directory.status(&timer.id);
+    match read {
+        Err(TimerError::Unreachable(_)) if status.connected => {
+            Err(TimerError::Unreachable(busy(timer, status.other_clients)))
+        }
+        other => other,
+    }
+}
+
+/// The sentence for a timer whose stream is up and that did not answer a request.
+fn busy(timer: &Timer, other_clients: Option<u32>) -> String {
+    match other_clients {
+        Some(others) if others > 0 => format!(
+            "{} is connected but too busy to answer. Something else is connected to it too. \
+             If the timer's own page is open in a browser, close it, then try again.",
+            timer.name
+        ),
+        _ => format!(
+            "{} is connected but too busy to answer. Wait a moment, then try again.",
+            timer.name
+        ),
+    }
 }
 
 /// The header a write carries while a claim holds control of the timer (OFT spec §6.6).
@@ -1000,6 +1248,7 @@ async fn send_write(
     body: Option<&OftConfig>,
 ) -> Result<reqwest::Response, TimerError> {
     let send = |key: Option<String>| {
+        requests(&timer.id, |r| r.writes += 1);
         let mut request = reqwest::Client::new()
             .request(method.clone(), url.clone())
             .timeout(TIMER_ANSWER);
@@ -1079,7 +1328,8 @@ async fn write_config(
     if !response.status().is_success() {
         return Err(refusal(timer, response).await);
     }
-    let now = read_config(timer).await?;
+    // The person who made the change is waiting to see it land.
+    let now = read_config_shown(directory, timer).await?;
     if &now != config {
         return Err(TimerError::NotTaken);
     }
@@ -1214,7 +1464,7 @@ pub async fn get_timer_config(
     if timer.kind != TimerKind::Oft {
         return Err(TimerError::NotBuilt.into());
     }
-    let config: TimerConfig = read_config(&timer).await?.into();
+    let config: TimerConfig = read_config_shown(&registry.timers(), &timer).await?.into();
     registry
         .timers()
         .note_channels(&timer_id, &config, Instant::now());
@@ -1224,15 +1474,17 @@ pub async fn get_timer_config(
 /// A timer's seat channels: which frequency each switched-on seat is on.
 ///
 /// The answer comes from what the Director last read from the timer. The timer itself is
-/// asked at most once in [`CHANNELS_MAX_AGE`], whoever is asking and however often, so a
-/// field full of phones costs the timer nothing. A timer that does not answer keeps the
+/// asked only when its settings may have moved (see [`CHANNELS_MAX_AGE`]), whoever is
+/// asking and however often, so a field full of phones costs the timer nothing. A timer that does not answer keeps the
 /// channels it last gave. Only an OFT timer says its channels.
 pub async fn seat_channels(registry: &EventRegistry, timer_id: &AdapterId) -> Vec<SeatChannel> {
     let directory = registry.timers();
     let Some(timer) = directory.get(timer_id) else {
         return Vec::new();
     };
-    if timer.kind == TimerKind::Oft && directory.should_ask_channels(timer_id, Instant::now()) {
+    if timer.kind == TimerKind::Oft
+        && directory.should_ask_channels(timer_id, Instant::now(), registry.race_on())
+    {
         match read_config(&timer).await {
             Ok(config) => directory.note_channels(timer_id, &config.into(), Instant::now()),
             Err(_) => directory.channels_not_read(timer_id, Instant::now()),
@@ -1276,7 +1528,7 @@ pub async fn apply_config(
     // Said before anything is read, so a director is not told about a typing mistake in a
     // change the timer would refuse anyway.
     may_write(&registry.timers(), &timer)?;
-    let config = body.to_oft(&read_config(&timer).await?)?;
+    let config = body.to_oft(&read_config_shown(&registry.timers(), &timer).await?)?;
     let written = write_config(&registry.timers(), &timer, &config).await?;
     // A timer that can keep its settings is asked to, every time: after "Apply" the timer
     // is set, and a power cycle at the field must not quietly put its defaults back.
@@ -1625,6 +1877,40 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_says_whether_a_timer_is_heard_on_the_network() {
+        let directory = TimerDirectory::new(None);
+        let gate = directory
+            .create(&request("Gate", "10.0.0.5:7270"))
+            .unwrap()
+            .id;
+        let found = |address: &str, id: Option<&str>| DiscoveredTimer {
+            name: "oft-gate".into(),
+            id: id.map(str::to_owned),
+            address: address.into(),
+            seats: None,
+            added: false,
+        };
+        // Never heard: the network cannot say. A timer that is not in the directory: nothing.
+        assert_eq!(directory.on_network(&gate), None);
+        assert_eq!(directory.on_network(&AdapterId("nope".into())), None);
+        // Another timer being heard says nothing about this one.
+        directory.found(
+            "other._oft._tcp.local.",
+            found("10.0.0.9:7270", Some("oft-other")),
+        );
+        assert_eq!(directory.on_network(&gate), None);
+        // Heard at its address.
+        directory.found("gate._oft._tcp.local.", found("10.0.0.5:7270", None));
+        assert_eq!(directory.on_network(&gate), Some(true));
+        // Gone quiet: it was heard, and is not now.
+        directory.lost("gate._oft._tcp.local.");
+        assert_eq!(directory.on_network(&gate), Some(false));
+        // Back.
+        directory.found("gate._oft._tcp.local.", found("10.0.0.5:7270", None));
+        assert_eq!(directory.on_network(&gate), Some(true));
+    }
+
+    #[test]
     fn a_timer_is_asked_for_its_channels_once_and_then_not_again_for_a_while() {
         let directory = TimerDirectory::new(None);
         let gate = directory
@@ -1633,22 +1919,67 @@ mod tests {
             .id;
         let start = Instant::now();
         assert!(
-            directory.should_ask_channels(&gate, start),
+            directory.should_ask_channels(&gate, start, false),
             "never asked: ask"
         );
         // While that asker is at it, nobody else goes to the timer.
         for _ in 0..50 {
-            assert!(!directory.should_ask_channels(&gate, start));
+            assert!(!directory.should_ask_channels(&gate, start, false));
         }
         directory.note_channels(&gate, &settings(&[Some(5658)]), start);
-        // Fresh: not asked again, right up to the limit.
-        assert!(!directory.should_ask_channels(&gate, start));
-        let nearly = start + CHANNELS_MAX_AGE - Duration::from_millis(1);
-        assert!(!directory.should_ask_channels(&gate, nearly));
-        // Old: one asker goes, and only one.
-        let later = start + CHANNELS_MAX_AGE;
-        assert!(directory.should_ask_channels(&gate, later));
-        assert!(!directory.should_ask_channels(&gate, later));
+        // Fresh: not asked again, right up to the limit. This timer gives no `config_rev`,
+        // so it cannot say when its settings move and is asked again now and then.
+        assert!(!directory.should_ask_channels(&gate, start, false));
+        let nearly = start + CHANNELS_OLD_AFTER - Duration::from_millis(1);
+        assert!(!directory.should_ask_channels(&gate, nearly, false));
+        // Old: one asker goes, and only one. But never in the middle of a race.
+        let later = start + CHANNELS_OLD_AFTER;
+        assert!(!directory.should_ask_channels(&gate, later, true));
+        assert!(directory.should_ask_channels(&gate, later, false));
+        assert!(!directory.should_ask_channels(&gate, later, false));
+    }
+
+    #[test]
+    fn a_timer_that_says_when_its_settings_move_is_not_asked_on_a_clock() {
+        let directory = TimerDirectory::new(None);
+        let gate = directory
+            .create(&request("Gate", "10.0.0.5:7270"))
+            .unwrap()
+            .id;
+        directory.report(&gate, |status| {
+            status.connected = true;
+            status.config_rev = Some(4);
+        });
+        let start = Instant::now();
+        assert!(
+            directory.should_ask_channels(&gate, start, false),
+            "never asked: ask"
+        );
+        directory.note_channels(&gate, &settings(&[Some(5658)]), start);
+        // An hour of phones asking, race or no race: the timer is left alone.
+        for minutes in 1..=60 {
+            let at = start + Duration::from_secs(60 * minutes);
+            assert!(!directory.should_ask_channels(&gate, at, false));
+            assert!(!directory.should_ask_channels(&gate, at, true));
+        }
+        // Its settings moved (or it connected again): asked once, even in a race, since a
+        // pilot on the wrong channel is worse than one request.
+        let hour = start + Duration::from_secs(3600);
+        directory.age_channels(&gate);
+        assert!(directory.should_ask_channels(&gate, hour, true));
+        assert!(!directory.should_ask_channels(&gate, hour, true));
+        // The read fails. It is tried again after the usual gap, not at once, and it is
+        // still owed.
+        directory.channels_not_read(&gate, hour);
+        assert!(!directory.should_ask_channels(&gate, hour + Duration::from_secs(1), false));
+        assert!(directory.should_ask_channels(&gate, hour + CHANNELS_MAX_AGE, false));
+        directory.note_channels(&gate, &settings(&[Some(5800)]), hour + CHANNELS_MAX_AGE);
+        // Read: left alone again.
+        assert!(!directory.should_ask_channels(&gate, hour + Duration::from_secs(7200), false));
+        // While it is not connected nothing says its settings did not move, so it falls
+        // back to being asked now and then.
+        directory.report(&gate, |status| status.connected = false);
+        assert!(directory.should_ask_channels(&gate, hour + Duration::from_secs(7200), false));
     }
 
     #[test]
@@ -1660,8 +1991,8 @@ mod tests {
             .id;
         let start = Instant::now();
         directory.note_channels(&gate, &settings(&[Some(5658)]), start);
-        let later = start + CHANNELS_MAX_AGE;
-        assert!(directory.should_ask_channels(&gate, later));
+        let later = start + CHANNELS_OLD_AFTER;
+        assert!(directory.should_ask_channels(&gate, later, false));
         directory.channels_not_read(&gate, later);
         assert_eq!(
             directory.known_channels(&gate)[0].freq_mhz,
@@ -1669,19 +2000,19 @@ mod tests {
             "the old answer stands"
         );
         assert!(
-            !directory.should_ask_channels(&gate, later),
+            !directory.should_ask_channels(&gate, later, false),
             "not asked again at once"
         );
-        assert!(directory.should_ask_channels(&gate, later + CHANNELS_MAX_AGE));
+        assert!(directory.should_ask_channels(&gate, later + CHANNELS_MAX_AGE, false));
         // A timer that has never answered: nothing known, and the same patience.
         let dead = directory
             .create(&request("Dead", "10.0.0.6:7270"))
             .unwrap()
             .id;
-        assert!(directory.should_ask_channels(&dead, start));
+        assert!(directory.should_ask_channels(&dead, start, false));
         directory.channels_not_read(&dead, start);
         assert!(directory.known_channels(&dead).is_empty());
-        assert!(!directory.should_ask_channels(&dead, start));
+        assert!(!directory.should_ask_channels(&dead, start, false));
     }
 
     #[test]
@@ -1699,17 +2030,17 @@ mod tests {
         directory.note_channels(&gate, &settings(&[Some(5658)]), now);
         assert!(directory.known_channels(&other).is_empty());
         assert!(
-            directory.should_ask_channels(&other, now),
+            directory.should_ask_channels(&other, now, false),
             "the other timer is its own"
         );
         directory.delete(&gate).unwrap();
         assert!(directory.known_channels(&gate).is_empty());
         // A timer that is not in the directory is never asked and never remembered.
-        assert!(!directory.should_ask_channels(&gate, now));
+        assert!(!directory.should_ask_channels(&gate, now, false));
         directory.note_channels(&gate, &settings(&[Some(5658)]), now);
         assert!(directory.known_channels(&gate).is_empty());
         let unknown = AdapterId("no-such-timer".into());
-        assert!(!directory.should_ask_channels(&unknown, now));
+        assert!(!directory.should_ask_channels(&unknown, now, false));
         assert!(directory.known_channels(&unknown).is_empty());
         directory.channels_not_read(&unknown, now);
         directory.age_channels(&unknown);
@@ -1724,9 +2055,9 @@ mod tests {
             .id;
         let now = Instant::now();
         directory.note_channels(&gate, &settings(&[Some(5658)]), now);
-        assert!(!directory.should_ask_channels(&gate, now));
+        assert!(!directory.should_ask_channels(&gate, now, false));
         directory.age_channels(&gate);
-        assert!(directory.should_ask_channels(&gate, now));
+        assert!(directory.should_ask_channels(&gate, now, false));
     }
 
     #[test]
@@ -2390,6 +2721,135 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// A fake OFT timer whose first `failures` answers to a settings read are errors. Gives
+    /// its `host:port` and how often it was asked.
+    async fn fake_flaky_timer(failures: u32) -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        use std::sync::atomic::Ordering;
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let read = {
+            let asked = asked.clone();
+            move || {
+                let asked = asked.clone();
+                async move {
+                    if asked.fetch_add(1, Ordering::SeqCst) < failures {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "seats": [{"seat": 0, "freq_mhz": 5800, "enabled": true}],
+                            "threshold": {"mode": "auto", "snr_enter": 150, "hysteresis": 50},
+                            "min_lap_ms": 2000,
+                        })),
+                    )
+                }
+            }
+        };
+        let app = axum::Router::new().route("/oft/v1/config", axum::routing::get(read));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr.to_string(), asked)
+    }
+
+    #[tokio::test]
+    async fn a_person_s_read_is_tried_again_with_a_growing_wait_and_a_struggling_timer_once() {
+        use std::sync::atomic::Ordering;
+        // Two lost answers, then a good one: the director sees the settings, not an error.
+        let registry = EventRegistry::new(None).unwrap();
+        let (address, asked) = fake_flaky_timer(2).await;
+        let timer = registry
+            .timers()
+            .create(&request("Gate", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        let started = Instant::now();
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        // It backed off between the tries: half a second, then a second and a half.
+        assert!(started.elapsed() >= READ_PAUSES[0] + READ_PAUSES[1]);
+
+        // A timer that never answers is asked three times, then given up on.
+        let (address, asked) = fake_flaky_timer(u32::MAX).await;
+        let timer = registry
+            .timers()
+            .create(&request("Spare", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        // Its stream is not up, so it may well be off.
+        assert_eq!(
+            body["message"],
+            "Could not reach Spare. Check that it is switched on and on the network."
+        );
+
+        // It is struggling now. The next person's read is one request, not three more.
+        registry
+            .timers()
+            .report(&timer.id, |status| status.connected = true);
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        // With its stream up it is plainly on: the words say busy.
+        assert_eq!(
+            body["message"],
+            "Spare is connected but too busy to answer. Wait a moment, then try again."
+        );
+        // And when something else is on its stream, that is named as the likely cause.
+        registry
+            .timers()
+            .report(&timer.id, |status| status.other_clients = Some(1));
+        let (_, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            body["message"],
+            "Spare is connected but too busy to answer. Something else is connected to it too. If the timer's own page is open in a browser, close it, then try again."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_works_ends_the_struggle_and_background_reads_are_tried_once() {
+        use std::sync::atomic::Ordering;
+        let registry = EventRegistry::new(None).unwrap();
+        // Three failures (one person's read, all three tries), then it answers.
+        let (address, asked) = fake_flaky_timer(3).await;
+        let timer = registry
+            .timers()
+            .create(&request("Gate", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        assert_eq!(
+            call(&registry, "GET", &uri, None).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert!(struggling(&timer.id));
+        // The next read works on its one try, and the timer is no longer struggling.
+        assert_eq!(call(&registry, "GET", &uri, None).await.0, StatusCode::OK);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert!(!struggling(&timer.id));
+
+        // A background read (the channels phones ask for) goes to the timer once, even
+        // when the timer is well.
+        let (address, asked) = fake_flaky_timer(1).await;
+        let timer = registry
+            .timers()
+            .create(&request("Spare", &address))
+            .unwrap();
+        assert!(seat_channels(&registry, &timer.id).await.is_empty());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // The tally says what was asked, once, and then starts again.
+        let tally = take_request_tally(&timer).unwrap();
+        assert!(tally.contains("1 HTTP requests"), "{tally}");
+        assert!(tally.contains("settings 1"), "{tally}");
+        assert!(tally.ends_with("1 failed"), "{tally}");
+        assert_eq!(take_request_tally(&timer), None);
     }
 
     async fn with_timer(kind: Fake) -> (EventRegistry, String) {

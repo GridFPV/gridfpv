@@ -67,6 +67,12 @@ control?: TimerControl,
  */
 control_name?: string, 
 /**
+ * How many other clients are on the timer's stream, besides Grid. A second client can
+ * make a timer too busy to answer, and is most often the timer's own page left open
+ * in a browser. Absent while there are none, and on a timer that does not say.
+ */
+other_clients?: number, 
+/**
  * A number the timer changes whenever its settings change, whoever changed them. A
  * console that shows the settings reads them again when it moves. It starts again
  * when the timer does. Absent on a timer that does not give one.

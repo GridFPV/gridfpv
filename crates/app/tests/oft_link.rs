@@ -51,6 +51,11 @@ struct Fake {
     /// The `problems` in its `status` (spec v0.12). `None`: left out, as an older timer
     /// does. Set, the fake sends `status`.
     problems: Arc<Mutex<Option<Vec<String>>>>,
+    /// The `clients` in its `status`: how many are on its stream. `None`: left out, as an
+    /// older timer does. Set, the fake sends `status`.
+    clients: Arc<Mutex<Option<u32>>>,
+    /// How many times `/info` has been read.
+    info_reads: Arc<Mutex<u32>>,
 }
 
 /// One standing claim on the fake.
@@ -243,6 +248,7 @@ async fn write_config(
 }
 
 async fn info(State(fake): State<Fake>) -> axum::Json<serde_json::Value> {
+    *fake.info_reads.lock().unwrap() += 1;
     let mut info = serde_json::json!({
         "id": "oft-fake", "boot_id": "b001", "proto": 1, "calibrated": false,
         "nodes": fake.nodes.lock().unwrap().clone(),
@@ -349,7 +355,12 @@ async fn serve_stream(
                 }
                 let status_node = fake.status_node.lock().unwrap().clone();
                 let problems = fake.problems.lock().unwrap().clone();
-                if status_node.is_some() || control_said.is_some() || problems.is_some() {
+                let clients = *fake.clients.lock().unwrap();
+                if status_node.is_some()
+                    || control_said.is_some()
+                    || problems.is_some()
+                    || clients.is_some()
+                {
                     let mut status = serde_json::json!({
                         "type": "status", "uptime_s": 1,
                         "seats": [{"seat": 0, "rate_hz": 500, "rssi": 410,
@@ -360,6 +371,9 @@ async fn serve_stream(
                     }
                     if let Some(problems) = problems {
                         status["problems"] = problems.into();
+                    }
+                    if let Some(clients) = clients {
+                        status["clients"] = clients.into();
                     }
                     if control_said.is_some() {
                         let control = fake.control.lock().unwrap();
@@ -495,6 +509,8 @@ async fn fake_timer_up_for(up_for: Duration) -> (Fake, SocketAddr) {
         connections: Arc::default(),
         manage_url: Arc::default(),
         problems: Arc::default(),
+        clients: Arc::default(),
+        info_reads: Arc::default(),
     };
     let app = Router::new()
         .route("/oft/v1/stream", get(stream))
@@ -936,6 +952,65 @@ async fn what_the_timer_says_is_wrong_is_on_its_status_and_goes_when_it_does() {
         now(&registry).timer_problems.is_empty().then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn another_client_on_the_timers_stream_is_on_its_status_and_goes_when_it_does() {
+    // The timer's own page, open in a browser, is a second client on its stream. On a
+    // small timer that can be enough to stop it answering Grid (#619).
+    let (fake, registry, _) = linked_timer(|fake| *fake.clients.lock().unwrap() = Some(1)).await;
+    let _links = gridfpv_app::oft::spawn(registry.clone());
+    eventually("the timer to connect", || {
+        now(&registry).connected.then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // One client is Grid itself.
+    assert_eq!(now(&registry).other_clients, None);
+
+    *fake.clients.lock().unwrap() = Some(3);
+    eventually("the other clients to show", || {
+        (now(&registry).other_clients == Some(2)).then_some(())
+    })
+    .await;
+    *fake.clients.lock().unwrap() = Some(2);
+    eventually("one of them to leave", || {
+        (now(&registry).other_clients == Some(1)).then_some(())
+    })
+    .await;
+
+    // The link drops. The count was the old connection's, so it is not kept.
+    *fake.clients.lock().unwrap() = None;
+    *fake.hang_up.lock().unwrap() = true;
+    eventually("the link to drop and come back", || {
+        (fake.subscriptions.lock().unwrap().len() >= 2 && now(&registry).connected).then_some(())
+    })
+    .await;
+    assert_eq!(now(&registry).other_clients, None);
+}
+
+#[tokio::test]
+async fn a_receiver_the_timers_list_never_names_does_not_have_the_list_read_over_and_over() {
+    // The timer's `status` names a receiver that `/info` does not list, and never will.
+    // Grid goes back to `/info` for it once, soon. It used to go back a second after
+    // every `status`, for as long as the timer was connected (#619).
+    let (fake, registry, _) = linked_timer(|fake| {
+        *fake.status_node.lock().unwrap() = Some("deadbeef0001".into());
+    })
+    .await;
+    let _links = gridfpv_app::oft::spawn(registry.clone());
+    eventually("the timer to connect", || {
+        now(&registry).connected.then_some(())
+    })
+    .await;
+    // Long enough for four more reads at the old pace.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    let reads = *fake.info_reads.lock().unwrap();
+    assert!(
+        (1..=2).contains(&reads),
+        "one read when it connects and one for the unknown receiver, not {reads}"
+    );
+    assert!(now(&registry).connected);
 }
 
 #[tokio::test]
