@@ -304,6 +304,38 @@ describe('toProtocolError', () => {
     }
   });
 
+  it('picks up a pilot changed on the Setup side while the event stays open', async () => {
+    vi.useFakeTimers();
+    try {
+      const ace = { id: 'p1', callsign: 'Ace', vtx_types: [] };
+      let directory: Pilot[] = [ace];
+      const listPilots = vi.fn(async (): Promise<Pilot[]> => directory);
+      const live = new EventLive(fakeSession({ listPilots }).session, 'evt');
+      live.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(live.names.pilot('p1')).toBe('Ace');
+      const first = live.pilots;
+
+      // Nothing changed: the same list is kept, so no page draws again.
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(listPilots).toHaveBeenCalledTimes(2);
+      expect(live.pilots).toBe(first);
+
+      // The callsign and the phonetic name are changed on the Pilots page.
+      directory = [{ ...ace, callsign: 'Ace2', phonetic: 'ace two' }];
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(live.names.pilot('p1')).toBe('Ace2');
+      expect(live.pilots[0].phonetic).toBe('ace two');
+
+      live.stop();
+      const asked = listPilots.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(listPilots).toHaveBeenCalledTimes(asked);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('with pollTimers off it reads the timers once, for seat names, and never again', async () => {
     vi.useFakeTimers();
     try {

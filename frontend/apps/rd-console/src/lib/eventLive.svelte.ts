@@ -81,6 +81,13 @@ export type LiveSession = Pick<
 export const CHANNEL_POLL_MS = 20_000;
 
 /**
+ * How often the pilot and class directories are read again. They have no change feed, and
+ * they are edited on the Setup side while an event is open: a callsign or a phonetic name
+ * changed there has to reach the Run page, on this screen and on every other one (#615).
+ */
+export const DIRECTORY_POLL_MS = 5_000;
+
+/**
  * Turn whatever a failed call threw into the error shape `ErrorBanner` shows. The message
  * is the Director's own sentence and is passed on untouched.
  */
@@ -152,6 +159,7 @@ export class EventLive {
   #unsubscribe: (() => void) | undefined;
   #timerPoll: ReturnType<typeof setInterval> | undefined;
   #channelPoll: ReturnType<typeof setInterval> | undefined;
+  #directoryPoll: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
   #loading = false;
   #loadAgain = false;
@@ -189,6 +197,11 @@ export class EventLive {
     this.#channelPoll = this.#session.listChannels
       ? setInterval(() => void this.reloadChannels(), CHANNEL_POLL_MS)
       : undefined;
+    clearInterval(this.#directoryPoll);
+    this.#directoryPoll = setInterval(() => {
+      void this.reloadPilots();
+      void this.reloadClasses();
+    }, DIRECTORY_POLL_MS);
     clearInterval(this.#timerPoll);
     // Video has no change feed either, so it is asked for on the same beat as the timers.
     if (this.#pollTimers) void this.reloadVideo();
@@ -218,6 +231,8 @@ export class EventLive {
     this.#timerPoll = undefined;
     clearInterval(this.#channelPoll);
     this.#channelPoll = undefined;
+    clearInterval(this.#directoryPoll);
+    this.#directoryPoll = undefined;
   }
 
   /**
@@ -290,11 +305,15 @@ export class EventLive {
     return this.#clock() * 1000 + this.clockOffsetMicros;
   }
 
-  /** Read the pilot directory again (a pilot may have been added since the page opened). */
+  /**
+   * Read the pilot directory again (a pilot may have been added or changed since the page
+   * opened). The same list is kept when nothing changed, so nothing is drawn again.
+   */
   async reloadPilots(): Promise<void> {
     try {
       const pilots = await this.#session.listPilots();
-      if (!this.#stopped) this.pilots = pilots;
+      if (this.#stopped) return;
+      if (JSON.stringify(pilots) !== JSON.stringify(this.pilots)) this.pilots = pilots;
     } catch {
       // Callsigns fall back to "Unknown pilot"; the snapshot error, if any, says why.
     }
@@ -304,7 +323,8 @@ export class EventLive {
   async reloadClasses(): Promise<void> {
     try {
       const classes = await this.#session.listClasses();
-      if (!this.#stopped) this.classes = classes;
+      if (this.#stopped) return;
+      if (JSON.stringify(classes) !== JSON.stringify(this.classes)) this.classes = classes;
     } catch {
       // Class names fall back to "Unknown class".
     }
