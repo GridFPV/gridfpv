@@ -947,7 +947,11 @@ describe('RunPage: lap callouts', () => {
     const said: string[] = [];
     const cancel = vi.fn();
     vi.stubGlobal('speechSynthesis', {
-      speak: (utterance: { text: string }) => said.push(utterance.text),
+      // Said at once: the engine reports each line over as soon as it is given it.
+      speak: (utterance: { text: string; onend?: () => void }) => {
+        said.push(utterance.text);
+        utterance.onend?.();
+      },
       cancel
     });
     vi.stubGlobal(

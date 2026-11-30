@@ -1411,6 +1411,11 @@ Lap callouts on an open seat (checked 2026-11-29): a seat nobody holds is called
 seat, "Seat 2, lap 3, 31.20". Once a pilot checks in, their laps are called by callsign.
 Nothing is said at the moment a seat changes hands. The channel is not spoken.
 
+Callouts never fall behind (Ryan, 2026-11-30, after a whoop night on a short track). One
+line is said at a time. A seat has at most one lap waiting, its newest. A lap that has
+waited more than 15 seconds is not called. While laps are waiting the line is short, with
+no lap number: "Ana, 6.77".
+
 ### 11.9 Check-in to an open seat (Built 2026-11-18, #399)
 
 This is for practice run as **one long heat**. The heat has open seats (§5.4), the director
