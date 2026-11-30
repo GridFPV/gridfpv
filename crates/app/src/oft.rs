@@ -31,7 +31,7 @@
 //!
 //! The translation itself is pure and lives in `gridfpv_adapters::oft`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -64,7 +64,11 @@ const SILENCE: Duration = Duration::from_secs(8);
 /// How often the timer is asked again what its receivers are. Its `hello` lists them once,
 /// but one can report in later, or come back from a firmware update measuring its levels
 /// in another unit; a level logged under the wrong unit would mislead a marshal.
-const INFO_EVERY: Duration = Duration::from_secs(15);
+const INFO_EVERY: Duration = Duration::from_secs(300);
+/// How soon the list is tried again when its turn came while a race was on. Nothing is
+/// read from a timer in a race that can wait (#619): every request costs a small timer
+/// something while it is streaming.
+const INFO_AFTER_RACE: Duration = Duration::from_secs(30);
 /// How soon it is asked when its status names a receiver the list does not have.
 const INFO_SOON: Duration = Duration::from_secs(1);
 
@@ -112,6 +116,7 @@ pub(crate) async fn hold(registry: EventRegistry, timer: Timer) {
             status.problem = Some(problem);
             // What the timer said was wrong may not be true by the time it is back.
             status.timer_problems.clear();
+            status.other_clients = None;
             // Who has control is not known while the timer cannot say. The key is kept:
             // the timer holds Grid's place for ten seconds, and takes writes with it.
             status.control = None;
@@ -299,6 +304,30 @@ impl Link {
         }
     }
 
+    /// Take in how many clients the timer's stream has. One is Grid. Any more is said in
+    /// the timer's status, and in the log when it changes: a second client on the stream
+    /// can make a timer too busy to answer anything else (#619).
+    fn learn_clients(&mut self, timer: &Timer, clients: Option<u32>) {
+        let others = clients.map(|all| all.saturating_sub(1)).filter(|n| *n > 0);
+        let before = self.registry.timers().status(&self.id).other_clients;
+        if before == others {
+            return;
+        }
+        match others {
+            Some(n) => eprintln!(
+                "WARNING: timer {:?} at {} has {n} other client(s) on its stream besides Grid. If its own page is open in a browser, close it.",
+                timer.name, timer.address
+            ),
+            None => eprintln!(
+                "timer {:?} at {}: Grid is the only client on its stream again",
+                timer.name, timer.address
+            ),
+        }
+        self.registry.timers().report(&self.id, |status| {
+            status.other_clients = others;
+        });
+    }
+
     /// Take in the timer's `config_rev`. When it has moved, the timer's settings changed:
     /// its seat channels are read again by the next asker, and the event's pass window is
     /// checked. Grid's own writes move it too; checking again after those costs one read.
@@ -334,10 +363,25 @@ impl Link {
         let mut next_info = tokio::time::Instant::now();
         // Whether this connection has asked for control.
         let mut claimed = false;
+        // The first read has no race to wait for: nothing is known about the timer yet.
+        let mut info_read = false;
+        // The receivers Grid has already gone back to `/info` for. Each is asked about
+        // soon once. A receiver the timer's list never comes to name must not have the
+        // list read again after every `status`.
+        let mut asked_about: BTreeSet<String> = BTreeSet::new();
         loop {
             tokio::select! {
                 _ = tokio::time::sleep_until(next_info) => {
-                    next_info += INFO_EVERY;
+                    if info_read && self.registry.race_on() {
+                        next_info = tokio::time::Instant::now() + INFO_AFTER_RACE;
+                        continue;
+                    }
+                    info_read = true;
+                    next_info = tokio::time::Instant::now() + INFO_EVERY;
+                    // How hard Grid has leaned on the timer since the last turn.
+                    if let Some(tally) = gridfpv_server::timers::take_request_tally(timer) {
+                        eprintln!("{tally}");
+                    }
                     let (timer, tx) = (timer.clone(), info_tx.clone());
                     tokio::spawn(async move {
                         // A read that fails is tried again at the next turn; the link's
@@ -414,6 +458,10 @@ impl Link {
                             let config_rev = self.config_rev;
                             let seats = seats.iter().map(|s| seat_ref(s.seat)).collect();
                             eprintln!("timer {:?} at {} connected", timer.name, timer.address);
+                            // Its settings may have moved while Grid was not listening,
+                            // and a timer that started again has its defaults back. Its
+                            // channels are not read on a clock any more, so say so here.
+                            self.registry.timers().age_channels(&self.id);
                             self.registry.timers().report(&self.id, |status| {
                                 status.connected = true;
                                 status.problem = None;
@@ -464,8 +512,9 @@ impl Link {
                             );
                             self.claim_refused();
                         }
-                        OftMessage::Status { seats, config_rev, problems } => {
+                        OftMessage::Status { seats, config_rev, problems, clients } => {
                             self.learn_config_rev(*config_rev);
+                            self.learn_clients(timer, *clients);
                             if let Some(problems) = problems {
                                 self.registry.timers().report(&self.id, |status| {
                                     if status.timer_problems != *problems {
@@ -519,9 +568,11 @@ impl Link {
                             .timers()
                             .publish(&self.id, TimerLive::Levels(levels));
                         self.log_levels();
-                        if adapter.has_unlisted_node() {
+                        let unlisted = adapter.unlisted_nodes();
+                        if unlisted.iter().any(|node| !asked_about.contains(node)) {
                             // A receiver the list does not have: ask soon, not at the
-                            // next slow turn.
+                            // next slow turn. Once for each such receiver.
+                            asked_about.extend(unlisted);
                             next_info = next_info.min(tokio::time::Instant::now() + INFO_SOON);
                         }
                     }

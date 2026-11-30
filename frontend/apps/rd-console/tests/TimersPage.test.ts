@@ -461,7 +461,7 @@ describe('TimersPage', () => {
     const row = await screen.findByRole('listitem', { name: 'Gate' });
     const said = within(row).getByTestId('timer-control');
     expect(said).toHaveTextContent(
-      "“RotorHazard pi-timer” has control of Gate. Grid cannot change this timer. Open the timer's page to give control to Grid."
+      "“RotorHazard pi-timer” has control of Gate. Grid cannot change this timer. Open the timer's page to give control to Grid, then close it."
     );
     expect(within(said).getByRole('link', { name: "Open the timer's page" })).toHaveAttribute(
       'href',
@@ -519,6 +519,39 @@ describe('TimersPage', () => {
         name: 'Timer page'
       })
     ).toHaveAttribute('href', 'http://10.0.0.7:7270/');
+  });
+
+  it('says when something else is connected to a timer, and warns on the link to its page', async () => {
+    const shared: TimerView = {
+      timer: { id: 'gate-x1y2', name: 'Gate', kind: 'Oft', address: '10.0.0.5:7270' },
+      status: {
+        connected: true,
+        seats: ['0'],
+        other_clients: 1,
+        manage_url: 'http://10.0.0.5:7270/'
+      }
+    };
+    const alone: TimerView = {
+      timer: { id: 'split-a1b2', name: 'Split', kind: 'Oft', address: '10.0.0.6:7270' },
+      status: { connected: true, seats: ['0'] }
+    };
+    const { session } = makeTestSession({
+      noEnter: true,
+      listTimersImpl: vi.fn(async () => [shared, alone])
+    });
+    render(TimersPage, { session });
+    const row = await screen.findByRole('listitem', { name: 'Gate' });
+    const said = within(row).getByTestId('timer-reported');
+    expect(said).toHaveTextContent('Something else is connected to Gate.');
+    expect(said).toHaveAttribute('title', expect.stringMatching(/Close it/));
+    // The link to the timer's own page says to close it again.
+    expect(within(row).getByRole('link', { name: 'Timer page' })).toHaveAttribute(
+      'title',
+      expect.stringContaining('Left open, it can make the timer drop Grid.')
+    );
+    expect(row.textContent).not.toContain('other_client');
+    const other = screen.getByRole('listitem', { name: 'Split' });
+    expect(within(other).queryByTestId('timer-reported')).toBeNull();
   });
 
   it('says what a timer reports is wrong with it, in words', async () => {

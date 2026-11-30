@@ -277,6 +277,7 @@ pub fn timer_for_visitors(view: TimerView) -> TimerView {
         // Which programs are on the director's network is not a visitor's business.
         control: _,
         control_name: _,
+        other_clients: _,
         config_rev: _,
         timer_problems: _,
         // Where the timer is on the director's network.
@@ -305,6 +306,7 @@ pub fn timer_for_visitors(view: TimerView) -> TimerView {
             level_unit: None,
             control: None,
             control_name: None,
+            other_clients: None,
             config_rev: None,
             timer_problems: Vec::new(),
             manage_url: None,

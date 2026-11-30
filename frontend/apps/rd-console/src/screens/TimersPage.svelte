@@ -55,6 +55,7 @@
     clockSentence,
     controlTrouble,
     timerProblems,
+    TIMER_PAGE_WARNING,
     notAddedYet,
     seatCount,
     seatCountSentence,
@@ -367,9 +368,12 @@
                     <p class="problem" data-testid="timer-control">
                       {control.trouble} Grid cannot change this timer.
                       {#if control.page}
-                        <a href={control.page} target="_blank" rel="noreferrer"
-                          >Open the timer's page</a
-                        > to give control to Grid.
+                        <a
+                          href={control.page}
+                          target="_blank"
+                          rel="noreferrer"
+                          title={TIMER_PAGE_WARNING}>Open the timer's page</a
+                        > to give control to Grid, then close it.
                       {:else}
                         Give control to Grid on the timer's own page.
                       {/if}
@@ -397,7 +401,7 @@
                         href={status.manage_url}
                         target="_blank"
                         rel="noreferrer"
-                        title="Network, wiring and firmware are set on the timer's own page."
+                        title="Network, wiring and firmware are set on the timer's own page. {TIMER_PAGE_WARNING}"
                         >Timer page</a
                       >
                     {/if}

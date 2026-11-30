@@ -32,7 +32,7 @@
 //! Timer; the Timer says on every stream who that is. [`claim`] is what Grid sends to be
 //! that client, and [`ControlStanding`] is where a `control` message leaves Grid.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use gridfpv_events::{
     AdapterId, Event, GateIndex, Pass, SeatRef, SessionId, SignalChunk, SignalContext, SignalUnit,
@@ -377,6 +377,10 @@ pub enum OftMessage {
         /// on an older Timer, which is not the same as empty.
         #[serde(default)]
         problems: Option<Vec<String>>,
+        /// How many clients are on the Timer's stream right now, this one included. Absent
+        /// on a Timer that does not say.
+        #[serde(default)]
+        clients: Option<u32>,
     },
     /// Who may change the Timer (spec v0.9, §6.6). Sent after `hello` and whenever it
     /// changes. See [`ControlStanding::read`].
@@ -496,9 +500,16 @@ impl OftAdapter {
     /// Whether a `status` names a Node the Timer's last list did not have: a Node that
     /// reported in after the `hello`. The list should be read again (`/info`).
     pub fn has_unlisted_node(&self) -> bool {
+        !self.unlisted_nodes().is_empty()
+    }
+
+    /// The Nodes a `status` names that the Timer's last list did not have.
+    pub fn unlisted_nodes(&self) -> BTreeSet<String> {
         self.seat_nodes
             .values()
-            .any(|node| !self.node_units.contains_key(node))
+            .filter(|node| !self.node_units.contains_key(*node))
+            .cloned()
+            .collect()
     }
 
     /// The subscription to send after `hello`: every crossing after the last one seen, so a
@@ -1452,10 +1463,24 @@ mod tests {
 
         let frame = r#"{"type":"status","seats":[],"clients":2,"config_rev":7,
             "control":{"id":3,"name":"RotorHazard"}}"#;
-        let OftMessage::Status { config_rev, .. } = OftMessage::parse(frame).unwrap() else {
+        let OftMessage::Status {
+            config_rev,
+            clients,
+            ..
+        } = OftMessage::parse(frame).unwrap()
+        else {
             panic!("expected a status");
         };
         assert_eq!(config_rev, Some(7));
+        // The stream's client count, this client included.
+        assert_eq!(clients, Some(2));
+        // An older Timer does not say.
+        let OftMessage::Status { clients, .. } =
+            OftMessage::parse(r#"{"type":"status","seats":[]}"#).unwrap()
+        else {
+            panic!("expected a status");
+        };
+        assert_eq!(clients, None);
     }
 
     /// Where a `control` frame leaves the stream it came on.

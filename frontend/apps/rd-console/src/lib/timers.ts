@@ -117,10 +117,20 @@ export function controlTrouble(
     trouble: who
       ? `“${who}” has control of ${timer.name}.`
       : `Another program has control of ${timer.name}.`,
-    detail: `Grid still shows its settings and takes its laps, but cannot change it. To change it from here, open the timer's own page and give control to ${grid}.`,
+    detail: `Grid still shows its settings and takes its laps, but cannot change it. To change it from here, open the timer's own page, give control to ${grid}, then close the page.`,
     page: status.manage_url
   };
 }
+
+/**
+ * The words for a link to a timer's own page. That page opens a stream of its own, and a
+ * second client on the stream can make a timer too busy to answer Grid (#619).
+ */
+export const TIMER_PAGE_WARNING =
+  "Close the timer's page when you are done. Left open, it can make the timer drop Grid.";
+
+/** The key of the problem Grid adds itself: something else is on the timer's stream. */
+export const OTHER_CLIENT = 'grid:other_client';
 
 /** One thing a timer says is wrong with it, in words. */
 export interface TimerProblem {
@@ -137,15 +147,34 @@ export interface TimerProblem {
  * The timer gives short names. The ones Grid knows get a sentence. One it does not know is
  * shown as the timer wrote it, as the spec asks, so a newer timer's problem is still seen.
  *
+ * One problem is Grid's own and comes first: something else is connected to the timer's
+ * stream. Most often that is the timer's own page left open in a browser, and it can make
+ * a timer too busy to answer Grid.
+ *
  * A timer that is not connected is said to be not connected, which is the bigger problem.
  */
 export function timerProblems(
   name: string,
-  status: Pick<TimerStatus, 'connected' | 'timer_problems'>
+  status: Pick<TimerStatus, 'connected' | 'timer_problems' | 'other_clients'>
 ): TimerProblem[] {
   if (!status.connected) return [];
   const seen = new Set<string>();
-  return (status.timer_problems ?? [])
+  const others: TimerProblem[] =
+    (status.other_clients ?? 0) > 0
+      ? [
+          {
+            code: OTHER_CLIENT,
+            trouble: `Something else is connected to ${name}.`,
+            detail:
+              "Often the timer's own page, open in a browser. Close it: a second connection can make the timer too busy to answer Grid."
+          }
+        ]
+      : [];
+  return others.concat(reported(name, status.timer_problems ?? [], seen));
+}
+
+function reported(name: string, codes: readonly string[], seen: Set<string>): TimerProblem[] {
+  return codes
     .filter((code) => !seen.has(code) && seen.add(code))
     .map((code) => {
       switch (code) {
