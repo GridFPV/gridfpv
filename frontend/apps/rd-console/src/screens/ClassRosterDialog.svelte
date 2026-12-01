@@ -86,6 +86,7 @@
     <Field label="Roster" hint="The pilots who race in this class at this event.">
       <PilotPicker
         pilots={live.pilots}
+        only={live.here}
         bind:chosen
         slotLabel={(index) => `${index + 1}`}
         disabled={busy}

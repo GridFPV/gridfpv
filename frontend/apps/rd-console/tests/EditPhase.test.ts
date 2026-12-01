@@ -270,7 +270,9 @@ describe('EditPhaseDialog', () => {
       { id: 'p-2b', callsign: 'Bee', vtx_types: [] }
     ];
     const openWithPilots = (view: EventView, phase: string) =>
-      open(view, phase, { listPilots: vi.fn(async () => PILOTS) });
+      open({ pilots: PILOTS.map((pilot) => pilot.id), ...view }, phase, {
+        listPilots: vi.fn(async () => PILOTS)
+      });
 
     it('adds a pilot and opens the other seats of a practice heat that was already flown', async () => {
       const FLY = fly([seat(1, { Pilot: 'p-1a' })]);

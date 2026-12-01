@@ -14,7 +14,7 @@
  */
 import type { Locator } from '@playwright/test';
 import { expect, test } from './observability.js';
-import { gotoEvents, gotoPage, heatOnTimer, openPage, pagesNav } from './nav.js';
+import { gotoEvents, gotoPage, heatOnTimer, openPage, pagesNav, tickEventPilots } from './nav.js';
 
 const STAMP = Date.now();
 const EVENT = `Gap Night ${STAMP}`;
@@ -58,6 +58,7 @@ test('RD sets "New lap after a gap" on a format, and a long wait is not a lap', 
     await expect(page.getByRole('heading', { name: EVENT, level: 1 })).toBeVisible({
       timeout: 15_000
     });
+    await tickEventPilots(page, [ACE]);
     const active = (await (await page.request.get('/active-event')).json()) as {
       event: { id: string } | null;
     };

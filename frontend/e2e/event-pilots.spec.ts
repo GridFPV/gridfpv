@@ -6,7 +6,8 @@
  *
  * A person adds two pilots, creates an event, and on its Details page ticks the one who is
  * there. That pilot is listed on the page, and has a code on the Pilot codes page. The one
- * who is not there has none. Then the first is unticked, and the code is gone.
+ * who is not there has none. A class and a heat offer only the pilot who is there. Then the
+ * first is unticked, and the code is gone.
  *
  * Everything is done through the pages. Nothing is mocked.
  *
@@ -71,6 +72,14 @@ test('RD ticks who is at a practice-only event, and they get sign-in codes with 
     await page.getByTestId('no-pilots').getByRole('link', { name: 'Details page' }).click();
     await expect(page.getByRole('heading', { name: EVENT, level: 1 })).toBeVisible();
 
+    // ── With nobody here, a class has nobody to pick, and says where to tick them ────────
+    await page.getByRole('button', { name: '+ Add class' }).click();
+    const addClass = page.getByRole('form', { name: 'Add a class' });
+    await expect(addClass.getByTestId('nobody-here')).toContainText('Nobody is at this event yet.');
+    await expect(addClass.getByRole('button', { name: AWAY, exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(addClass).toBeHidden();
+
     // ── Tick the pilot who is here ───────────────────────────────────────────────────────
     await page.getByRole('button', { name: 'Edit pilots' }).click();
     const form = page.getByRole('form', { name: 'Pilots at this event' });
@@ -91,6 +100,23 @@ test('RD ticks who is at a practice-only event, and they get sign-in codes with 
     };
     expect(state.pilots).toHaveLength(1);
     expect(state.rosters).toEqual([]);
+
+    // ── A class and a heat are filled from who is here, and nobody else ──────────────────
+    await page.getByRole('button', { name: '+ Add class' }).click();
+    await expect(
+      addClass.getByRole('group', { name: 'Pilots to choose from' }).getByRole('button')
+    ).toHaveText([HERE]);
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(addClass).toBeHidden();
+    await openPage(page, 'Phases');
+    await page.getByRole('button', { name: 'Add a practice phase' }).click();
+    const addHeat = page.getByRole('form', { name: 'Add a heat' });
+    await expect(
+      addHeat.getByRole('group', { name: 'Pilots to choose from' }).getByRole('button')
+    ).toHaveText([HERE]);
+    await expect(addHeat.getByRole('button', { name: AWAY, exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(addHeat).toBeHidden();
 
     // ── They have a code. The pilot who is not here has none. ────────────────────────────
     await openPage(page, 'Pilot codes');

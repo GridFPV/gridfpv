@@ -216,8 +216,14 @@ There are three lists, each a part of the one before:
   list each time.
 - **Imports, later** (the server, MultiGP): into Grid's list first, then into the event's
   list when what is being imported is for one event.
-- **Not built yet:** the class roster and heat pickers still offer every pilot Grid has,
-  not just the ones at the event. Picking one puts them in the event, by the rule above.
+- **A class or a heat is filled from the event's pilots only** (Ryan, 2026-11-30; built).
+  The class roster, heat, bracket and round robin pickers offer the pilots at the event
+  and nobody else. A pilot who is not there is ticked on the Details page first. With
+  nobody at the event yet, a picker says so and links to that page.
+- A pilot already in a roster or a heat stays shown in its picker, at the event or not,
+  so an older event still opens and can be changed.
+- This is a rule of the console's pickers. The Director still takes a roster or a heat
+  that names any pilot Grid has.
 
 - **Check-in** to a class roster comes later. When it does, a pilot joins a class roster at
   check-in. (Checking in to an open **seat** during practice is built: §11.9.)

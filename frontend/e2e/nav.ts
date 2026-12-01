@@ -75,3 +75,17 @@ export function heatOnTimer(page: Page): Locator {
 export async function gotoEvents(page: Page): Promise<void> {
   await gotoPage(page, 'Events');
 }
+
+/**
+ * On the event's Details page, tick the pilots who are at the event
+ * (docs/primitives.md §4.1). Only they can be put in a class or a heat.
+ */
+export async function tickEventPilots(page: Page, callsigns: string[]): Promise<void> {
+  await page.getByRole('button', { name: 'Edit pilots' }).click();
+  const form = page.getByRole('form', { name: 'Pilots at this event' });
+  for (const callsign of callsigns) await form.getByLabel(callsign, { exact: true }).check();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(form).toBeHidden({ timeout: 15_000 });
+  const here = page.getByRole('list', { name: 'Pilots at this event' });
+  for (const callsign of callsigns) await expect(here).toContainText(callsign);
+}
