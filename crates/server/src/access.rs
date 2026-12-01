@@ -942,6 +942,10 @@ mod tests {
             "/timers",
             "/timers/gate/live",
             "/timers/discovered",
+            "/timing",
+            "/timing/profiles",
+            "/timing/active",
+            "/events/night-race/timing",
             "/formats",
             "/video/settings",
             "/video/status",
@@ -984,6 +988,9 @@ mod tests {
                 "/health",
                 "/events",
                 "/events/night-race/commands",
+                "/events/night-race/timing",
+                "/timing/profiles",
+                "/timing/active",
                 "/network",
             ] {
                 assert!(!is_public_api(&method, path), "{method} {path}");

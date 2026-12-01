@@ -9,6 +9,10 @@
    * "Timed by" lists every seat source by name (`lib/seats.ts`): each timer, then the Bench.
    * The seats on offer, and so the most pilots the heat can hold, follow the one chosen.
    *
+   * "Open seats" leaves every seat with no pilot named on it open, so pilots can check in to
+   * it while the race runs (docs/primitives.md §5.4, §11.9). It starts on for a format that
+   * ranks nobody, which is practice, and such a heat needs no pilot at all.
+   *
    * The parent mounts this only while it is open, so a closed copy never sits in the page.
    * It sends one `PhaseDefined` fact. If the Director refuses, its sentence is shown here
    * and the dialog stays open with everything the director typed.
@@ -16,6 +20,7 @@
   import { Banner, Button, Dialog, Field, Input, Select } from '@gridfpv/components';
   import type { AdapterId, HeatSeat, PhaseDef, PilotId } from '@gridfpv/types';
   import type { EventLive } from '../lib/eventLive.svelte.js';
+  import { isRanked } from '../lib/formats.js';
   import { holderChoices, newPhaseId } from '../lib/phases.js';
   import { canChoose, chosenSource, sourceOptionLabel } from '../lib/seats.js';
   import { rosterPrefill } from '../lib/rulings.js';
@@ -37,7 +42,7 @@
   let chosen = $state<PilotId[]>([]);
   /** The source the director picked. Until they pick, the default is used. */
   let pickedSource = $state<AdapterId | undefined>(undefined);
-  const source = $derived(chosenSource(live.seatSources, pickedSource));
+  const source = $derived(chosenSource(live.seatSources, pickedSource, live.defaultTimer));
   const seats = $derived(source.seats);
   const holders = $derived(holderChoices(live.view?.phases ?? []));
   /**
@@ -53,6 +58,12 @@
   /** The saved format picked. `''` is "use the phase's" where there is one. */
   let formatId = $state<string | undefined>(undefined);
   const formatValue = $derived(formatId ?? (inherited ? '' : (live.formats[0]?.id ?? '')));
+  /** The format the heat will race under: the saved one picked, or else its phase's. */
+  const format = $derived(live.formats.find((saved) => saved.id === formatValue)?.format);
+  const racedUnder = $derived(format ?? inherited);
+  /** Whether "Open seats" was set by hand. Until it is, it follows the format. */
+  let pickedOpen = $state<boolean | undefined>(undefined);
+  const openSeats = $derived(pickedOpen ?? (racedUnder !== undefined && !isRanked(racedUnder)));
   let busy = $state(false);
   let nameError = $state<string | undefined>(undefined);
   let error = $state<string | undefined>(undefined);
@@ -82,8 +93,8 @@
       nameError = 'Give the heat a name.';
       return;
     }
-    if (chosen.length === 0) {
-      error = 'Choose at least one pilot.';
+    if (chosen.length === 0 && !openSeats) {
+      error = 'Choose at least one pilot, or switch on Open seats.';
       return;
     }
     if (chosen.length > seats.length) {
@@ -94,16 +105,18 @@
       error = 'A heat goes in a phase. Add a phase first, then add the heat to it.';
       return;
     }
-    const format = live.formats.find((saved) => saved.id === formatValue)?.format;
     if (!format && !inherited) {
       error = 'Pick a format. It says how the race ends and how the heat is ranked.';
       return;
     }
-    const lineup: HeatSeat[] = chosen.map((pilot, index) => ({
-      adapter: seats[index].adapter,
-      seat: seats[index].seat,
-      source: { Pilot: pilot }
-    }));
+    // The pilots take the first seats. With open seats, every seat after them is open.
+    const lineup: HeatSeat[] = seats.slice(0, openSeats ? seats.length : chosen.length).map(
+      (seat, index): HeatSeat => ({
+        adapter: seat.adapter,
+        seat: seat.seat,
+        source: index < chosen.length ? { Pilot: chosen[index] } : 'Open'
+      })
+    );
     const def: PhaseDef = {
       id: newPhaseId(label),
       label,
@@ -187,6 +200,7 @@
     >
       <PilotPicker
         pilots={live.pilots}
+        only={live.here}
         bind:chosen
         max={seats.length}
         slotLabel={(index) => seats[index]?.label ?? 'No seat'}
@@ -200,6 +214,18 @@
       noneSummary={inherited ? "The heat follows its phase's format." : undefined}
       disabled={busy}
     />
+    <label
+      class="switch"
+      title="Seats with no pilot stay open. Pilots check in while the race runs."
+    >
+      <input
+        type="checkbox"
+        checked={openSeats}
+        disabled={busy}
+        onchange={(e) => (pickedOpen = (e.currentTarget as HTMLInputElement).checked)}
+      />
+      <span>Open seats</span>
+    </label>
     {#if error}
       <Banner tone="danger">{error}</Banner>
     {/if}
@@ -217,5 +243,11 @@
     display: flex;
     flex-direction: column;
     gap: var(--gf-space-4);
+  }
+  .switch {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--gf-space-2);
+    font-weight: var(--gf-font-weight-semibold);
   }
 </style>

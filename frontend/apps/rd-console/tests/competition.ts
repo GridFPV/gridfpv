@@ -121,6 +121,9 @@ export function raceSeat(
     stints: [],
     laps: [],
     uncounted: [],
+    missed: [],
+    other_timers: [],
+    splits: [],
     ...over
   };
 }
@@ -134,6 +137,7 @@ export function lap(crossing: number, seconds: number, over: Partial<LapView> = 
     micros: seconds * 1_000_000,
     restart: false,
     timer_restarted: false,
+    gap: false,
     ...over
   };
 }

@@ -213,6 +213,11 @@ export interface FormatDraft {
    * has had no crossing for this many seconds. Empty: nobody is dropped.
    */
   idleSeatSeconds: FieldValue;
+  /**
+   * Start a new lap after a gap: a seat quiet for this long starts a lap at its next
+   * crossing. `''` never does.
+   */
+  lapResetSeconds: FieldValue;
   done: DoneKey;
   /** How many races, or how many wins, end the heat. */
   doneCount: FieldValue;
@@ -242,6 +247,7 @@ export function blankDraft(): FormatDraft {
     autoStopSeconds: '',
     limitSeconds: '',
     idleSeatSeconds: '',
+    lapResetSeconds: '',
     done: 'Director',
     doneCount: 1,
     rank: 'consecutive',
@@ -273,6 +279,8 @@ export function draftFromFormat(format: Format): FormatDraft {
   draft.limitSeconds = limit === undefined ? '' : seconds(limit);
   const idle = format.race.drop_idle_seat_micros;
   draft.idleSeatSeconds = idle === undefined ? '' : seconds(idle);
+  const reset = format.race.lap_reset_micros;
+  draft.lapResetSeconds = reset === undefined ? '' : seconds(reset);
   const minLap = format.race.min_lap_micros;
   draft.minLapSeconds = minLap === undefined ? '' : seconds(minLap);
 
@@ -366,6 +374,15 @@ export function formatFromDraft(draft: FormatDraft): FormatResult {
     }
     race.drop_idle_seat_micros = idle;
   }
+  if (!isEmpty(draft.lapResetSeconds)) {
+    const reset = micros(draft.lapResetSeconds);
+    if (reset === undefined || reset === 0) {
+      return problem(
+        'The gap that starts a new lap must be more than 0 seconds. Leave it empty for none.'
+      );
+    }
+    race.lap_reset_micros = reset;
+  }
   if (!isEmpty(draft.minLapSeconds)) {
     const minLap = micros(draft.minLapSeconds);
     if (minLap === undefined) {
@@ -374,6 +391,13 @@ export function formatFromDraft(draft: FormatDraft): FormatResult {
       );
     }
     race.min_lap_micros = minLap;
+  }
+  if (
+    race.lap_reset_micros !== undefined &&
+    race.min_lap_micros !== undefined &&
+    race.lap_reset_micros <= race.min_lap_micros
+  ) {
+    return problem('The gap that starts a new lap must be longer than the minimum lap.');
   }
 
   let completion: Format['completion'] = 'DirectorDecides';

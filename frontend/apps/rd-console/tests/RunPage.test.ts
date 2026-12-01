@@ -947,7 +947,11 @@ describe('RunPage: lap callouts', () => {
     const said: string[] = [];
     const cancel = vi.fn();
     vi.stubGlobal('speechSynthesis', {
-      speak: (utterance: { text: string }) => said.push(utterance.text),
+      // Said at once: the engine reports each line over as soon as it is given it.
+      speak: (utterance: { text: string; onend?: () => void }) => {
+        said.push(utterance.text);
+        utterance.onend?.();
+      },
       cancel
     });
     vi.stubGlobal(
@@ -1108,6 +1112,59 @@ describe('RunPage: what times the heat', () => {
     // The event sets none: a timer with no pass window is missing nothing.
     await open(eventView({ phases: [onGate()] }), {
       listTimers: vi.fn(async () => [timerView(GATE_ID, 'Gate', 4)])
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('warns before Start about each thing the timer says is wrong with it', async () => {
+    await open(eventView({ phases: [onGate()] }), {
+      listTimers: vi.fn(async () => [
+        timerView(GATE_ID, 'Gate', 4, { timer_problems: ['node_missing', 'crashed'] })
+      ])
+    });
+    const warnings = screen.getAllByRole('alert');
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toHaveTextContent('A receiver on Gate is not answering.');
+    expect(warnings[0]).toHaveTextContent('Some seats may not be timed.');
+    expect(warnings[1]).toHaveTextContent('Gate restarted after a failure.');
+    // A warning, not a lock: the director decides.
+    expect(screen.getByRole('button', { name: /^Start/ })).toBeEnabled();
+    expect(document.body.textContent).not.toMatch(/node_missing|crashed\b/);
+    expect(document.body.textContent).not.toContain(GATE_ID);
+  });
+
+  it('says a timer problem beside the pass window warning, not in place of it', async () => {
+    await open(eventView({ phases: [onGate()], lap_rules: { pass_window_micros: 400_000 } }), {
+      listTimers: vi.fn(async () => [
+        timerView(GATE_ID, 'Gate', 4, { timer_problems: ['safe_mode'] })
+      ])
+    });
+    const said = screen.getAllByRole('alert').map((alert) => alert.textContent);
+    expect(said).toHaveLength(2);
+    expect(said[0]).toContain('Gate has no pass window.');
+    expect(said[1]).toContain('Gate started in safe mode.');
+  });
+
+  it('a timer that is not connected says only that, whatever it last reported', async () => {
+    await open(eventView({ phases: [onGate()] }), {
+      listTimers: vi.fn(async () => [
+        timerView(GATE_ID, 'Gate', 4, { connected: false, timer_problems: ['node_missing'] })
+      ])
+    });
+    const warning = screen.getByRole('alert');
+    expect(warning).toHaveTextContent('Gate is not connected.');
+  });
+
+  it('a timer with nothing wrong, and a heat that is finished, carry no timer warning', async () => {
+    await open(eventView({ phases: [onGate()] }), {
+      listTimers: vi.fn(async () => [timerView(GATE_ID, 'Gate', 4, { timer_problems: [] })])
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    cleanup();
+    await open(eventView({ phases: [onGate({ complete: true })] }), {
+      listTimers: vi.fn(async () => [
+        timerView(GATE_ID, 'Gate', 4, { timer_problems: ['node_missing'] })
+      ])
     });
     expect(screen.queryByRole('alert')).toBeNull();
   });

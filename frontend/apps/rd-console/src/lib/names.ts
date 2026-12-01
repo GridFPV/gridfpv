@@ -9,6 +9,7 @@
  * differently.
  */
 import type {
+  EventTiming,
   AdapterId,
   Class,
   ClassId,
@@ -22,7 +23,7 @@ import type {
   TimerView
 } from '@gridfpv/types';
 import { channelLabel, formatMhz, frequencyLabel } from './channels.js';
-import { seatLabel, timerName, isBench } from './seats.js';
+import { EVENT_TIMING_ADAPTER, seatLabel, timerName, isBench } from './seats.js';
 
 /** Shown for a pilot who is no longer in the pilot directory. */
 export const UNKNOWN_PILOT = 'Unknown pilot';
@@ -105,7 +106,12 @@ export function buildNames(
   pilots: readonly Pilot[],
   timers: readonly TimerView[] = [],
   classes: readonly Class[] = [],
-  channels: readonly SeatChannel[] = []
+  channels: readonly SeatChannel[] = [],
+  /**
+   * The event's timing. A seat timed by the event's timing is a seat of this primary, so
+   * its channel is that seat's.
+   */
+  timing?: Pick<EventTiming, 'primary' | 'seats'>
 ): Names {
   const phaseLabels = new Map(phases.map((phase) => [phase.def.id, phase.def.label]));
   const callsigns = new Map(pilots.map((pilot) => [pilot.id, pilot.callsign]));
@@ -157,14 +163,26 @@ export function buildNames(
     // A timer with one seat is that seat: its name says it all.
     return known.status.seats.length > 1 ? `${known.timer.name} ${plain}` : known.timer.name;
   };
+  /**
+   * The channel a seat listens on, in MHz. A seat timed by the event's timing holds a
+   * seat number counted from 0, and is looked up on the event's primary: by its own
+   * handle there when the primary names its seats.
+   */
+  const mhzOf = (adapter: AdapterId, ref: SeatRef): number | undefined => {
+    if (adapter !== EVENT_TIMING_ADAPTER || timing?.primary === undefined) {
+      return frequency.get(`${adapter}\u0000${ref}`);
+    }
+    const named = /^\d+$/.test(ref) ? timing.seats?.[Number(ref)] : undefined;
+    return frequency.get(`${timing.primary}\u0000${named ?? ref}`);
+  };
   const seat = (adapter: AdapterId, ref: SeatRef, position?: number): string => {
-    const mhz = frequency.get(`${adapter}\u0000${ref}`);
+    const mhz = mhzOf(adapter, ref);
     const plain = seatPlain(adapter, ref, position);
     // "R2" when the frequency is a named channel, else the frequency itself.
     return mhz === undefined ? plain : `${plain} · ${channelLabel(mhz) ?? formatMhz(mhz)}`;
   };
   const channel = (adapter: AdapterId, ref: SeatRef): string | undefined => {
-    const mhz = frequency.get(`${adapter}\u0000${ref}`);
+    const mhz = mhzOf(adapter, ref);
     return mhz === undefined ? undefined : frequencyLabel(mhz);
   };
   const timer = (adapter: AdapterId): string => timerName(timers, adapter);

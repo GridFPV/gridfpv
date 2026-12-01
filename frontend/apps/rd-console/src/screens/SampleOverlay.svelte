@@ -43,7 +43,8 @@
         ended_at: at,
         micros: Math.round(seconds * S),
         restart: false,
-        timer_restarted: false
+        timer_restarted: false,
+        gap: false
       };
     });
     return {
@@ -68,6 +69,9 @@
           hole_shot: { crossing: 1, at: startedAt + HOLE_SHOT * S },
           laps,
           uncounted: [],
+          missed: [],
+          other_timers: [],
+          splits: [],
           best_lap_micros: Math.round(Math.min(...LAPS) * S),
           total_micros: at - (startedAt + HOLE_SHOT * S)
         }

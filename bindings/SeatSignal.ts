@@ -10,6 +10,12 @@ import type { SourceTime } from "./SourceTime";
  */
 export type SeatSignal = { adapter: AdapterId, seat: SeatRef, 
 /**
+ * For an **alternate** timer's signal: the lineup seat this one stands for (the
+ * primary's seat with the same number). Its trace is given on the primary's clock,
+ * so it lines up with the seat's crossings. Absent for a lineup seat's own signal.
+ */
+stands_for?: SeatRef, 
+/**
  * The race's start on this timer's clock, where the timer's clock was measured. The
  * trace, the crossings and this are all on that one clock.
  */

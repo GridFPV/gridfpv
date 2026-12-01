@@ -25,11 +25,14 @@
     phaseRaces,
     raceDetail,
     resultChoices,
+    type RaceLap,
     resultTable
   } from '../lib/results.js';
   import { formatHash } from '../lib/route.js';
   import { standingRows } from '../lib/rulings.js';
-  import { finishOrder, raceStateLabel } from '../lib/run.js';
+  import { finishOrder, raceStateLabel, trapBestRows } from '../lib/run.js';
+  import { lapTimingWords, trapStretch } from '../lib/timing.js';
+  import TrapBests from './TrapBests.svelte';
 
   let { live }: { live: EventLive } = $props();
 
@@ -62,6 +65,22 @@
     opened ? consecutiveLaps(view?.phases.find((p) => p.def.id === opened.heat)?.format) : undefined
   );
   const detail = $derived(opened ? raceDetail(opened.view, names, openedRunLength) : []);
+  /** The opened race's speed traps, each a column of the pilots' top speeds. */
+  const openedTraps = $derived(
+    (opened?.view.timing?.traps ?? []).map((trap) => ({
+      name: trap.name,
+      stretch: trapStretch(opened?.view.timing, trap)
+    }))
+  );
+  /**
+   * What a lap's tooltip says: what marks it (best lap, part of the best run), then its
+   * split times and speeds, when the race has any.
+   */
+  function lapTitle(lap: RaceLap): string | undefined {
+    const mark = lap.inBestRun ? 'Part of the best run' : lap.best ? 'Best lap' : '';
+    const timing = lapTimingWords(lap, (micros) => formatMicros(micros));
+    return [mark, timing].filter(Boolean).join(' · ') || undefined;
+  }
   function pickPhase(id: PhaseId): void {
     picked = id;
     openedId = undefined;
@@ -136,6 +155,7 @@
                 Video: <code>{opened.view.video.overlaid_file ?? opened.view.video.file}</code>
               </p>
             {/if}
+            <TrapBests rows={trapBestRows(opened.view, names)} />
             <div class="scroll">
               <table aria-label="Pilots of {opened.name}">
                 <thead>
@@ -148,6 +168,9 @@
                     {/if}
                     <th scope="col" class="num">Best lap</th>
                     <th scope="col" class="num">Total</th>
+                    {#each openedTraps as trap, index (index)}
+                      <th scope="col" class="num" title="Top speed: {trap.stretch}">{trap.name}</th>
+                    {/each}
                     <th scope="col">Every lap</th>
                   </tr>
                 </thead>
@@ -166,6 +189,11 @@
                       {/if}
                       <td class="num">{formatMicros(row.bestLapMicros)}</td>
                       <td class="num">{formatMicros(row.totalMicros)}</td>
+                      {#each openedTraps as _trap, index (index)}
+                        <td class="num" data-top-speed>
+                          {row.topSpeeds.find((cell) => cell.trap === index)?.text ?? '–'}
+                        </td>
+                      {/each}
                       <td>
                         {#if row.lapList.length === 0}
                           <span class="faint">No laps</span>
@@ -175,11 +203,7 @@
                               <li
                                 class:in-run={lap.inBestRun}
                                 class:best={lap.best}
-                                title={lap.inBestRun
-                                  ? 'Part of the best run'
-                                  : lap.best
-                                    ? 'Best lap'
-                                    : undefined}
+                                title={lapTitle(lap)}
                               >
                                 <span class="lap-n">{lap.label}</span>
                                 {formatMicros(lap.micros)}

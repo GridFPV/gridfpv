@@ -9,6 +9,7 @@
    *   ignored. They are set once here and hold for every race of the event, the ones
    *   already flown included. Each saves when its field is left, and what is shown
    *   afterwards is what the Director has.
+   * - **Timing**: which timer does what at this event ({@link EventTimingCard}).
    * - **Classes**: each class at the event with its roster and standings.
    *
    * What is raced is on the Phases page; the saved results are on the Results page.
@@ -21,6 +22,9 @@
   import type { Session } from '../lib/session.svelte.js';
   import ClassRosterDialog from './ClassRosterDialog.svelte';
   import EventClasses from './EventClasses.svelte';
+  import EventPilotsDialog from './EventPilotsDialog.svelte';
+  import { eventPilots } from '../lib/eventPilots.js';
+  import EventTimingCard from './EventTimingCard.svelte';
 
   let {
     session,
@@ -46,10 +50,9 @@
   /** What the event holds, in a few numbers. */
   const counts = $derived.by(() => {
     if (!view) return [];
-    const pilots = new Set(view.rosters.flatMap((roster) => roster.pilots));
     return [
+      { label: 'Pilots', value: eventPilots(view).length },
       { label: 'Classes', value: view.rosters.length },
-      { label: 'Pilots in them', value: pilots.size },
       { label: 'Heats', value: view.phases.filter((phase) => isHeat(phase.def)).length },
       { label: 'Saved races', value: view.races.filter((race) => race.state === 'Saved').length }
     ];
@@ -159,6 +162,9 @@
   }
 
   let addClassOpen = $state(false);
+  let pilotsOpen = $state(false);
+  /** Who is at the event, by callsign. */
+  const here = $derived(eventPilots(view));
 </script>
 
 <Page
@@ -277,6 +283,28 @@
       </p>
     </Card>
 
+    <EventTimingCard {session} {live} />
+
+    <Card title="Pilots" elevation="sm">
+      {#snippet actions()}
+        <Button
+          size="sm"
+          variant="secondary"
+          title="Tick who is here. They get sign-in codes, with or without a class."
+          onclick={() => (pilotsOpen = true)}>Edit pilots</Button
+        >
+      {/snippet}
+      {#if here.length === 0}
+        <p class="muted" data-testid="no-event-pilots">Nobody yet.</p>
+      {:else}
+        <ul class="here" aria-label="Pilots at this event">
+          {#each here as pilot (pilot.id)}
+            <li>{live.names.pilot(pilot.id)}</li>
+          {/each}
+        </ul>
+      {/if}
+    </Card>
+
     <Card title="Classes" elevation="sm">
       {#snippet actions()}
         <Button size="sm" variant="secondary" onclick={() => (addClassOpen = true)}>
@@ -290,6 +318,9 @@
 
 {#if addClassOpen}
   <ClassRosterDialog {live} onclose={() => (addClassOpen = false)} />
+{/if}
+{#if pilotsOpen}
+  <EventPilotsDialog {live} onclose={() => (pilotsOpen = false)} />
 {/if}
 
 <Dialog bind:open={editOpen} title="Edit the event" onclose={() => (editError = undefined)}>
@@ -319,6 +350,21 @@
 </Dialog>
 
 <style>
+  .here {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--gf-space-2);
+  }
+  .here li {
+    padding: var(--gf-space-1) var(--gf-space-2);
+    border: 1px solid var(--gf-border);
+    border-radius: var(--gf-radius-sm);
+    background: var(--gf-surface-sunken);
+    font-weight: var(--gf-font-weight-semibold);
+  }
   .two {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));

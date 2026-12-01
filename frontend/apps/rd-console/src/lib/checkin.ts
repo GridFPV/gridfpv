@@ -8,6 +8,7 @@
  */
 import type { AdapterId, EventView, PilotId, RaceId, RaceView, SeatRef } from '@gridfpv/types';
 import type { Names } from './names.js';
+import { isLap } from './laps.js';
 
 /** One open seat of a race that pilots can take. */
 export interface OpenSeat {
@@ -90,9 +91,7 @@ export function practiceRuns(
     race.seats.forEach((seat, seatIndex) => {
       seat.stints.forEach((stint, stintIndex) => {
         if (stint.pilot !== pilot) return;
-        const laps = stint.laps
-          .filter((lap) => !lap.restart && !lap.timer_restarted)
-          .map((lap) => lap.micros);
+        const laps = stint.laps.filter((lap) => isLap(lap)).map((lap) => lap.micros);
         const best = stint.best_lap_micros ?? undefined;
         const bestLapIndex = best === undefined ? -1 : laps.indexOf(best);
         runs.push({

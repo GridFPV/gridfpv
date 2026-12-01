@@ -25,6 +25,19 @@
 //! all `.ts` files land in `<repo>/bindings/`; `cargo xtask ci` drift-checks them.
 #![forbid(unsafe_code)]
 
+/// Send every `eprintln!` in this crate to the host's log file (#619).
+///
+/// This crate sits below `gridfpv-app`, whose own `eprintln!` shadow does not reach it. On
+/// the Windows desktop build there is no stderr, so a plain `eprintln!` here was lost: a
+/// race night's log held no line about a timer that did not answer. The adapters crate
+/// already carries the host's sink, so this goes through it. With no sink set (tests, the
+/// dev loop) it still lands on stderr.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        ::gridfpv_adapters::diag::emit(&::std::format!($($arg)*))
+    };
+}
+
 pub mod access;
 pub mod app;
 pub mod auth;
@@ -49,6 +62,7 @@ pub mod remote;
 pub mod signup;
 pub mod spectate;
 pub mod timers;
+pub mod timing;
 pub mod video;
 pub mod view;
 

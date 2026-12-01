@@ -10,9 +10,12 @@ import {
   phaseRaces,
   raceDetail,
   resultChoices,
-  resultTable
+  resultTable,
+  type RaceDetailRow,
+  type RaceLap
 } from '../src/lib/results.js';
 import { FIRST_TO_3, eventView, group, heat, race, raceSeat } from './competition.js';
+import { ace, bee, flownLap, lapSplits, timing } from './timingFixtures.js';
 
 const S = 1_000_000;
 const PILOTS = [
@@ -60,7 +63,8 @@ const laps = (...seconds: number[]): LapView[] => {
       ended_at: at + length * S,
       micros: length * S,
       restart: false,
-      timer_restarted: false
+      timer_restarted: false,
+      gap: false
     };
     at += length * S;
     return lap;
@@ -296,7 +300,8 @@ describe('where a best came from, and one race in full', () => {
     ended_at: seconds * S,
     micros: restart ? 0 : seconds * S,
     restart,
-    timer_restarted: false
+    timer_restarted: false,
+    gap: false
   });
   const phases = [
     group('quali', 'Qualifying'),
@@ -399,12 +404,214 @@ describe('where a best came from, and one race in full', () => {
       bestRun: { start: 1, length: 2, totalMicros: 18 * S }
     });
     expect(rows[1].lapList).toEqual([
-      { label: 'HS', micros: 1.5 * S, inBestRun: false, best: false },
-      { label: 'L1', micros: 8 * S, inBestRun: false, best: true },
-      { label: 'L2', micros: 9.5 * S, inBestRun: true, best: false },
-      { label: 'L3', micros: 8.5 * S, inBestRun: true, best: false }
+      { label: 'HS', micros: 1.5 * S, inBestRun: false, best: false, splits: [], speeds: [] },
+      { label: 'L1', micros: 8 * S, inBestRun: false, best: true, splits: [], speeds: [] },
+      { label: 'L2', micros: 9.5 * S, inBestRun: true, best: false, splits: [], speeds: [] },
+      { label: 'L3', micros: 8.5 * S, inBestRun: true, best: false, splits: [], speeds: [] }
     ]);
+    // A race on one timer has no top speed for anybody.
+    expect(rows.map((row) => row.topSpeeds)).toEqual([[], []]);
     // With no run to rank on, no lap is marked as part of one.
     expect(raceDetail(day.races[2], names)[1].lapList.some((lap) => lap.inBestRun)).toBe(false);
+  });
+});
+
+describe('one race in full, with split gates and speed traps', () => {
+  const phases = [heat('t-9', 'Track 9', ['p-1a', 'p-2b'], { format: BEST_2 })];
+  const names = buildNames(phases, PILOTS);
+  const timed = (over: Parameters<typeof race>[3] = {}) =>
+    race('t-9', 1, 'Saved', { timing: timing(), seats: [ace(), bee()], ...over });
+  /** A lap's splits and speeds as short words: what the pages print. */
+  const said = (lap: RaceLap) =>
+    [
+      ...lap.splits.map((cell) => `${cell.name} ${cell.micros / S}`),
+      ...lap.speeds.map((cell) => cell.text)
+    ].join(', ');
+  const lapsOf = (row: RaceDetailRow) => row.lapList.map((lap) => [lap.label, said(lap)]);
+
+  it('gives each counted lap its own splits and speeds, found by the lap’s crossing', () => {
+    const [aceRow, beeRow] = raceDetail(timed(), names);
+    expect(aceRow.lapList.map((lap) => lap.label)).toEqual(['HS', 'L1', 'L2']);
+    expect(aceRow.lapList[1].splits).toEqual([
+      { gate: 1, name: 'Far end', micros: 3 * S, sectorMicros: 3 * S },
+      { gate: 2, name: 'Tree', micros: 7 * S, sectorMicros: 4 * S }
+    ]);
+    expect(aceRow.lapList[1].speeds).toEqual([
+      { trap: 0, name: 'Straight', text: '72.0 km/h', mmPerS: 20_000 },
+      { trap: 2, name: 'Home', text: '36.0 km/h', mmPerS: 10_000 }
+    ]);
+    // Lap 2: the Far end gate missed the pilot, so Tree's sector is from the lap's start.
+    expect(aceRow.lapList[2].splits).toEqual([
+      { gate: 2, name: 'Tree', micros: 6.5 * S, sectorMicros: 6.5 * S }
+    ]);
+    expect(aceRow.lapList[2].speeds.map((cell) => [cell.name, cell.text])).toEqual([
+      ['Home', '54.0 km/h']
+    ]);
+    // Bee's lap has a speed and no split.
+    expect(lapsOf(beeRow)).toEqual([
+      ['HS', ''],
+      ['L1', '79.2 km/h']
+    ]);
+  });
+
+  it('finds a lap’s splits by its crossing, not by its place in the list', () => {
+    // The splits arrive newest first, with the lap in the air in the middle.
+    const seat = ace();
+    const shuffled = ace({ splits: [seat.splits[1], seat.splits[2], seat.splits[0]] });
+    expect(lapsOf(raceDetail(timed({ seats: [shuffled] }), names)[0])).toEqual([
+      ['HS', ''],
+      ['L1', 'Far end 3, Tree 7, 72.0 km/h, 36.0 km/h'],
+      ['L2', 'Tree 6.5, 54.0 km/h']
+    ]);
+  });
+
+  it('gives the hole shot none, and never lists the lap in the air', () => {
+    // Splits recorded against the hole shot's own crossing would still not be shown.
+    const seat = ace();
+    const odd = ace({ splits: [lapSplits(10, 0, [[1, 0.5]], [[0, 5_000]]), ...seat.splits] });
+    const [row] = raceDetail(timed({ seats: [odd] }), names);
+    expect(row.lapList[0]).toMatchObject({ label: 'HS', splits: [], speeds: [] });
+    // The lap in the air's 2.5 s split is on no lap of the list.
+    expect(row.lapList.flatMap((lap) => lap.splits.map((cell) => cell.micros))).not.toContain(
+      2.5 * S
+    );
+    expect(row.lapList).toHaveLength(3);
+  });
+
+  it('leaves a restart and a timer restart out, each lap after them keeping its own splits', () => {
+    const seat = ace({
+      laps: [
+        flownLap(11, 1, 11),
+        flownLap(14, 11, 11, { restart: true }),
+        flownLap(15, 11, 11, { timer_restarted: true }),
+        flownLap(12, 11, 19)
+      ],
+      splits: [
+        ...ace().splits,
+        lapSplits(14, 11, [[1, 1.25]], [[0, 40_000]]),
+        lapSplits(15, 11, [[1, 1.75]], [[1, 41_000]])
+      ]
+    });
+    const [row] = raceDetail(timed({ seats: [seat] }), names);
+    expect(row.laps).toBe(2);
+    expect(lapsOf(row)).toEqual([
+      ['HS', ''],
+      ['L1', 'Far end 3, Tree 7, 72.0 km/h, 36.0 km/h'],
+      ['L2', 'Tree 6.5, 54.0 km/h']
+    ]);
+  });
+
+  it('gives a lap with no split data empty lists, between laps that have some', () => {
+    const seat = ace({
+      laps: [flownLap(11, 1, 11), flownLap(16, 11, 15), flownLap(12, 15, 23)]
+    });
+    const [row] = raceDetail(timed({ seats: [seat] }), names);
+    expect(lapsOf(row)).toEqual([
+      ['HS', ''],
+      ['L1', 'Far end 3, Tree 7, 72.0 km/h, 36.0 km/h'],
+      ['L2', ''],
+      ['L3', 'Tree 6.5, 54.0 km/h']
+    ]);
+    expect(row.lapList[2]).toMatchObject({ splits: [], speeds: [] });
+  });
+
+  it('gives each pilot their top speed through each trap, on a finished lap', () => {
+    const [aceRow, beeRow] = raceDetail(timed(), names);
+    // Ace's 90.0 km/h is on the lap left in the air when the race stopped: it does not count.
+    expect(aceRow.topSpeeds).toEqual([
+      { trap: 0, name: 'Straight', text: '72.0 km/h', mmPerS: 20_000 },
+      { trap: 2, name: 'Home', text: '54.0 km/h', mmPerS: 15_000 }
+    ]);
+    // Bee never flew through Home. Nobody flew through Back.
+    expect(beeRow.topSpeeds).toEqual([
+      { trap: 0, name: 'Straight', text: '79.2 km/h', mmPerS: 22_000 }
+    ]);
+  });
+
+  it('counts the lap in the air only while the race is on', () => {
+    const straight = (state: 'Staging' | 'Running' | 'Stopped' | 'Saved' | 'Discarded') =>
+      raceDetail(timed({ state }), names)[0].topSpeeds[0];
+    expect(straight('Running')).toEqual({
+      trap: 0,
+      name: 'Straight',
+      text: '90.0 km/h',
+      mmPerS: 25_000
+    });
+    expect(straight('Staging').text).toBe('90.0 km/h');
+    for (const over of ['Stopped', 'Saved', 'Discarded'] as const) {
+      expect(straight(over)).toEqual({
+        trap: 0,
+        name: 'Straight',
+        text: '72.0 km/h',
+        mmPerS: 20_000
+      });
+    }
+  });
+
+  it('gives a pilot no top speed through a trap flown only after the last lap of a race that is over', () => {
+    // Bee's only pass through Home is on the way back to land.
+    const landing = bee({
+      splits: [...bee().splits, lapSplits(undefined, 11, [[2, 4]], [[2, 9_000]])]
+    });
+    const texts = (state: 'Running' | 'Saved') =>
+      raceDetail(timed({ state, seats: [ace(), landing] }), names)[1].topSpeeds.map(
+        (cell) => cell.text
+      );
+    expect(texts('Running')).toEqual(['79.2 km/h', '32.4 km/h']);
+    expect(texts('Saved')).toEqual(['79.2 km/h']);
+  });
+
+  it('keeps the finishing order, each pilot’s splits and speeds going with them', () => {
+    const rows = raceDetail(timed({ seats: [ace({ finish: 2 }), bee({ finish: 1 })] }), names);
+    expect(rows.map((row) => [row.place, row.name])).toEqual([
+      [1, 'Bee'],
+      [2, 'Ace']
+    ]);
+    expect(rows.map((row) => row.topSpeeds.map((cell) => cell.text))).toEqual([
+      ['79.2 km/h'],
+      ['72.0 km/h', '54.0 km/h']
+    ]);
+    expect(lapsOf(rows[0])).toEqual([
+      ['HS', ''],
+      ['L1', '79.2 km/h']
+    ]);
+    expect(rows[1].lapList[1].splits.map((cell) => cell.name)).toEqual(['Far end', 'Tree']);
+  });
+
+  it('shows speeds in the race’s own unit, and marks the best lap and run as before', () => {
+    const [row] = raceDetail(timed({ timing: timing('Mph') }), names, 2);
+    expect(row.topSpeeds.map((cell) => cell.text)).toEqual(['44.7 mph', '33.6 mph']);
+    expect(row.lapList[1].speeds.map((cell) => cell.text)).toEqual(['44.7 mph', '22.4 mph']);
+    expect(row.lapList.map((lap) => [lap.label, lap.micros, lap.inBestRun, lap.best])).toEqual([
+      ['HS', 1 * S, false, false],
+      ['L1', 10 * S, true, false],
+      ['L2', 8 * S, true, true]
+    ]);
+    expect(row).toMatchObject({ laps: 2, bestLapMicros: 8 * S, totalMicros: 18 * S });
+  });
+
+  it('does not need the alternates: a visitor’s race, which names none, reads the same', () => {
+    const visitors = timed({
+      timing: timing('Kmh', { alternates: [] }),
+      seats: [ace({ missed: [], other_timers: [] }), bee({ other_timers: [] })]
+    });
+    const strip = (rows: ReturnType<typeof raceDetail>) =>
+      rows.map((row) => ({ name: row.name, topSpeeds: row.topSpeeds, lapList: row.lapList }));
+    expect(strip(raceDetail(visitors, names))).toEqual(strip(raceDetail(timed(), names)));
+  });
+
+  it('a race that names no timing has none anywhere, even if its seats carry splits', () => {
+    const rows = raceDetail(timed({ timing: undefined }), names);
+    expect(rows.map((row) => row.topSpeeds)).toEqual([[], []]);
+    for (const row of rows) {
+      expect(row.lapList.length).toBeGreaterThan(0);
+      for (const lap of row.lapList) expect(lap).toMatchObject({ splits: [], speeds: [] });
+    }
+  });
+
+  it('a race with split gates and no trap has splits, and no speed or top speed', () => {
+    const [row] = raceDetail(timed({ timing: timing('Kmh', { traps: [] }) }), names);
+    expect(row.topSpeeds).toEqual([]);
+    expect(row.lapList[1].splits.map((cell) => cell.name)).toEqual(['Far end', 'Tree']);
   });
 });

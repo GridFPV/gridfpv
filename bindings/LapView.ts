@@ -18,4 +18,9 @@ restart: boolean,
  * The timer restarted between the two crossings, so the time between them is not
  * known. Like a restart it has no lap time and does not count.
  */
-timer_restarted: boolean, };
+timer_restarted: boolean, 
+/**
+ * The seat was quiet for as long as the format's "new lap after a gap" time. Like a
+ * restart it has no lap time and does not count.
+ */
+gap: boolean, };

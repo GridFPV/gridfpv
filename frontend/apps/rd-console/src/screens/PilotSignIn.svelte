@@ -207,7 +207,8 @@
       {/if}
       {#if rows.length === 0}
         <p class="muted" data-testid="no-pilots">
-          No pilot is in this event yet. Add pilots to a class above.
+          No pilot is in this event yet. Tick who is here on the
+          <a href={formatHash({ kind: 'event', section: 'event' })}>Details page</a>.
         </p>
       {:else}
         <table aria-label="Pilot sign-in codes">

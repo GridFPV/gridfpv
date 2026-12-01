@@ -484,7 +484,7 @@
       if (entry.kind === 'start') mark(entry.at, colours.start, [], entry.text, false);
       else if (entry.kind === 'uncounted')
         mark(entry.at, colours.faint, [2, 4], entry.text, strong);
-      else if (entry.kind === 'restart' || entry.kind === 'timerRestart')
+      else if (entry.kind === 'restart' || entry.kind === 'timerRestart' || entry.kind === 'gap')
         mark(entry.at, colours.exit, [6, 4], entry.text, strong);
       else mark(entry.at, colours.lap, [], entry.text, strong);
     }

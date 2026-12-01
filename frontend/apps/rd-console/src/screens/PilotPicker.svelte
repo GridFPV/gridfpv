@@ -1,15 +1,20 @@
 <script lang="ts">
   /**
-   * PilotPicker — choose pilots from the directory, in order.
+   * PilotPicker — choose pilots, in order.
+   *
+   * With `only`, just those pilots are offered: the ones at the event
+   * (docs/primitives.md §4.1). A pilot already chosen stays shown either way.
    *
    * The order matters: it is the seat order for a heat and the seed order for a bracket.
    * Click a pilot to add them to the end of the list. The chosen list shows each pilot
    * beside the place they hold (`slotLabel`), with buttons to move them up or take them out.
    */
   import type { Pilot, PilotId } from '@gridfpv/types';
+  import { formatHash } from '../lib/route.js';
 
   let {
     pilots,
+    only = undefined,
     chosen = $bindable([]),
     max = undefined,
     slotLabel,
@@ -17,6 +22,8 @@
   }: {
     /** The pilot directory. */
     pilots: readonly Pilot[];
+    /** The pilots that may be picked, when it is not all of them. */
+    only?: ReadonlySet<PilotId>;
     /** The chosen pilots, in order. */
     chosen?: PilotId[];
     /** The most pilots that can be chosen, when there is a limit. */
@@ -29,9 +36,11 @@
   const byId = $derived(new Map(pilots.map((pilot) => [pilot.id, pilot])));
   const available = $derived(
     pilots
-      .filter((pilot) => !chosen.includes(pilot.id))
+      .filter((pilot) => !chosen.includes(pilot.id) && (only?.has(pilot.id) ?? true))
       .sort((a, b) => a.callsign.localeCompare(b.callsign))
   );
+  /** Nobody to pick and nobody picked: the event's list is still empty. */
+  const nobodyHere = $derived(only !== undefined && only.size === 0 && chosen.length === 0);
   const full = $derived(max !== undefined && chosen.length >= max);
 
   function add(id: PilotId) {
@@ -54,6 +63,11 @@
 <div class="picker">
   {#if pilots.length === 0}
     <p class="empty">There are no pilots yet. Add pilots on the Pilots page first.</p>
+  {:else if nobodyHere}
+    <p class="empty" data-testid="nobody-here">
+      Nobody is at this event yet. Tick who is here on the
+      <a href={formatHash({ kind: 'event', section: 'event' })}>Details page</a>.
+    </p>
   {:else}
     {#if chosen.length > 0}
       <ol class="chosen" aria-label="Chosen pilots">

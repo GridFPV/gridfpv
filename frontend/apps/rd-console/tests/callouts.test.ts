@@ -2,7 +2,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LapView } from '@gridfpv/types';
 import {
+  CALL_WITHIN_MS,
   Caller,
+  LINE_STUCK_MS,
   browserSpeaker,
   lapCounts,
   newLapLines,
@@ -24,7 +26,8 @@ const laps = (...seconds: number[]): LapView[] => {
       ended_at: at + length * S,
       micros: length * S,
       restart: false,
-      timer_restarted: false
+      timer_restarted: false,
+      gap: false
     };
     at += length * S;
     return lap;
@@ -174,8 +177,115 @@ describe('the callouts switch', () => {
 describe('Caller', () => {
   const speaker = () => {
     const said: string[] = [];
-    return { said, speak: (line: string) => void said.push(line), cancel: vi.fn() };
+    // Says each line at once, so nothing ever waits.
+    return {
+      said,
+      speak: (line: string, done: () => void) => {
+        said.push(line);
+        done();
+      },
+      cancel: vi.fn()
+    };
   };
+  /** A voice that is still saying a line until `finish()` is called, and a clock to move. */
+  const slowVoice = () => {
+    const said: string[] = [];
+    let done: (() => void) | undefined;
+    const clock = { ms: 1_000_000 };
+    return {
+      said,
+      clock,
+      now: () => clock.ms,
+      speak: (line: string, finished: () => void) => {
+        said.push(line);
+        done = finished;
+      },
+      cancel: vi.fn(),
+      finish: () => {
+        const finished = done;
+        done = undefined;
+        finished?.();
+      }
+    };
+  };
+
+  it('says one line at a time, and the short form while laps are waiting', () => {
+    const voice = slowVoice();
+    const caller = new Caller(voice, voice.now);
+    caller.update('q-1#1', [row(0, 'Ana'), row(1, 'Bee'), row(2, 'Cy')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee', 31), row(2, 'Cy', 32)], true);
+    // Two more are behind it, so even the first is said the short way.
+    expect(voice.said).toEqual(['Ana, 30.00']);
+    voice.finish();
+    expect(voice.said).toEqual(['Ana, 30.00', 'Bee, 31.00']);
+    voice.finish();
+    // Nothing waits behind the last one: it is said in full.
+    expect(voice.said).toEqual(['Ana, 30.00', 'Bee, 31.00', 'Cy, lap 1, 32.00']);
+    voice.finish();
+    expect(voice.said).toHaveLength(3);
+  });
+
+  it('keeps one waiting lap for a seat: a newer lap takes its place in line', () => {
+    const voice = slowVoice();
+    const caller = new Caller(voice, voice.now);
+    caller.update('q-1#1', [row(0, 'Ana'), row(1, 'Bee'), row(2, 'Cy')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee'), row(2, 'Cy')], true);
+    // Ana's line is being said. Bee, then Cy, then Bee again all arrive meanwhile.
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee', 6), row(2, 'Cy')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee', 6), row(2, 'Cy', 7)], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee', 6, 5.5), row(2, 'Cy', 7)], true);
+    voice.finish();
+    voice.finish();
+    voice.finish();
+    // Bee is still ahead of Cy, with the newer lap. Bee's first lap is never said.
+    expect(voice.said).toEqual(['Ana, lap 1, 30.00', 'Bee, 5.50', 'Cy, lap 1, 7.00']);
+  });
+
+  it('does not call a lap that has waited longer than the limit', () => {
+    const voice = slowVoice();
+    const caller = new Caller(voice, voice.now);
+    const start = [row(0, 'Ana'), row(1, 'Bee'), row(2, 'Cy'), row(3, 'Dee')];
+    caller.update('q-1#1', start, true);
+    const three = [row(0, 'Ana', 30), row(1, 'Bee', 31), row(2, 'Cy', 32), row(3, 'Dee')];
+    caller.update('q-1#1', three, true);
+    // Each line takes 8 seconds to say. Dee's lap comes in part-way through.
+    voice.clock.ms += 8000;
+    voice.finish();
+    voice.clock.ms += 4000;
+    caller.update('q-1#1', [...three.slice(0, 3), row(3, 'Dee', 33)], true);
+    voice.clock.ms += 4000;
+    expect(CALL_WITHIN_MS).toBeLessThan(16_000);
+    // Bee's line ends 16 seconds after Cy's lap was seen: too old. Dee's is 4 seconds old.
+    voice.finish();
+    expect(voice.said).toEqual(['Ana, 30.00', 'Bee, 31.00', 'Dee, lap 1, 33.00']);
+  });
+
+  it('moves on by itself when a line never reports that it was said', () => {
+    const voice = slowVoice();
+    const caller = new Caller(voice, voice.now);
+    caller.update('q-1#1', [row(0, 'Ana'), row(1, 'Bee')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee')], true);
+    expect(voice.said).toEqual(['Ana, lap 1, 30.00']);
+    // The line never ends. A while later the next lap still gets called.
+    voice.clock.ms += LINE_STUCK_MS + 1;
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee', 31)], true);
+    expect(voice.cancel).toHaveBeenCalledTimes(1);
+    expect(voice.said).toEqual(['Ana, lap 1, 30.00', 'Bee, lap 1, 31.00']);
+  });
+
+  it('drops what was waiting when another race starts or callouts are switched off', () => {
+    const voice = slowVoice();
+    const caller = new Caller(voice, voice.now);
+    caller.update('q-1#1', [row(0, 'Ana'), row(1, 'Bee')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee', 31)], true);
+    caller.update('q-1#2', [row(0, 'Ana'), row(1, 'Bee')], true);
+    voice.finish();
+    expect(voice.said).toEqual(['Ana, 30.00']);
+    caller.update('q-1#2', [row(0, 'Ana', 30), row(1, 'Bee', 31)], true);
+    caller.update('q-1#2', [row(0, 'Ana', 30), row(1, 'Bee', 31)], false);
+    voice.finish();
+    expect(voice.said).toEqual(['Ana, 30.00', 'Ana, 30.00']);
+  });
 
   it('does not recite the laps a race already had when it first sees it', () => {
     const voice = speaker();
@@ -206,6 +316,45 @@ describe('Caller', () => {
     expect(voice.said).toEqual([]);
     caller.update('q-1#1', [row(0, 'Ana', 30, 31, 29.5)], true);
     expect(voice.said).toEqual(['29.50']);
+  });
+
+  it('calls the laps of an open seat nobody holds, by the seat', () => {
+    const voice = speaker();
+    const caller = new Caller(voice);
+    const open = (seat: number, ...seconds: number[]): SeatRow => ({
+      ...row(seat, `Seat ${seat + 1}`, ...seconds),
+      open: true
+    });
+    caller.update('p-1#1', [open(0), open(1)], true);
+    caller.update('p-1#1', [open(0, 30), open(1)], true);
+    caller.update('p-1#1', [open(0, 30), open(1, 28.5)], true);
+    expect(voice.said).toEqual(['Seat 1, lap 1, 30.00', 'Seat 2, lap 1, 28.50']);
+  });
+
+  it('says nothing when an open seat changes hands, then calls the new laps', () => {
+    const voice = speaker();
+    const caller = new Caller(voice);
+    const nobody = (...seconds: number[]): SeatRow => ({
+      ...row(0, 'Seat 1', ...seconds),
+      open: true
+    });
+    const ana = (...seconds: number[]): SeatRow => ({
+      ...row(0, 'Ana', ...seconds),
+      open: true,
+      pilot: 'p-ana'
+    });
+    const other = row(1, 'Bee');
+    caller.update('p-1#1', [nobody(30, 31, 32), other], true);
+    // Ana checks in: the card now shows her stint, which has no lap yet.
+    caller.update('p-1#1', [ana(), other], true);
+    caller.update('p-1#1', [ana(29), other], true);
+    caller.update('p-1#1', [ana(29, 28), other], true);
+    expect(voice.said).toEqual(['Ana, lap 1, 29.00', 'Ana, lap 2, 28.00']);
+    // She is dropped: the card shows every lap of the seat again. None of them is new.
+    caller.update('p-1#1', [nobody(30, 31, 32, 29, 28), other], true);
+    expect(voice.said).toHaveLength(2);
+    caller.update('p-1#1', [nobody(30, 31, 32, 29, 28, 27), other], true);
+    expect(voice.said.at(-1)).toBe('Seat 1, lap 6, 27.00');
   });
 
   it('starts over on another race without reciting it', () => {
@@ -281,9 +430,14 @@ describe('browserSpeaker', () => {
     vi.stubGlobal('SpeechSynthesisUtterance', Utterance);
 
     const voice = browserSpeaker();
-    voice?.speak('Ana, lap 3, 31.20');
+    const done = vi.fn();
+    voice?.speak('Ana, lap 3, 31.20', done);
     expect(engine.speak).toHaveBeenCalledTimes(1);
-    const utterance = engine.speak.mock.calls[0][0] as Utterance;
+    const utterance = engine.speak.mock.calls[0][0] as Utterance & { onend: () => void };
+    // The engine says when the line is over, so the next one can start.
+    expect(done).not.toHaveBeenCalled();
+    utterance.onend();
+    expect(done).toHaveBeenCalledTimes(1);
     expect(utterance.text).toBe('Ana, lap 3, 31.20');
     expect(utterance.rate).toBeGreaterThan(1);
 

@@ -25,7 +25,8 @@ const lap = (crossing: number, micros: number, restart = false) => ({
   ended_at: micros,
   micros,
   restart,
-  timer_restarted: false
+  timer_restarted: false,
+  gap: false
 });
 
 describe('readClock', () => {
@@ -61,6 +62,21 @@ describe('readClock', () => {
 });
 
 describe('seat rows', () => {
+  it("leaves a gap out of a seat's laps, on a named seat and in a checked-in pilot's stint", () => {
+    const quiet = { ...lap(3, 50 * S), gap: true };
+    const running = race('q', 1, 'Running', {
+      seats: [
+        raceSeat(0, 'p1', {
+          hole_shot: { crossing: 1, at: 0 },
+          laps: [lap(2, 9 * S), quiet, lap(4, 8 * S)]
+        })
+      ]
+    });
+    const [row] = raceSeatRows(running, names);
+    expect(row.laps.map((each) => each.micros)).toEqual([9 * S, 8 * S]);
+    expect(row.lastLapMicros).toBe(8 * S);
+  });
+
   it('a race row carries callsign, place, counted laps, last and best', () => {
     const running = race('q', 1, 'Running', {
       seats: [

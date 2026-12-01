@@ -18,13 +18,28 @@
    *
    * A lap picked in the list is highlighted on the trace, and a crossing clicked on the trace
    * is picked in the list.
+   *
+   * A race's laps come from one timer at the start/finish. With `lookOnly`, `seat` is the
+   * seat as another of those timers heard it: its laps and trace are shown muted, with no
+   * ruling to make on them. On the counted timer, a pass another timer heard and this one
+   * did not is listed under the laps, where the marshal can add it as a lap. With
+   * `heardBy`, the trace is that timer's signal for the seat. Split times and speeds are
+   * not marshalled, so they are not shown here.
    */
   import { Badge, Button, Input, formatMicros } from '@gridfpv/components';
-  import type { Command, LogRef, RaceSeatView, RaceView, SeatSignal } from '@gridfpv/types';
+  import type {
+    AdapterId,
+    Command,
+    LogRef,
+    RaceSeatView,
+    RaceView,
+    SeatSignal
+  } from '@gridfpv/types';
   import {
     countedLaps,
     formatOffset,
     lapRows,
+    missedPasses,
     movePreview,
     parseOffset,
     REMOVAL_REASONS,
@@ -43,7 +58,10 @@
     index,
     names,
     signal = undefined,
+    ownSignal = undefined,
     signalState,
+    heardBy = undefined,
+    lookOnly = false,
     editable,
     busy,
     act,
@@ -57,8 +75,17 @@
     names: Names;
     /** The seat's logged signal, once it has been read. */
     signal?: SeatSignal | undefined;
+    /** The seat's own timer's signal, when `signal` is an alternate's. */
+    ownSignal?: SeatSignal | undefined;
     /** Where the read of the race's signal stands. */
     signalState: 'loading' | 'ready' | 'failed';
+    /** The timer whose signal `signal` is. Left out for the seat's own timer. */
+    heardBy?: AdapterId | undefined;
+    /**
+     * `seat` is what a timer the laps are not counted from heard: for looking at only. The
+     * page also passes `editable` false then.
+     */
+    lookOnly?: boolean;
     /** Whether rulings can be made on this race. */
     editable: boolean;
     busy: boolean;
@@ -76,9 +103,14 @@
       : names.pilot(seat.pilot)
   );
   const seatName = $derived(names.seat(seat.adapter, seat.seat, index));
-  const timer = $derived(names.timer(seat.adapter));
+  /** The seat's own timer, and the one whose signal is shown (the same unless `heardBy`). */
+  const ownTimer = $derived(names.timer(seat.adapter));
+  const timer = $derived(names.timer(heardBy ?? seat.adapter));
   const rows = $derived(lapRows(seat));
-  const base = $derived(timeBase(race, seat, signal));
+  const missed = $derived(lookOnly ? [] : missedPasses(seat));
+  // Times are read from the race's start on the seat's own timer, whichever timer's
+  // signal is shown: looking through an alternate must not change a lap's time.
+  const base = $derived(timeBase(race, seat, ownSignal ?? signal));
   const hasTrace = $derived((signal?.chunks.length ?? 0) > 0);
   const marks = $derived(traceMarks(seat, signal?.start_at));
 
@@ -201,10 +233,10 @@
   const rowName = rowWords;
 </script>
 
-<li class="seat" aria-label="{seatName}, {who}">
+<li class="seat" class:look-only={lookOnly} aria-label="{seatName}, {who}">
   <div class="head">
     <span class="who">{who}</span>
-    <span class="where">{seatName} · {timer}</span>
+    <span class="where">{seatName} · {ownTimer}</span>
     {#if seat.finish !== undefined}
       <Badge tone="accent"><span data-stat="place">{ordinal(seat.finish)}</span></Badge>
     {/if}
@@ -245,6 +277,15 @@
     {/if}
   </div>
 
+  {#if lookOnly}
+    <p
+      class="muted"
+      data-testid="look-only"
+      title="These laps do not count. Nothing here can be changed."
+    >
+      {timer} · look only
+    </p>
+  {/if}
   {#if hasTrace && signal && base}
     <RaceTrace
       {signal}
@@ -252,7 +293,9 @@
       base={base.at}
       {selected}
       pending={pickedAt}
-      label="Signal for {who} on {seatName} over the whole race, with the start, each crossing and the enter and exit levels. The lap list below says the same in words."
+      label="Signal for {who} on {seatName}{heardBy
+        ? ` as ${timer} heard it`
+        : ''} over the whole race, with the start, each crossing and the enter and exit levels. The lap list below says the same in words."
       onselect={pick}
       onpick={editable ? pickOnTrace : undefined}
       {cursor}
@@ -324,7 +367,7 @@
       </form>
     {:else}
       <p class="muted">
-        A lap cannot be added by time here: the race's start on {timer} is not known and the seat has
+        A lap cannot be added by time here: the race's start on {ownTimer} is not known and the seat has
         no crossing to count from.
       </p>
     {/if}
@@ -354,7 +397,7 @@
                 onclick={() => pickRow(row.crossing)}
               >
                 {#if row.kind === 'holeshot'}Hole shot{:else if row.kind === 'restart'}Restart{:else if row.kind === 'timerRestart'}Timer
-                  restarted{:else}Lap
+                  restarted{:else if row.kind === 'gap'}Gap{:else}Lap
                   {row.number}{/if}
               </button>
             </th>
@@ -366,6 +409,8 @@
                 <span class="muted">No lap time</span>
               {:else if row.kind === 'timerRestart'}
                 <span class="muted">No lap time: the timer's clock started again</span>
+              {:else if row.kind === 'gap'}
+                <span class="muted">No lap time: starts a new lap after a gap</span>
               {:else}
                 <span class="muted">Starts lap 1</span>
               {/if}
@@ -440,6 +485,36 @@
     </table>
   {/if}
 
+  {#if missed.length > 0}
+    <div class="uncounted missed">
+      <h4 title="Passes another timer heard that this one did not. Not laps unless you add them.">
+        Missed passes
+      </h4>
+      <ul aria-label="Missed passes of {who}">
+        {#each missed as pass (pass.crossing)}
+          {@const at = base ? `${formatOffset(pass.at, base.at)} s` : 'Pass'}
+          <li>
+            <span class="num">{at}</span>
+            <span class="why">heard by {names.timer(pass.timer)}</span>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy || !editable}
+              title="Add this pass as a lap."
+              aria-label="Add the pass of {who}{base ? ` at ${at}` : ''} as a lap"
+              onclick={() =>
+                act({
+                  Record: {
+                    LapInserted: { ...ref, adapter: seat.adapter, seat: seat.seat, at: pass.at }
+                  }
+                })}>Add</Button
+            >
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
+
   {#if seat.uncounted.length > 0}
     <div class="uncounted">
       <h4>Crossings that do not count</h4>
@@ -500,6 +575,14 @@
     display: grid;
     gap: var(--gf-space-3);
     min-width: 0;
+  }
+  .seat.look-only {
+    border-style: dashed;
+    background: var(--gf-surface-sunken);
+  }
+  .seat.look-only .laps,
+  .seat.look-only .uncounted {
+    color: var(--gf-text-muted);
   }
   .head {
     display: flex;

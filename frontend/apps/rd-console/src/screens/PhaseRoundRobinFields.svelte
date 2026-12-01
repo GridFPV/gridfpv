@@ -129,6 +129,7 @@
 >
   <PilotPicker
     pilots={live.pilots}
+    only={live.here}
     bind:chosen
     slotLabel={(index) => `Seed ${index + 1}`}
     disabled={busy}

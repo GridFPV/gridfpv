@@ -13,6 +13,7 @@
  */
 import type { EventView, RaceId, RaceSeatView, RaceView } from '@gridfpv/types';
 import { bestLapRun, consecutiveLaps } from './overlay.js';
+import { isLap } from './laps.js';
 
 /** How long before the start a replay begins when the race has no recording to follow. */
 export const LEAD_MICROS = 5_000_000;
@@ -61,10 +62,10 @@ function seatAt(
     laidOut += lap.micros;
     const endedAt = base === undefined ? laidOut : lap.ended_at - base;
     if (endedAt > sinceStart) return false;
-    if (!lap.restart && !lap.timer_restarted) lastAt = endedAt;
+    if (isLap(lap)) lastAt = endedAt;
     return true;
   });
-  const counted = laps.filter((lap) => !lap.restart && !lap.timer_restarted);
+  const counted = laps.filter((lap) => isLap(lap));
   const holeShot =
     seat.hole_shot !== undefined && (base === undefined || seat.hole_shot.at - base <= sinceStart)
       ? seat.hole_shot
@@ -97,7 +98,7 @@ function placesSoFar(
   const standing = seats
     .map((entry, index) => ({
       index,
-      laps: entry.seat.laps.filter((lap) => !lap.restart && !lap.timer_restarted).length,
+      laps: entry.seat.laps.filter((lap) => isLap(lap)).length,
       lastAt: entry.lastAt ?? last,
       run:
         runLength === undefined

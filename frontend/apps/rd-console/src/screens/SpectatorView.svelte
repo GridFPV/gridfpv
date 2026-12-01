@@ -37,6 +37,8 @@
   import OpenSeats from './OpenSeats.svelte';
   import PilotSignup, { type SignupActions } from './PilotSignup.svelte';
   import RaceLaps from './RaceLaps.svelte';
+  import TrapBests from './TrapBests.svelte';
+  import { trapBestRows } from '../lib/run.js';
 
   let {
     live,
@@ -305,6 +307,11 @@
                   <p class="totals">
                     Best <span class="num">{time(entry.bestLapMicros)}</span> · Total
                     <span class="num">{time(entry.totalMicros)}</span>
+                    {#each entry.topSpeeds as cell (cell.trap)}
+                      {' · '}<span title="Your top speed through {cell.name}"
+                        >{cell.name} <span class="num" data-top-speed>{cell.text}</span></span
+                      >
+                    {/each}
                   </p>
                 {/if}
               </li>
@@ -410,6 +417,7 @@
                 {/each}
               </tbody>
             </table>
+            <div class="fastest"><TrapBests rows={trapBestRows(current.race, names)} /></div>
           {/if}
         {/if}
       </section>
@@ -540,6 +548,11 @@
                     {#if runOf}<th scope="col" class="num">Best {runOf}</th>{/if}
                     <th scope="col" class="num">Best lap</th>
                     <th scope="col" class="num">Total</th>
+                    {#each race.view.timing?.traps ?? [] as trap, index (index)}
+                      <th scope="col" class="num" title="Top speed through {trap.name}"
+                        >{trap.name}</th
+                      >
+                    {/each}
                   </tr>
                 </thead>
                 <tbody>
@@ -557,10 +570,16 @@
                       {#if runOf}<td class="num">{time(row.bestRun?.totalMicros)}</td>{/if}
                       <td class="num">{time(row.bestLapMicros)}</td>
                       <td class="num">{time(row.totalMicros)}</td>
+                      {#each race.view.timing?.traps ?? [] as _trap, index (index)}
+                        <td class="num" data-top-speed>
+                          {row.topSpeeds.find((cell) => cell.trap === index)?.text ?? '–'}
+                        </td>
+                      {/each}
                     </tr>
                   {/each}
                 </tbody>
               </table>
+              <div class="fastest"><TrapBests rows={trapBestRows(race.view, names)} /></div>
             {/each}
           {:else}
             {@render standings(table, 'Results')}
@@ -583,6 +602,9 @@
 {/if}
 
 <style>
+  .fastest {
+    margin-top: var(--gf-space-2);
+  }
   .picks {
     display: grid;
     grid-template-columns: 1fr 1fr;
