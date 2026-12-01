@@ -14,8 +14,8 @@
    *
    * What is raced is on the Phases page; the saved results are on the Results page.
    */
-  import { Banner, Button, Card, Dialog, Field, Input } from '@gridfpv/components';
-  import type { EventMeta, LapRules } from '@gridfpv/types';
+  import { Banner, Button, Card, Dialog, Field, Input, toast } from '@gridfpv/components';
+  import type { EventMeta, LapRules, Pilot } from '@gridfpv/types';
   import Page from '../Page.svelte';
   import type { EventLive } from '../lib/eventLive.svelte.js';
   import { isHeat } from '../lib/phases.js';
@@ -24,6 +24,8 @@
   import EventClasses from './EventClasses.svelte';
   import EventPilotsDialog from './EventPilotsDialog.svelte';
   import { eventPilots } from '../lib/eventPilots.js';
+  import { addedToEvent, serverLinked } from '../lib/serverPilots.js';
+  import PilotsFromServer from './PilotsFromServer.svelte';
   import EventTimingCard from './EventTimingCard.svelte';
 
   let {
@@ -165,6 +167,38 @@
   let pilotsOpen = $state(false);
   /** Who is at the event, by callsign. */
   const here = $derived(eventPilots(view));
+
+  /** Whether this event goes to a club on a server, so pilots can come from it. */
+  let linked = $state(false);
+  let bringing = $state(false);
+  $effect(() => {
+    session
+      .getServerLink()
+      .then((link) => (linked = serverLinked(link)))
+      // Not knowing is the same as no server: the page works as it always has.
+      .catch(() => (linked = false));
+  });
+
+  /**
+   * Pilots came in from the server. They are in Grid's pilot list now (§4.1: Grid's list
+   * first), and they were asked for from this event, so they go on its list too.
+   */
+  async function broughtIn(added: Pilot[]) {
+    bringing = false;
+    await live.reloadPilots();
+    const pilots = [
+      ...here.map((pilot) => pilot.id),
+      ...added.map((pilot) => pilot.id).filter((id) => !here.some((pilot) => pilot.id === id))
+    ];
+    try {
+      if (await live.send({ Record: { EventPilotsSet: { pilots } } })) {
+        toast.success(addedToEvent(added.length));
+      }
+    } catch (err) {
+      // They are in Grid's list either way, and can be ticked by hand.
+      toast.error(`${say(err)} Tick them with Edit pilots.`);
+    }
+  }
 </script>
 
 <Page
@@ -287,6 +321,14 @@
 
     <Card title="Pilots" elevation="sm">
       {#snippet actions()}
+        {#if linked}
+          <Button
+            size="sm"
+            variant="secondary"
+            title="Bring in your club's pilots from the server. They go on this event's list."
+            onclick={() => (bringing = true)}>From the server</Button
+          >
+        {/if}
         <Button
           size="sm"
           variant="secondary"
@@ -321,6 +363,14 @@
 {/if}
 {#if pilotsOpen}
   <EventPilotsDialog {live} onclose={() => (pilotsOpen = false)} />
+{/if}
+{#if bringing}
+  <PilotsFromServer
+    {session}
+    mine={live.pilots}
+    onclose={() => (bringing = false)}
+    onadded={broughtIn}
+  />
 {/if}
 
 <Dialog bind:open={editOpen} title="Edit the event" onclose={() => (editError = undefined)}>

@@ -218,8 +218,15 @@ There are three lists, each a part of the one before:
   untick a pilot a class holds.
 - The list keeps the director's order. It is one fact, `EventPilotsSet`, with the whole
   list each time.
-- **Imports, later** (the server, MultiGP): into Grid's list first, then into the event's
-  list when what is being imported is for one event.
+- **Imports** (the server, MultiGP): into Grid's list first, then into the event's list
+  when what is being imported is for one event.
+  - **From the server (built).** When the event goes to a club on a server, the Pilots
+    card on the Details page has **From the server**. It offers the club's pilots and
+    members that Grid does not have yet (§13.7). The ones picked are added to Grid's list,
+    tied to their accounts, and put on this event's list, in one step.
+  - A club pilot Grid already has is not offered there. They are ticked with **Edit
+    pilots**, like anyone else.
+  - MultiGP is not built.
 - **A class or a heat is filled from the event's pilots only** (Ryan, 2026-11-30; built).
   The class roster, heat, bracket and round robin pickers offer the pilots at the event
   and nobody else. A pilot who is not there is ticked on the Details page first. With
