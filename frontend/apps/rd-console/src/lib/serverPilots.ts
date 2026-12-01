@@ -57,3 +57,8 @@ export function addWords(count: number): string {
   if (count === 0) return 'Add pilots';
   return count === 1 ? 'Add 1 pilot' : `Add ${count} pilots`;
 }
+
+/** What to say once pilots from the server are on an event's list. */
+export function addedToEvent(count: number): string {
+  return count === 1 ? '1 pilot added to this event.' : `${count} pilots added to this event.`;
+}

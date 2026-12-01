@@ -58,11 +58,21 @@ A change counts from the **next race started**. If a timer breaks down in the mi
 an event, change the primary here once. Every heat still to fly uses the new one. Races
 already flown keep the timers they were flown on.
 
+## Pilots
+
+The pilots who are at this event. Only they can be put in a class or a heat.
+
+- **Edit pilots** ticks who is here, from everyone on the Pilots page.
+- A pilot on this list gets a sign-in code, with or without a class.
+- A pilot in a class is on the list already. Take them out of the class to take them off.
+- **From the server** shows when this event is sent to a club on a server. It brings in
+  the club's pilots and members that Grid does not have yet, and puts them on this list.
+
 ## Classes
 
 A class is a name plus the pilots racing in it at this event.
 
-- **Add class** picks a class from the class list and its pilots from the pilot list.
+- **Add class** picks a class from the class list and its pilots from this event's pilots.
 - Each class is one line: its name and how many pilots. **Click it to open it.** Inside is
   its roster. Press a pilot to add them, or the × beside one to take them out, then press
   **Save roster**. Nothing changes until you save.

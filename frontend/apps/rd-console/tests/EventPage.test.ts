@@ -6,7 +6,15 @@
 import { describe, expect, it, vi } from 'vitest';
 import { cleanup, render, screen, within } from '@testing-library/svelte';
 import { fireEvent, waitFor } from '@testing-library/dom';
-import type { Class, Command, EventMeta, EventView, Pilot } from '@gridfpv/types';
+import type {
+  Class,
+  Command,
+  EventMeta,
+  EventView,
+  LinkView,
+  Pilot,
+  PullRequest
+} from '@gridfpv/types';
 import EventPage from '../src/screens/EventPage.svelte';
 import type { LiveSession } from '../src/lib/eventLive.svelte.js';
 import { eventView, group, heat, race } from './competition.js';
@@ -129,6 +137,63 @@ describe('EventPage details', () => {
       phases: [],
       standings: []
     };
+
+    /** The open event goes to a club on a server that has one pilot Grid does not. */
+    const LINK: LinkView = {
+      clubs: [{ id: 'k1', name: '', url: 'https://grid.example.org', trust: 'System' }],
+      open: 'friday',
+      club: 'k1',
+      state: 'Connected',
+      events: []
+    };
+    const fromServer = () => ({
+      getServerLinkImpl: vi.fn(async () => LINK),
+      getServerPeopleImpl: vi.fn(async () => ({
+        members: [],
+        pilots: [
+          { id: 'p-1a', callsign: 'Ace' },
+          { id: 'p-9z', callsign: 'Zed' }
+        ]
+      })),
+      pullFromServerImpl: vi.fn(async (_base: string, request: PullRequest) =>
+        request.pilots.map((id): Pilot => ({ id, callsign: 'Zed', vtx_types: [] }))
+      )
+    });
+
+    it('offers nothing from a server when the event goes to none', async () => {
+      await open(eventView());
+      await screen.findByRole('button', { name: 'Edit pilots' });
+      expect(screen.queryByRole('button', { name: 'From the server' })).toBeNull();
+    });
+
+    it('brings pilots in from the server and puts them on the event list, after who is here', async () => {
+      const seams = fromServer();
+      const { liveSession } = await open(eventView({ pilots: ['p-3c'] }), {}, seams);
+      await fireEvent.click(await screen.findByRole('button', { name: 'From the server' }));
+      const dialog = await screen.findByTestId('pilots-from-server');
+      // Ace is in Grid already, so only Zed is offered.
+      expect(within(dialog).queryByLabelText(/Ace/)).toBeNull();
+      await fireEvent.click(await within(dialog).findByLabelText(/Zed/));
+      await fireEvent.click(screen.getByRole('button', { name: 'Add 1 pilot' }));
+      await waitFor(() =>
+        expect(sent(liveSession)).toEqual([
+          { Record: { EventPilotsSet: { pilots: ['p-3c', 'p-9z'] } } }
+        ])
+      );
+      expect(seams.pullFromServerImpl.mock.calls[0][1]).toEqual({ pilots: ['p-9z'], members: [] });
+      await waitFor(() => expect(screen.queryByTestId('pilots-from-server')).toBeNull());
+    });
+
+    it('sends nothing to the event when the dialog is closed with nobody picked', async () => {
+      const seams = fromServer();
+      const { liveSession } = await open(eventView(), {}, seams);
+      await fireEvent.click(await screen.findByRole('button', { name: 'From the server' }));
+      await screen.findByTestId('pilots-from-server');
+      await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+      await waitFor(() => expect(screen.queryByTestId('pilots-from-server')).toBeNull());
+      expect(seams.pullFromServerImpl).not.toHaveBeenCalled();
+      expect(sent(liveSession)).toEqual([]);
+    });
 
     it('says nobody yet for a new event, and lists who is here by callsign', async () => {
       await open(eventView());
