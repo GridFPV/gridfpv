@@ -754,6 +754,14 @@ impl TimerDirectory {
     ///
     /// `race_on` is whether a race is being flown. See [`CHANNELS_MAX_AGE`] for when a
     /// timer is asked.
+    /// Whether the timer's channels are being read right now, by anyone.
+    pub fn asking_channels(&self, id: &AdapterId) -> bool {
+        self.read()
+            .channels
+            .get(id)
+            .is_some_and(|known| known.asking)
+    }
+
     pub fn should_ask_channels(&self, id: &AdapterId, now: Instant, race_on: bool) -> bool {
         let mut inner = self.write();
         if !inner.timers.contains_key(id) {
@@ -1617,8 +1625,16 @@ pub async fn sync_channels(registry: &EventRegistry) {
         return;
     }
     let primary_seats = directory.status(&primary).seats;
-    let channels: BTreeMap<u32, u32> = seat_channels(registry, &primary)
-        .await
+    let mut known = seat_channels(registry, &primary).await;
+    // Someone else may be reading the primary's channels this moment (it has just
+    // connected, or a page asked). Then nothing is known yet and nobody is asked twice.
+    // Wait for that read rather than give up: nothing would call this again when it lands.
+    let give_up = Instant::now() + TIMER_ANSWER + Duration::from_secs(1);
+    while known.is_empty() && directory.asking_channels(&primary) && Instant::now() < give_up {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        known = seat_channels(registry, &primary).await;
+    }
+    let channels: BTreeMap<u32, u32> = known
         .into_iter()
         .filter_map(|channel| {
             Some((
