@@ -15,6 +15,10 @@
    *
    * A bench seat has no timer behind it, so it also carries a "Crossing" button marked
    * "Bench" that logs a crossing by hand. A seat on a real timer never shows it.
+   *
+   * In a race with split gates or speed traps the card has one more small line: the last
+   * split and speed of the lap being flown, and the speed of the last finished lap. A lap
+   * (or hole shot) that only an alternate timer heard carries an "Alt" tag.
    */
   import { Badge, Button, formatMicros } from '@gridfpv/components';
   import type { LapRun } from '../lib/overlay.js';
@@ -162,6 +166,28 @@
       </div>
     {/if}
   </dl>
+  {#if row.timing}
+    {@const timing = row.timing}
+    <p class="timing" data-stat="timing">
+      {#if timing.split}
+        <span data-timing="split" title="Split, from the start of the lap">
+          <span class="l">{timing.split.name}</span>
+          {formatMicros(timing.split.micros)}
+        </span>
+      {/if}
+      {#if timing.speed}
+        <span data-timing="speed" title={timing.speed.name}>{timing.speed.text}</span>
+      {/if}
+      {#if timing.last.length > 0}
+        <span data-timing="last">
+          <span class="l">Last</span>
+          {#each timing.last as cell (cell.trap)}
+            <span title={cell.name}>{cell.text}</span>
+          {/each}
+        </span>
+      {/if}
+    </p>
+  {/if}
   {#if row.laps.length > 0}
     <ol class="laps" aria-label="Laps for {row.seatName}">
       {#each listed.laps as shown (shown.lap.crossing)}
@@ -278,6 +304,23 @@
   .stat.big dd {
     font-size: var(--gf-font-size-xl);
     font-weight: var(--gf-font-weight-bold);
+  }
+  /* Splits and speeds: one quiet line, never a table. */
+  .timing {
+    margin: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 var(--gf-space-3);
+    font-family: var(--gf-font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--gf-font-size-sm);
+  }
+  .timing .l {
+    font-family: var(--gf-font-family);
+    font-size: var(--gf-font-size-xs);
+    text-transform: uppercase;
+    letter-spacing: var(--gf-tracking-caps);
+    color: var(--gf-text-muted);
   }
   .laps {
     list-style: none;

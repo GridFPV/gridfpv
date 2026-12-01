@@ -41,6 +41,23 @@ The timer has a setting of its own called the **lap cooldown**. It is on the
 [Seats](#/help/seats) page. Keep the cooldown shorter than the minimum lap time. If the
 cooldown is longer, the timer hides passes before Grid ever sees them.
 
+## Timing
+
+The **Timing** card says which timer does what at this event. The event keeps its own
+timing. A new event starts with a copy of the saved profile picked on the Timers page.
+
+- The box at the top picks what times the event: **one timer**, or a **saved profile**.
+  Picking a saved profile makes a copy for this event.
+- With more than one timer, each timer has a **part** box: primary, alternate, or a split
+  gate. Under them are the split gates and speed traps.
+- Changes are saved right away and stay in this event. The saved profile is not changed.
+- **Save to Setup** keeps this event's timing as a saved profile, as a new one or over
+  one you have.
+
+A change counts from the **next race started**. If a timer breaks down in the middle of
+an event, change the primary here once. Every heat still to fly uses the new one. Races
+already flown keep the timers they were flown on.
+
 ## Classes
 
 A class is a name plus the pilots racing in it at this event.

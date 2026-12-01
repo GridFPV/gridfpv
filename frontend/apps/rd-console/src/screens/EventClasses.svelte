@@ -146,6 +146,7 @@
           >
             <PilotPicker
               pilots={live.pilots}
+              only={live.here}
               bind:chosen={() => rosterNow(roster), (next) => change(roster, next)}
               slotLabel={(index) => `${index + 1}`}
               disabled={busy === roster.class}

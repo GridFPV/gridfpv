@@ -866,7 +866,8 @@ fn unknown_event(id: &EventId) -> ProtocolError {
     )
 }
 
-/// Everyone in an event right now: the rosters, the fields and the lineups.
+/// Everyone in an event right now: the event's pilot list, the rosters, the fields and
+/// the lineups.
 fn pilots_in(
     registry: &EventRegistry,
     event: &EventId,

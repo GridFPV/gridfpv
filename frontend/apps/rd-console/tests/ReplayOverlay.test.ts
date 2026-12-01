@@ -23,7 +23,8 @@ const lap = (crossing: number, from: number, to: number): LapView => ({
   ended_at: to * S,
   micros: (to - from) * S,
   restart: false,
-  timer_restarted: false
+  timer_restarted: false,
+  gap: false
 });
 
 /** One pilot: hole shot 1 s in, laps ending 11 s and 20 s in. Filmed from 5 s before the start. */

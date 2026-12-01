@@ -15,6 +15,7 @@ import { raceNumber } from './marshal.js';
 import { currentRace } from './phases.js';
 import { formatHash, type OverlayName, type OverlayTheme } from './route.js';
 import { raceSeatRows } from './run.js';
+import { isLap } from './laps.js';
 
 /** One overlay, as the Overlays card lists it. */
 export interface OverlayInfo {
@@ -251,7 +252,7 @@ export function bestLapRun(laps: readonly LapView[], n: number): LapRun | undefi
   let stretch: number[] = [];
   let counted = 0;
   for (const lap of laps) {
-    if (lap.restart || lap.timer_restarted) {
+    if (!isLap(lap)) {
       stretch = [];
       continue;
     }
@@ -354,7 +355,7 @@ export function overlayLaps(
       : [{ key: 'hs', label: 'HS', micros: holeShotMicros, lap: -1 }];
   let counted = 0;
   for (const lap of laps) {
-    if (lap.timer_restarted) continue;
+    if (lap.timer_restarted || lap.gap) continue;
     if (lap.restart) {
       listed.push({ key: `rs${lap.crossing}`, label: 'RS', micros: lap.micros, lap: -1 });
       continue;

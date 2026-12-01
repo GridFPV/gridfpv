@@ -5,6 +5,7 @@ import type { PhaseId } from "./PhaseId";
 import type { RaceId } from "./RaceId";
 import type { RaceSeatView } from "./RaceSeatView";
 import type { RaceStateView } from "./RaceStateView";
+import type { RaceTimingView } from "./RaceTimingView";
 import type { RaceVideoView } from "./RaceVideoView";
 import type { StartOwner } from "./StartOwner";
 
@@ -36,6 +37,11 @@ needs_marshal: boolean, note?: string, discard_reason?: DiscardReason,
  * Whether a phase that contains the race is locked: its result is official.
  */
 locked: boolean, 
+/**
+ * The other timers that time the race, when there are any
+ * (`docs/primitives.md` §12.1).
+ */
+timing?: RaceTimingView, 
 /**
  * Each seat of the lineup, in lineup order.
  */

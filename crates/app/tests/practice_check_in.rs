@@ -288,6 +288,11 @@ impl Rig {
 /// it, and its race running. Ace, Bee, Cat and Dan are in the event. Eve is in the
 /// director's list only.
 async fn rig() -> Rig {
+    rig_with(json!({"end": "Open", "staging_micros": 0, "first_lap": "HoleShot"})).await
+}
+
+/// [`rig`], with the practice format's race rules given.
+async fn rig_with(race_rules: Value) -> Rig {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -348,7 +353,7 @@ async fn rig() -> Rig {
             "kind": {"Heat": {"lineup": seats}},
             "format": {
                 "name": "Open practice",
-                "race": {"end": "Open", "staging_micros": 0, "first_lap": "HoleShot"},
+                "race": race_rules,
                 "completion": "DirectorDecides"
             }
         }}}}),
@@ -409,6 +414,52 @@ async fn a_pilot_takes_a_seat_from_their_phone_and_the_laps_from_then_on_are_the
     assert_eq!(
         rig.seats(&public.json()).await,
         ["Ace [Ace*:15,12]", "- []", "- []"]
+    );
+}
+
+#[tokio::test]
+async fn a_long_wait_on_a_seat_starts_a_new_lap_and_keeps_the_pilot_on_the_seat() {
+    // "New lap after a gap" is 20 seconds (docs/primitives.md §5.6).
+    let rig = rig_with(json!({
+        "end": "Open",
+        "staging_micros": 0,
+        "first_lap": "HoleShot",
+        "lap_reset_micros": 20_000_000
+    }))
+    .await;
+    let ace = rig.sign_in("Ace").await;
+    assert_eq!(rig.take(&ace, 1).await.status, StatusCode::OK);
+    // Two laps, a battery swap, two more laps.
+    for at in [0, 6, 13, 70, 75, 81] {
+        rig.cross(1, at).await;
+    }
+    let state = rig.state().await;
+    // She still has the seat, and the 57 second wait is not one of her laps.
+    assert_eq!(
+        rig.seats(&state).await,
+        ["Ace [Ace*:6,7,5,6]", "- []", "- []"]
+    );
+    // The seat shows the wait as a gap: no lap, between laps 2 and 3.
+    let kinds: Vec<bool> = state["races"][0]["seats"][0]["laps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lap| lap["gap"] == true)
+        .collect();
+    assert_eq!(kinds, [false, false, true, false, false]);
+    assert_eq!(state["races"][0]["seats"][0]["best_lap_micros"], 5_000_000);
+
+    // Without the setting the same crossings hold one 57 second lap.
+    let plain =
+        rig_with(json!({"end": "Open", "staging_micros": 0, "first_lap": "HoleShot"})).await;
+    let ace = plain.sign_in("Ace").await;
+    assert_eq!(plain.take(&ace, 1).await.status, StatusCode::OK);
+    for at in [0, 6, 13, 70, 75, 81] {
+        plain.cross(1, at).await;
+    }
+    assert_eq!(
+        plain.seats(&plain.state().await).await,
+        ["Ace [Ace*:6,7,57,5,6]", "- []", "- []"]
     );
 }
 

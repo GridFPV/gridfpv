@@ -24,10 +24,24 @@ pub fn builder() -> reqwest::ClientBuilder {
 }
 
 /// An HTTP client with the usual settings.
+///
+/// It is built once and handed out again after that. Building one sets TLS up from
+/// scratch, which takes real time (about 18 ms in a debug build), all of it on the thread
+/// that asked. Grid asks a timer for something many times a minute, so a client built for
+/// every request held the timer's own stream up each time.
+///
+/// It keeps no connection open after a request: each request makes its own, as it did
+/// when every request had its own client. So nothing about what a timer sees has changed.
 pub fn client() -> reqwest::Client {
-    builder()
-        .build()
-        .expect("an HTTP client with no special settings can always be built")
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            builder()
+                .pool_max_idle_per_host(0)
+                .build()
+                .expect("an HTTP client with no special settings can always be built")
+        })
+        .clone()
 }
 
 #[cfg(test)]

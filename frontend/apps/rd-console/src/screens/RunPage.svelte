@@ -56,7 +56,7 @@
   } from '../lib/phases.js';
   import { formatHash } from '../lib/route.js';
   import { isBench } from '../lib/seats.js';
-  import { passWindowTrouble } from '../lib/timers.js';
+  import { passWindowTrouble, timerProblems } from '../lib/timers.js';
   import {
     DISCARD_ARM_MS,
     RUN_KEYS,
@@ -66,8 +66,10 @@
   } from '../lib/shortcuts.js';
   import {
     finishOrder,
+    lapTimerNotice,
     lineupSeatRows,
     raceSeatRows,
+    trapBestRows,
     raceStateLabel,
     readClock,
     type SeatRow
@@ -78,6 +80,7 @@
   import { takesCheckIns } from '../lib/checkin.js';
   import RunSeatCard from './RunSeatCard.svelte';
   import RunAllLaps from './RunAllLaps.svelte';
+  import TrapBests from './TrapBests.svelte';
 
   let {
     live,
@@ -192,6 +195,8 @@
       ? races.filter((r) => r.state === 'Saved').at(-1)
       : undefined
   );
+  /** Set when the race on the timer is not counted from its primary. */
+  const lapTimer = $derived(lapTimerNotice(race, names));
   const rows: SeatRow[] = $derived(
     race
       ? raceSeatRows(race, names)
@@ -201,6 +206,11 @@
           ? lineupSeatRows(phase, names)
           : []
   );
+  /** The fastest pass through each speed trap of the race the cards show. None on one timer. */
+  const trapBests = $derived.by(() => {
+    const shown = race ?? flown;
+    return shown ? trapBestRows(shown, names) : [];
+  });
   /**
    * What times this heat, by name, and what is wrong with it when something is. A heat is
    * normally on one timer; one put together by hand could be on more, so each is listed.
@@ -236,9 +246,31 @@
       };
     })
   );
-  /** A finished heat needs no timer, so it carries no warning. */
+  /**
+   * The warnings about this heat's timers: one for a timer that is gone, not connected or
+   * without the event's pass window, and one for each thing a connected timer says is
+   * wrong with it. A finished heat needs no timer, so it carries no warning.
+   */
   const timerTrouble = $derived(
-    phase && !phase.complete && !phase.locked ? timedBy.filter((t) => t.trouble !== undefined) : []
+    phase && !phase.complete && !phase.locked
+      ? timedBy.flatMap((t) => {
+          const status = live.timersLoaded
+            ? live.timers.find((view) => view.timer.id === t.adapter)?.status
+            : undefined;
+          return [
+            ...(t.trouble !== undefined
+              ? [{ key: t.adapter, trouble: t.trouble, detail: t.detail }]
+              : []),
+            ...(status
+              ? timerProblems(t.name, status).map((p) => ({
+                  key: `${t.adapter}:${p.code}`,
+                  trouble: p.trouble,
+                  detail: p.detail
+                }))
+              : [])
+          ];
+        })
+      : []
   );
   /**
    * What to say about video: nothing when it is off, a warning before Start when a race
@@ -482,9 +514,14 @@
       <ErrorBanner error={{ code: 'Internal', message: live.loadError }} />
     {/if}
 
-    {#each timerTrouble as t (t.adapter)}
+    {#each timerTrouble as t (t.key)}
       <Banner tone="warn" title={t.trouble}>{t.detail}</Banner>
     {/each}
+    {#if lapTimer}
+      <div data-testid="lap-timer-notice" title="Change it in Marshal.">
+        <Banner tone="warn">{lapTimer}</Banner>
+      </div>
+    {/if}
     {#if video.kind === 'warning'}
       <div data-testid="video-warning">
         <Banner tone="warn" title={video.title}>{video.detail}</Banner>
@@ -740,6 +777,8 @@
           />
         {/each}
       </ul>
+
+      <TrapBests rows={trapBests} />
 
       {#if race}
         <RunAllLaps {race} {names} />

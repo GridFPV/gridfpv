@@ -10,7 +10,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/svelte';
 import { fireEvent, waitFor } from '@testing-library/dom';
-import type { EventMeta, EventView, LapView, Pilot, RaceSignal, RaceView } from '@gridfpv/types';
+import type {
+  EventMeta,
+  EventView,
+  LapView,
+  Pilot,
+  RaceSignal,
+  RaceView,
+  SeatSignal
+} from '@gridfpv/types';
 import MarshalPage from '../src/screens/MarshalPage.svelte';
 import type { LiveSession } from '../src/lib/eventLive.svelte.js';
 import { traceMarks } from '../src/lib/marshal.js';
@@ -33,7 +41,8 @@ const lap = (crossing: number, from: number, to: number, restart = false): LapVi
   ended_at: START + to * S,
   micros: (to - from) * S,
   restart,
-  timer_restarted: false
+  timer_restarted: false,
+  gap: false
 });
 
 const placed = (pilot: string, position: number, laps: number, over = {}) => ({
@@ -113,6 +122,10 @@ const cells = (row: HTMLElement): string =>
     .map((cell) => cell.textContent?.replace(/\s+/g, ' ').trim())
     .filter(Boolean)
     .join(' ');
+
+/** An element's words, with every run of white space as one space. */
+const words = (element: Element | null | undefined): string =>
+  (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
 
 /** Click once the last ruling has landed (the buttons are off while one is being sent). */
 async function clickWhenReady(button: HTMLElement) {
@@ -1405,5 +1418,564 @@ describe('MarshalPage trace', () => {
       )
     ).toBeVisible();
     expect(within(ace).getByRole('button', { name: 'Remove lap 1 of Ace' })).toBeEnabled();
+  });
+});
+
+describe('MarshalPage: which timer to look at', () => {
+  const GATE = 'gate-x1y2';
+  const BACKUP = 'backup-c3d4';
+  const SPARE = 'spare-e5f6';
+  const TIMERS = [
+    timerView(GATE, 'Gate', 2),
+    timerView(BACKUP, 'Backup', 2),
+    timerView(SPARE, 'Spare', 2)
+  ];
+  const levels = Array.from({ length: 300 }, (_, i) => (i % 80 === 10 ? -500 : -900));
+  /** A seat's logged signal: a trace when `traced`, and nothing but the start when not. */
+  const logged = (
+    adapter: string,
+    seat: string,
+    traced: boolean,
+    standsFor?: string
+  ): SeatSignal => ({
+    adapter,
+    seat,
+    ...(standsFor === undefined ? {} : { stands_for: standsFor }),
+    start_at: START,
+    chunks: traced
+      ? [{ adapter, seat, from: START, period_micros: 100_000, levels, unit: 'TenthsDbm' }]
+      : [],
+    thresholds: []
+  });
+
+  /**
+   * Race `number` of the heat, flown on Gate with the given alternates. Its laps are
+   * counted from Gate unless `over` says another timer.
+   *
+   * - Ace, seat 1: Gate logged no trace; Backup did. Backup heard Ace's passes as a hole
+   *   shot and three laps of its own, the last at 25 s: a pass Gate has no crossing for
+   *   (a missed pass). Backup also has a crossing it did not count.
+   * - Bee, seat 2: Gate logged a trace; Backup heard and logged nothing for the seat.
+   */
+  function flown(
+    number: number,
+    alternates: string[],
+    over: Partial<NonNullable<RaceView['timing']>> = {},
+    raceOver: Partial<RaceView> = {}
+  ): { race: RaceView; signal: RaceSignal } {
+    const on = savedRace({
+      race: `${HEAT}#${number}`,
+      needs_marshal: false,
+      note: undefined,
+      ...raceOver
+    });
+    on.seats = on.seats.map((seat, index) => ({ ...seat, adapter: GATE, seat: String(index) }));
+    if (alternates.length > 0) {
+      on.seats[0].missed = [{ crossing: 31, at: START + 25 * S, timer: BACKUP }];
+      on.seats[0].other_timers = [
+        {
+          timer: BACKUP,
+          hole_shot: { crossing: 30, at: START + 1.1 * S },
+          laps: [lap(32, 1.1, 9), lap(33, 9, 18), lap(31, 18, 25)],
+          uncounted: [{ crossing: 34, at: START + 18.3 * S, why: 'UnderMinLap' }]
+        }
+      ];
+      on.timing = {
+        primary: GATE,
+        alternates,
+        splits: [],
+        traps: [],
+        speed_unit: 'Kmh',
+        lap_timer: GATE,
+        heard: [
+          { timer: GATE, heard: 4, passes: 5 },
+          { timer: BACKUP, heard: 5, passes: 5 }
+        ],
+        ...over
+      };
+    }
+    const signal: RaceSignal = {
+      race: on.race,
+      seats: [
+        // The alternate's are first, and Backup's own handles are the same as Gate's, so
+        // only `stands_for` tells them apart.
+        logged(BACKUP, '0', true, '0'),
+        logged(GATE, '0', false),
+        logged(GATE, '1', true)
+      ]
+    };
+    return { race: on, signal };
+  }
+
+  async function openOn(
+    races: { race: RaceView; signal: RaceSignal }[],
+    raceId: string,
+    sessionOver: Partial<LiveSession> = {}
+  ) {
+    const view = eventView({ phases: tree(), races: races.map((entry) => entry.race) });
+    const getRaceSignal = vi.fn(
+      async (_event: string, id: string) => races.find((entry) => entry.race.race === id)!.signal
+    );
+    const { session, live } = await openLive(
+      view,
+      {
+        listPilots: vi.fn(async () => PILOTS),
+        listTimers: vi.fn(async () => TIMERS),
+        getRaceSignal,
+        ...sessionOver
+      },
+      EVENT.id
+    );
+    const rendered = render(MarshalPage, { live, race: raceId, onopen: vi.fn(), onrun: vi.fn() });
+    await waitFor(() => expect(getRaceSignal).toHaveBeenCalledWith(EVENT.id, raceId));
+    return { session, ...rendered };
+  }
+
+  const picker = () => screen.getByLabelText('Timer to look at') as HTMLSelectElement;
+  const options = () => [...picker().options].map((option) => option.textContent?.trim());
+  const ace = () => screen.getByRole('listitem', { name: 'Seat 1, Ace' });
+  const rowsOf = (who: 'Ace' | 'Bee') =>
+    within(within(document.body).getByRole('table', { name: `Laps for ${who}` }))
+      .getAllByRole('row')
+      .slice(1)
+      .map(cells);
+  const countFrom = (timer: string) =>
+    screen.queryByRole('button', { name: `Count from ${timer}` });
+  const noTimerIds = () => {
+    expectNoRawIds();
+    const text = document.body.textContent ?? '';
+    const said = [...document.body.querySelectorAll('[aria-label], [title]')]
+      .map((el) => `${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''}`)
+      .join(' ');
+    for (const raw of [GATE, BACKUP, SPARE]) {
+      expect(text).not.toContain(raw);
+      expect(said).not.toContain(raw);
+    }
+  };
+  /** What Gate, the counted timer, has for Ace. */
+  const GATE_ROWS = [
+    expect.stringMatching(/^Hole shot Starts lap 1 1\.000 s/),
+    expect.stringMatching(/^Lap 1 8\.000 9\.000 s/),
+    expect.stringMatching(/^Lap 2 1\.500 Best 10\.500 s/),
+    expect.stringMatching(/^Lap 3 7\.500 18\.000 s/)
+  ];
+  /** What Backup heard of Ace: its own crossings, none of them rulable. */
+  const BACKUP_ROWS = [
+    'Hole shot Starts lap 1 1.100 s',
+    'Lap 1 7.900 9.000 s',
+    'Lap 2 9.000 18.000 s',
+    'Lap 3 7.000 Best 25.000 s'
+  ];
+  const RULINGS = [/^Remove/, /^Mark/, /^Add/, /^Move/, /^Restore/, /^Count the/, /alse start/];
+
+  it('has no timer to pick for a race on one timer', async () => {
+    const one = flown(1, []);
+    await openOn([one], one.race.race);
+    await within(ace()).findByTestId('no-signal');
+    expect(screen.queryByLabelText('Timer to look at')).toBeNull();
+    expect(screen.queryByTestId('look-only')).toBeNull();
+    expect(screen.queryByTestId('hit-rate')).toBeNull();
+    expect(screen.queryByTestId('lap-timer-auto')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Count from/ })).toBeNull();
+    expect(screen.queryByRole('list', { name: /^Missed passes/ })).toBeNull();
+    // The seats are still there to pick from.
+    expect(screen.getByRole('list', { name: 'Seat to marshal' })).toBeVisible();
+  });
+
+  it('has no timer to pick for a bench race', async () => {
+    await open(eventView({ phases: tree(), races: [savedRace()] }), `${HEAT}#1`);
+    expect(screen.queryByLabelText('Timer to look at')).toBeNull();
+  });
+
+  it('offers the primary and each alternate by name and part, opens on the counted timer and marks it', async () => {
+    const two = flown(1, [BACKUP, SPARE]);
+    await openOn([two], two.race.race);
+    expect(options()).toEqual([
+      'Gate (Primary) · counted',
+      'Backup (Alternate)',
+      'Spare (Alternate 2)'
+    ]);
+    expect(picker()).toHaveValue(GATE);
+    expect(picker()).toHaveAttribute(
+      'title',
+      'Laps count from one timer. Pick another to see what it heard.'
+    );
+    // On the counted timer: the seat's own laps and signal, rulings on, and nothing to
+    // switch to. Gate logged no trace for Ace, and did for Bee.
+    expect(screen.queryByTestId('look-only')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Count from/ })).toBeNull();
+    expect(screen.queryByTestId('lap-timer-auto')).toBeNull();
+    expect(rowsOf('Ace')).toEqual(GATE_ROWS);
+    expect(within(ace()).getByRole('button', { name: 'Remove lap 1 of Ace' })).toBeEnabled();
+    expect(await within(ace()).findByTestId('no-signal')).toHaveTextContent(
+      'Gate logged no signal for this seat, so there is no trace.'
+    );
+    await pickSeat('Bee');
+    const bee = screen.getByRole('listitem', { name: 'Seat 2, Bee' });
+    const picture = within(bee).getByRole('img');
+    expect(picture.getAttribute('aria-label')).toContain('Signal for Bee on Seat 2 over');
+    expect(picture.getAttribute('aria-label')).not.toContain('heard it');
+    noTimerIds();
+  });
+
+  it('opens on the alternate, marked counted, when the race is counted from it', async () => {
+    const two = flown(1, [BACKUP, SPARE], { lap_timer: BACKUP });
+    await openOn([two], two.race.race);
+    expect(picker()).toHaveValue(BACKUP);
+    expect(options()).toEqual([
+      'Gate (Primary)',
+      'Backup (Alternate) · counted',
+      'Spare (Alternate 2)'
+    ]);
+    // The counted timer is the one to rule on, whichever part it has.
+    expect(screen.queryByTestId('look-only')).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Count from/ })).toBeNull();
+    expect(within(ace()).getByRole('button', { name: 'Remove lap 1 of Ace' })).toBeEnabled();
+    // The trace is the counted timer's.
+    const picture = await within(ace()).findByRole('img');
+    expect(picture.getAttribute('aria-label')).toContain('as Backup heard it');
+    // Gate is now the one to look at only, and the one to switch back to.
+    await fireEvent.change(picker(), { target: { value: GATE } });
+    expect(words(screen.getByTestId('look-only'))).toBe('Gate · look only');
+    expect(countFrom('Gate')).toBeEnabled();
+    expect(countFrom('Backup')).toBeNull();
+    noTimerIds();
+  });
+
+  it('choosing another timer shows that timer’s own laps and signal, to look at only', async () => {
+    const two = flown(1, [BACKUP, SPARE]);
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    expect(picker()).toHaveValue(BACKUP);
+
+    const note = within(ace()).getByTestId('look-only');
+    expect(words(note)).toBe('Backup · look only');
+    expect(note).toHaveAttribute('title', 'These laps do not count. Nothing here can be changed.');
+    expect(ace()).toHaveClass('look-only');
+    // Backup's trace for the seat, where Gate had none.
+    const picture = await within(ace()).findByRole('img');
+    expect(picture.getAttribute('aria-label')).toContain(
+      'Signal for Ace on Seat 1 as Backup heard it over the whole race'
+    );
+    expect(within(ace()).queryByTestId('no-signal')).toBeNull();
+    // Backup's laps, not Gate's: the pass Gate missed is a lap here.
+    expect(rowsOf('Ace')).toEqual(BACKUP_ROWS);
+    const uncounted = within(ace()).getByRole('list', {
+      name: 'Crossings of Ace that do not count'
+    });
+    expect(uncounted.children).toHaveLength(1);
+    // Nothing to rule on, nothing to add, and no missed pass: those are the counted timer's.
+    for (const name of RULINGS) expect(within(ace()).queryByRole('button', { name })).toBeNull();
+    expect(within(ace()).queryByRole('form')).toBeNull();
+    expect(screen.queryByRole('list', { name: /^Missed passes/ })).toBeNull();
+    expect(ace().querySelector('[data-stat="place"]')).toBeNull();
+
+    // Bee: Backup heard nothing and logged nothing. Gate's laps and trace are not shown as its.
+    await pickSeat('Bee');
+    const bee = screen.getByRole('listitem', { name: 'Seat 2, Bee' });
+    expect(words(within(bee).getByTestId('look-only'))).toBe('Backup · look only');
+    expect(bee).toHaveTextContent('No laps.');
+    expect(within(bee).queryByRole('table')).toBeNull();
+    expect(within(bee).queryByRole('img')).toBeNull();
+    expect(within(bee).getByTestId('no-signal')).toHaveTextContent(
+      'Backup logged no signal for this seat, so there is no trace.'
+    );
+    noTimerIds();
+  });
+
+  it('a timer that heard nothing in the race can still be looked at, and shows no laps', async () => {
+    const two = flown(1, [BACKUP, SPARE]);
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: SPARE } });
+    expect(words(within(ace()).getByTestId('look-only'))).toBe('Spare · look only');
+    expect(ace()).toHaveTextContent('No laps.');
+    expect(countFrom('Spare')).toBeEnabled();
+  });
+
+  describe('Count from', () => {
+    it('is beside the picker only while another timer is looked at, with a short tooltip', async () => {
+      const two = flown(1, [BACKUP, SPARE]);
+      await openOn([two], two.race.race);
+      expect(screen.queryByRole('button', { name: /^Count from/ })).toBeNull();
+      await fireEvent.change(picker(), { target: { value: BACKUP } });
+      const button = countFrom('Backup')!;
+      expect(button).toBeEnabled();
+      expect(button).toHaveAttribute(
+        'title',
+        'Count the whole race from this timer. You can switch back.'
+      );
+      expect(picker().closest('.timer-pick')).toContainElement(button);
+      await fireEvent.change(picker(), { target: { value: SPARE } });
+      expect(countFrom('Backup')).toBeNull();
+      expect(countFrom('Spare')).toBeEnabled();
+      await fireEvent.change(picker(), { target: { value: GATE } });
+      expect(screen.queryByRole('button', { name: /^Count from/ })).toBeNull();
+      noTimerIds();
+    });
+
+    it('sends the race and the timer looked at, once', async () => {
+      const two = flown(1, [BACKUP, SPARE]);
+      const { session } = await openOn([two], two.race.race);
+      await fireEvent.change(picker(), { target: { value: SPARE } });
+      await fireEvent.click(countFrom('Spare')!);
+      await waitFor(() => expect(sent(session)).toHaveLength(1));
+      expect(session.sendCommand).toHaveBeenCalledWith(EVENT.id, {
+        Record: { LapTimerSet: { race: two.race.race, timer: SPARE } }
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+    });
+
+    it('switches back to the primary the same way', async () => {
+      const two = flown(1, [BACKUP], { lap_timer: BACKUP });
+      const { session } = await openOn([two], two.race.race);
+      await fireEvent.change(picker(), { target: { value: GATE } });
+      await fireEvent.click(countFrom('Gate')!);
+      await waitFor(() =>
+        expect(sent(session)).toEqual([
+          { Record: { LapTimerSet: { race: two.race.race, timer: GATE } } }
+        ])
+      );
+    });
+
+    it("shows a refusal in the Director's words, and stays on the timer looked at", async () => {
+      const SAID = 'This race is locked.';
+      const two = flown(1, [BACKUP]);
+      await openOn([two], two.race.race, {
+        sendCommand: vi.fn(async () =>
+          Promise.reject(Object.assign(new Error(SAID), { status: 409, code: 'Refused' }))
+        )
+      });
+      await fireEvent.change(picker(), { target: { value: BACKUP } });
+      await fireEvent.click(countFrom('Backup')!);
+      expect(await screen.findByRole('alert')).toHaveTextContent(SAID);
+      expect(picker()).toHaveValue(BACKUP);
+      expect(options()[0]).toBe('Gate (Primary) · counted');
+      await waitFor(() => expect(countFrom('Backup')).toBeEnabled());
+    });
+
+    it('is offered on a race that is still running: only a lock takes it away', async () => {
+      const two = flown(1, [BACKUP], {}, { state: 'Running', stopped_at: undefined });
+      await openOn([two], two.race.race);
+      await fireEvent.change(picker(), { target: { value: BACKUP } });
+      expect(countFrom('Backup')).toBeEnabled();
+    });
+
+    it('is not offered on a locked race, which can still be looked at through any timer', async () => {
+      const two = flown(1, [BACKUP], {}, { locked: true });
+      const { session } = await openOn([two], two.race.race);
+      await fireEvent.change(picker(), { target: { value: BACKUP } });
+      expect(words(within(ace()).getByTestId('look-only'))).toBe('Backup · look only');
+      expect(rowsOf('Ace')).toEqual(BACKUP_ROWS);
+      expect(screen.queryByRole('button', { name: /^Count from/ })).toBeNull();
+      expect(session.sendCommand).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('when Grid switched the timer itself', () => {
+    it('says the primary dropped out and where the laps are counted from, by name', async () => {
+      const two = flown(1, [BACKUP, SPARE], { lap_timer: BACKUP, lap_timer_auto: true });
+      await openOn([two], two.race.race);
+      const banner = within(screen.getByTestId('lap-timer-auto')).getByRole('alert');
+      expect(words(banner)).toBe('Gate dropped out Laps are counted from Backup.');
+      expect(picker()).toHaveValue(BACKUP);
+      noTimerIds();
+    });
+
+    it('says nothing when a person switched it, or when nothing was switched', async () => {
+      const byHand = flown(1, [BACKUP], { lap_timer: BACKUP });
+      const plain = flown(2, [BACKUP], { lap_timer_auto: false });
+      const { rerender } = await openOn([byHand, plain], byHand.race.race);
+      await screen.findByRole('listitem', { name: 'Seat 1, Ace' });
+      expect(screen.queryByTestId('lap-timer-auto')).toBeNull();
+      await rerender({ race: plain.race.race });
+      await waitFor(() => expect(screen.getByTestId('review-title')).toHaveTextContent('race 2'));
+      expect(screen.queryByTestId('lap-timer-auto')).toBeNull();
+    });
+  });
+
+  describe('the hit rate', () => {
+    it('is beside the picker: what each timer heard out of every pass, primary first, by name', async () => {
+      const two = flown(1, [BACKUP, SPARE]);
+      await openOn([two], two.race.race);
+      const line = screen.getByTestId('hit-rate');
+      expect(words(line)).toBe('Gate 4/5 · Backup 5/5');
+      expect(line).toHaveAttribute(
+        'title',
+        'Passes each timer heard, out of every pass any of them heard.'
+      );
+      expect(picker().closest('.timer-pick')).toContainElement(line);
+      // It is about the race, so it stays whichever timer is looked at.
+      await fireEvent.change(picker(), { target: { value: BACKUP } });
+      expect(words(screen.getByTestId('hit-rate'))).toBe('Gate 4/5 · Backup 5/5');
+      noTimerIds();
+    });
+
+    it('is hidden when the Director gives none', async () => {
+      const empty = flown(1, [BACKUP], { heard: [] });
+      const absent = flown(2, [BACKUP], { heard: undefined });
+      const { rerender } = await openOn([empty, absent], empty.race.race);
+      expect(picker()).toHaveValue(GATE);
+      expect(screen.queryByTestId('hit-rate')).toBeNull();
+      await rerender({ race: absent.race.race });
+      await waitFor(() => expect(screen.getByTestId('review-title')).toHaveTextContent('race 2'));
+      expect(screen.queryByTestId('hit-rate')).toBeNull();
+    });
+  });
+
+  describe('missed passes', () => {
+    const missedList = () => screen.queryByRole('list', { name: 'Missed passes of Ace' });
+    const add = () =>
+      screen.getByRole('button', { name: 'Add the pass of Ace at 25.000 s as a lap' });
+
+    it('are listed on the counted timer, one short line each: the time, who heard it, Add', async () => {
+      const two = flown(1, [BACKUP, SPARE]);
+      await openOn([two], two.race.race);
+      await within(ace()).findByTestId('no-signal');
+      expect([...missedList()!.children].map(words)).toEqual(['25.000 s heard by Backup Add']);
+      expect(add()).toBeEnabled();
+      expect(add()).toHaveAttribute('title', 'Add this pass as a lap.');
+      // It is not a lap: the laps are still Gate's three.
+      expect(rowsOf('Ace')).toEqual(GATE_ROWS);
+      // A seat with none has no list.
+      await pickSeat('Bee');
+      expect(screen.queryByRole('list', { name: /^Missed passes/ })).toBeNull();
+      noTimerIds();
+    });
+
+    it('Add sends a lap for the seat at the pass’s own time', async () => {
+      const two = flown(1, [BACKUP, SPARE]);
+      const { session } = await openOn([two], two.race.race);
+      await within(ace()).findByTestId('no-signal');
+      await fireEvent.click(add());
+      await waitFor(() => expect(sent(session)).toHaveLength(1));
+      expect(session.sendCommand).toHaveBeenCalledWith(EVENT.id, {
+        Record: {
+          LapInserted: { race: two.race.race, adapter: GATE, seat: '0', at: START + 25 * S }
+        }
+      });
+    });
+
+    it("a refused Add is shown in the Director's words", async () => {
+      const SAID = 'There is already a lap there.';
+      const two = flown(1, [BACKUP]);
+      await openOn([two], two.race.race, {
+        sendCommand: vi.fn(async () =>
+          Promise.reject(Object.assign(new Error(SAID), { status: 409, code: 'Refused' }))
+        )
+      });
+      await within(ace()).findByTestId('no-signal');
+      await fireEvent.click(add());
+      expect(await screen.findByRole('alert')).toHaveTextContent(SAID);
+    });
+
+    it('a locked race still lists them, with Add disabled', async () => {
+      const two = flown(1, [BACKUP], {}, { locked: true });
+      const { session } = await openOn([two], two.race.race);
+      await within(ace()).findByTestId('no-signal');
+      expect([...missedList()!.children].map(words)).toEqual(['25.000 s heard by Backup Add']);
+      expect(add()).toBeDisabled();
+      expect(session.sendCommand).not.toHaveBeenCalled();
+    });
+
+    it('are not listed while another timer is looked at', async () => {
+      const two = flown(1, [BACKUP]);
+      await openOn([two], two.race.race);
+      await within(ace()).findByTestId('no-signal');
+      await fireEvent.change(picker(), { target: { value: BACKUP } });
+      expect(missedList()).toBeNull();
+      await fireEvent.change(picker(), { target: { value: GATE } });
+      expect(missedList()).not.toBeNull();
+    });
+  });
+
+  it('still names the seat’s own timer in the seat’s header when looking through an alternate', async () => {
+    const two = flown(1, [BACKUP, SPARE]);
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    expect(ace()).toHaveTextContent('Seat 1 · Gate');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await within(ace()).findByTestId('look-only');
+    // The seat is still Gate's seat: Backup is only whose data is shown.
+    expect(ace()).toHaveTextContent('Seat 1 · Gate');
+    expect(ace()).not.toHaveTextContent('Seat 1 · Backup');
+    await pickSeat('Bee');
+    const bee = screen.getByRole('listitem', { name: 'Seat 2, Bee' });
+    expect(bee).toHaveTextContent('Seat 2 · Gate');
+    expect(bee).not.toHaveTextContent('Seat 2 · Backup');
+    noTimerIds();
+  });
+
+  it('reads another timer’s times from the race’s start on the seat’s own timer', async () => {
+    const two = flown(1, [BACKUP]);
+    // Backup's signal for the seat says the race started a quarter second later than Gate's.
+    two.signal.seats[0] = { ...two.signal.seats[0], start_at: START + 0.25 * S };
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    expect(rowsOf('Ace')).toEqual(GATE_ROWS);
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await within(ace()).findByRole('img');
+    // Counted from the race's start on Gate still: not 0.850 s, 8.750 s and so on.
+    expect(rowsOf('Ace')).toEqual(BACKUP_ROWS);
+  });
+
+  it('going back to the counted timer shows the seat’s own laps, signal and rulings again', async () => {
+    const two = flown(1, [BACKUP]);
+    await openOn([two], two.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await within(ace()).findByRole('img');
+    await fireEvent.change(picker(), { target: { value: GATE } });
+    expect(screen.queryByTestId('look-only')).toBeNull();
+    expect(ace()).not.toHaveClass('look-only');
+    expect(within(ace()).queryByRole('img')).toBeNull();
+    expect(within(ace()).getByTestId('no-signal')).toHaveTextContent('Gate logged no signal');
+    expect(rowsOf('Ace')).toEqual(GATE_ROWS);
+    expect(within(ace()).getByRole('button', { name: 'Remove lap 1 of Ace' })).toBeEnabled();
+    expect(within(ace()).getByLabelText('Seconds into the race, for Ace')).toBeVisible();
+  });
+
+  it('goes back to the counted timer when another race is opened', async () => {
+    const first = flown(1, [BACKUP]);
+    const second = flown(2, [BACKUP]);
+    const { rerender } = await openOn([first, second], first.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    expect(within(ace()).getByTestId('look-only')).toBeVisible();
+
+    await rerender({ race: second.race.race });
+    await waitFor(() =>
+      expect(screen.getByTestId('review-title')).toHaveTextContent('Qualifying Heat 1 · race 2')
+    );
+    await waitFor(() => expect(picker()).toHaveValue(GATE));
+    expect(screen.queryByTestId('look-only')).toBeNull();
+    expect(await within(ace()).findByTestId('no-signal')).toHaveTextContent(
+      'Gate logged no signal'
+    );
+  });
+
+  it('opens each race on its own counted timer', async () => {
+    const first = flown(1, [BACKUP]);
+    const second = flown(2, [BACKUP], { lap_timer: BACKUP });
+    const { rerender } = await openOn([first, second], first.race.race);
+    expect(picker()).toHaveValue(GATE);
+    await rerender({ race: second.race.race });
+    await waitFor(() => expect(picker()).toHaveValue(BACKUP));
+    expect(screen.queryByTestId('look-only')).toBeNull();
+  });
+
+  it('drops the picker, and the alternate, on opening a race flown on one timer', async () => {
+    const first = flown(1, [BACKUP]);
+    const second = flown(2, []);
+    const { rerender } = await openOn([first, second], first.race.race);
+    await within(ace()).findByTestId('no-signal');
+    await fireEvent.change(picker(), { target: { value: BACKUP } });
+    await rerender({ race: second.race.race });
+    await waitFor(() => expect(screen.queryByLabelText('Timer to look at')).toBeNull());
+    expect(screen.queryByTestId('look-only')).toBeNull();
+    expect(await within(ace()).findByTestId('no-signal')).toHaveTextContent(
+      'Gate logged no signal'
+    );
   });
 });

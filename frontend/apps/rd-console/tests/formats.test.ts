@@ -257,6 +257,7 @@ describe('a blank draft', () => {
       autoStopSeconds: '',
       limitSeconds: '',
       idleSeatSeconds: '',
+      lapResetSeconds: '',
       done: 'Director',
       doneCount: 1,
       rank: 'consecutive',
@@ -559,6 +560,32 @@ describe('formatFromDraft', () => {
         problem:
           'The wait before an idle seat is dropped must be more than 0 seconds. Leave it empty to drop nobody.'
       });
+    });
+  });
+
+  describe('a new lap after a gap', () => {
+    it('is left out when the field is empty, so a long wait is one long lap', () => {
+      expect('lap_reset_micros' in formatOf({ end: 'Open' }).race).toBe(false);
+      expect('lap_reset_micros' in formatOf({ lapResetSeconds: ' ' }).race).toBe(false);
+    });
+
+    it('is saved in seconds and read back', () => {
+      const format = formatOf({ end: 'Open', lapResetSeconds: 20 });
+      expect(format.race.lap_reset_micros).toBe(20 * S);
+      expect(draftFromFormat(format).lapResetSeconds).toBe(20);
+    });
+
+    it('must be more than 0 seconds, and longer than the minimum lap', () => {
+      expect(formatFromDraft(draft({ lapResetSeconds: 0 }))).toEqual({
+        ok: false,
+        problem:
+          'The gap that starts a new lap must be more than 0 seconds. Leave it empty for none.'
+      });
+      expect(formatFromDraft(draft({ lapResetSeconds: 5, minLapSeconds: 5 }))).toEqual({
+        ok: false,
+        problem: 'The gap that starts a new lap must be longer than the minimum lap.'
+      });
+      expect(formatFromDraft(draft({ lapResetSeconds: 20, minLapSeconds: 5 })).ok).toBe(true);
     });
   });
 

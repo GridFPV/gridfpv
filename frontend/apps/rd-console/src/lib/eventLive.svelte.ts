@@ -17,6 +17,7 @@
  * Writes go through the {@link Session}, so they get its token handling: sent without a
  * token first, and the token dialog opens only if the Director asks for one.
  */
+import { eventPilots } from './eventPilots.js';
 import { isRequestFailure } from '@gridfpv/protocol-client';
 import type {
   BracketRequest,
@@ -27,18 +28,22 @@ import type {
   EventId,
   EventView,
   PassRequest,
+  PilotId,
   Pilot,
   ProtocolError,
   RaceId,
   RaceSignal,
   SavedFormat,
+  AdapterId,
   SeatChannel,
   TimerView,
+  TimingView,
+  EventTiming,
   VideoSettings,
   VideoStatus
 } from '@gridfpv/types';
 import { buildNames, type Names } from './names.js';
-import { seatSources, type SeatSource } from './seats.js';
+import { EVENT_TIMING_ADAPTER, seatSources, type SeatSource } from './seats.js';
 import type { Session } from './session.svelte.js';
 import { TIMER_POLL_MS } from './timers.js';
 
@@ -65,10 +70,24 @@ export type LiveSession = Pick<
    * has no timers; seats are then named without a channel.
    */
   listChannels?: () => Promise<SeatChannel[]>;
+  /**
+   * The timing profiles and which is in use. Left out by a stand-in that has none; there
+   * is then no default timer and speeds are shown in km/h.
+   */
+  getTiming?: () => Promise<TimingView>;
+  /** Set the event's own timing. Left out by a stand-in that cannot. */
+  setEventTiming?: (event: string, timing: EventTiming) => Promise<{ cursor: number } | undefined>;
 };
 
 /** How often to ask which channel each seat is on, in milliseconds. They change rarely. */
 export const CHANNEL_POLL_MS = 20_000;
+
+/**
+ * How often the pilot and class directories are read again. They have no change feed, and
+ * they are edited on the Setup side while an event is open: a callsign or a phonetic name
+ * changed there has to reach the Run page, on this screen and on every other one (#615).
+ */
+export const DIRECTORY_POLL_MS = 5_000;
 
 /**
  * Turn whatever a failed call threw into the error shape `ErrorBanner` shows. The message
@@ -88,6 +107,11 @@ export class EventLive {
   loadError = $state<string | undefined>(undefined);
   /** The pilot directory, for callsigns and the pilot pickers. */
   pilots = $state.raw<Pilot[]>([]);
+  /**
+   * The pilots at this event (docs/primitives.md §4.1): the only ones a class roster or a
+   * heat can be filled from.
+   */
+  here: ReadonlySet<PilotId> = $derived(new Set(eventPilots(this.view).map((pilot) => pilot.id)));
   /** Director clock minus browser clock, in microseconds. */
   clockOffsetMicros = $state(0);
   /** The timer directory with each timer's status, for seat and timer names and the pickers. */
@@ -108,11 +132,33 @@ export class EventLive {
    * every seat's name (see `names.seat`). A read that fails keeps the last answer.
    */
   channels = $state.raw<SeatChannel[]>([]);
-  /** What a heat can be timed by: every timer, then the bench. */
-  seatSources: SeatSource[] = $derived(seatSources(this.timers));
+  /**
+   * The saved timing profiles (docs/primitives.md §12.1), read with the timer list: what
+   * the event's timing can be loaded from and saved to. `undefined` until read. A read
+   * that fails keeps the last answer.
+   */
+  timing = $state.raw<TimingView | undefined>(undefined);
+  /** The event's own timing: which timer does what at this event. */
+  eventTiming: EventTiming | undefined = $derived(this.view?.timing);
+  /**
+   * What a new heat is timed by unless another is picked: the event's timing, once it
+   * has a primary.
+   */
+  defaultTimer: AdapterId | undefined = $derived(
+    this.eventTiming?.primary ? EVENT_TIMING_ADAPTER : undefined
+  );
+  /** What a heat can be timed by: the event's timing, every timer, then the bench. */
+  seatSources: SeatSource[] = $derived(seatSources(this.timers, this.eventTiming?.primary));
   /** The one resolver from ids to names for this event. */
   names: Names = $derived(
-    buildNames(this.view?.phases ?? [], this.pilots, this.timers, this.classes, this.channels)
+    buildNames(
+      this.view?.phases ?? [],
+      this.pilots,
+      this.timers,
+      this.classes,
+      this.channels,
+      this.eventTiming
+    )
   );
 
   readonly eventId: EventId;
@@ -120,6 +166,7 @@ export class EventLive {
   #unsubscribe: (() => void) | undefined;
   #timerPoll: ReturnType<typeof setInterval> | undefined;
   #channelPoll: ReturnType<typeof setInterval> | undefined;
+  #directoryPoll: ReturnType<typeof setInterval> | undefined;
   #stopped = false;
   #loading = false;
   #loadAgain = false;
@@ -157,6 +204,11 @@ export class EventLive {
     this.#channelPoll = this.#session.listChannels
       ? setInterval(() => void this.reloadChannels(), CHANNEL_POLL_MS)
       : undefined;
+    clearInterval(this.#directoryPoll);
+    this.#directoryPoll = setInterval(() => {
+      void this.reloadPilots();
+      void this.reloadClasses();
+    }, DIRECTORY_POLL_MS);
     clearInterval(this.#timerPoll);
     // Video has no change feed either, so it is asked for on the same beat as the timers.
     if (this.#pollTimers) void this.reloadVideo();
@@ -186,6 +238,8 @@ export class EventLive {
     this.#timerPoll = undefined;
     clearInterval(this.#channelPoll);
     this.#channelPoll = undefined;
+    clearInterval(this.#directoryPoll);
+    this.#directoryPoll = undefined;
   }
 
   /**
@@ -258,11 +312,15 @@ export class EventLive {
     return this.#clock() * 1000 + this.clockOffsetMicros;
   }
 
-  /** Read the pilot directory again (a pilot may have been added since the page opened). */
+  /**
+   * Read the pilot directory again (a pilot may have been added or changed since the page
+   * opened). The same list is kept when nothing changed, so nothing is drawn again.
+   */
   async reloadPilots(): Promise<void> {
     try {
       const pilots = await this.#session.listPilots();
-      if (!this.#stopped) this.pilots = pilots;
+      if (this.#stopped) return;
+      if (JSON.stringify(pilots) !== JSON.stringify(this.pilots)) this.pilots = pilots;
     } catch {
       // Callsigns fall back to "Unknown pilot"; the snapshot error, if any, says why.
     }
@@ -272,7 +330,8 @@ export class EventLive {
   async reloadClasses(): Promise<void> {
     try {
       const classes = await this.#session.listClasses();
-      if (!this.#stopped) this.classes = classes;
+      if (this.#stopped) return;
+      if (JSON.stringify(classes) !== JSON.stringify(this.classes)) this.classes = classes;
     } catch {
       // Class names fall back to "Unknown class".
     }
@@ -317,6 +376,13 @@ export class EventLive {
     } catch {
       // Keep what we have.
     }
+    try {
+      const timing = await this.#session.getTiming?.();
+      if (this.#stopped || timing === undefined) return;
+      if (JSON.stringify(timing) !== JSON.stringify(this.timing)) this.timing = timing;
+    } catch {
+      // Keep what we have.
+    }
   }
 
   /**
@@ -325,6 +391,17 @@ export class EventLive {
    */
   async send(command: Command): Promise<boolean> {
     return this.#wrote(await this.#session.sendCommand(this.eventId, command));
+  }
+
+  /**
+   * Set the event's own timing: which timer does what at this event. Same answers as
+   * {@link send}. It holds from the next race started.
+   */
+  async setTiming(timing: EventTiming): Promise<boolean> {
+    const wrote = await this.#wrote(await this.#session.setEventTiming?.(this.eventId, timing));
+    // The saved profiles' answer carries the open event's timing too.
+    void this.reloadTimers();
+    return wrote;
   }
 
   /** Generate a bracket. Same answers as {@link send}. */

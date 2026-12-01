@@ -38,6 +38,14 @@ stop_after_all_finish_micros?: number,
  */
 drop_idle_seat_micros?: number, 
 /**
+ * Start a new lap after a gap: when a seat has gone this many microseconds with no
+ * counted crossing, the next crossing starts a lap and does not end one. The time
+ * in between is not a lap. For practice, where a pilot lands, swaps a battery or
+ * hands the seat on, and the wait must not show up as one long lap. Nobody is
+ * dropped from a seat by it. `None`, the default, never does this.
+ */
+lap_reset_micros?: number, 
+/**
  * For a race that is not timed (first-to-N or open): the longest it may run, in
  * microseconds from the start. The race stops by itself when it gets there, whoever
  * has or has not finished. `None`, the default, sets no limit.

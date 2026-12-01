@@ -128,6 +128,7 @@ async fn the_overlay_is_drawn_onto_a_clean_recording() {
         format: Some(Format {
             name: "Open".into(),
             race: RaceRules {
+                lap_reset_micros: None,
                 end: EndCondition::Open,
                 staging_micros: 1_000_000,
                 min_lap_micros: None,

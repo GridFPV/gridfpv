@@ -2,6 +2,7 @@
 import type { LineupEntry } from "./LineupEntry";
 import type { PhaseId } from "./PhaseId";
 import type { RaceId } from "./RaceId";
+import type { RaceTiming } from "./RaceTiming";
 import type { StartOwner } from "./StartOwner";
 
 /**
@@ -24,4 +25,11 @@ lineup: Array<LineupEntry>,
 /**
  * Who owned the start.
  */
-owner: StartOwner, };
+owner: StartOwner, 
+/**
+ * The other timers that time this race beside the lineup's own: alternates at the
+ * start/finish, split gates and speed traps (`docs/primitives.md` §12.1). Fixed when
+ * the race starts, so a race is always read with the timers it was flown on. `None`
+ * for a race timed by its lineup's timer alone.
+ */
+timing?: RaceTiming, };

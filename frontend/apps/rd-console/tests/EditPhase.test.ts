@@ -238,6 +238,131 @@ describe('EditPhaseDialog', () => {
     expect(defined(session)[0]).toEqual({ ...HEAT_2.def, label: 'Heat B' });
   });
 
+  describe("a heat's lineup", () => {
+    const PRACTICE = group('practice', 'Practice', undefined, {
+      def: {
+        id: 'practice',
+        label: 'Practice',
+        kind: { Group: { combine: 'Stack' } },
+        format: OPEN_PRACTICE
+      },
+      format: OPEN_PRACTICE
+    });
+    /** A practice heat as Add heat makes one, with the lineup in its definition. */
+    const fly = (
+      lineup: PhaseDef['kind'] extends infer K
+        ? K extends { Heat: { lineup: infer L } }
+          ? L
+          : never
+        : never
+    ): PhaseView => ({
+      ...heat('practice/fly', 'Fly', [], { parent: 'practice', format: OPEN_PRACTICE }),
+      def: { id: 'practice/fly', label: 'Fly', parent: 'practice', kind: { Heat: { lineup } } }
+    });
+    const seat = (n: number, source: 'Open' | { Pilot: string }) => ({
+      adapter: 'bench',
+      seat: `seat-${n}`,
+      source
+    });
+    const lineupOf = (def: PhaseDef) => (def.kind as { Heat: { lineup: unknown[] } }).Heat.lineup;
+    const PILOTS = [
+      { id: 'p-1a', callsign: 'Ace', vtx_types: [] },
+      { id: 'p-2b', callsign: 'Bee', vtx_types: [] }
+    ];
+    const openWithPilots = (view: EventView, phase: string) =>
+      open({ pilots: PILOTS.map((pilot) => pilot.id), ...view }, phase, {
+        listPilots: vi.fn(async () => PILOTS)
+      });
+
+    it('adds a pilot and opens the other seats of a practice heat that was already flown', async () => {
+      const FLY = fly([seat(1, { Pilot: 'p-1a' })]);
+      // A saved practice race protects nothing: practice ranks nobody.
+      const flown = eventView({
+        phases: [PRACTICE, FLY],
+        races: [race('practice/fly', 1, 'Saved')]
+      });
+      const session = await openWithPilots(flown, 'practice');
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit Fly' }));
+      const form = await dialog();
+      const chosen = within(form).getByRole('list', { name: 'Chosen pilots' });
+      expect(within(chosen).getAllByRole('listitem')).toHaveLength(1);
+      expect(chosen).toHaveTextContent('Ace');
+      expect(within(form).getByLabelText('Open seats')).not.toBeChecked();
+      await fireEvent.click(within(form).getByRole('button', { name: 'Bee' }));
+      await fireEvent.click(within(form).getByLabelText('Open seats'));
+      await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(defined(session)).toHaveLength(1));
+      expect(lineupOf(defined(session)[0])).toEqual([
+        seat(1, { Pilot: 'p-1a' }),
+        seat(2, { Pilot: 'p-2b' }),
+        ...[3, 4, 5, 6, 7, 8].map((n) => seat(n, 'Open'))
+      ]);
+      // Nothing else about the heat moved.
+      expect(defined(session)[0]).toMatchObject({ id: 'practice/fly', parent: 'practice' });
+    });
+
+    it('sends a lineup that was not touched back exactly as it was', async () => {
+      // Not a shape the dialog makes: an open seat ahead of a pilot.
+      const FLY = fly([seat(1, 'Open'), seat(2, { Pilot: 'p-2b' })]);
+      const session = await openWithPilots(eventView({ phases: [PRACTICE, FLY] }), 'practice');
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit Fly' }));
+      const form = await dialog();
+      expect(within(form).getByLabelText('Open seats')).toBeChecked();
+      await fireEvent.input(within(form).getByLabelText('Name'), { target: { value: 'Fly 2' } });
+      await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(defined(session)).toHaveLength(1));
+      expect(defined(session)[0]).toEqual({ ...FLY.def, label: 'Fly 2' });
+    });
+
+    it('asks for a pilot or open seats before it sends an empty lineup', async () => {
+      const FLY = fly([seat(1, { Pilot: 'p-1a' })]);
+      const session = await openWithPilots(eventView({ phases: [PRACTICE, FLY] }), 'practice');
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit Fly' }));
+      const form = await dialog();
+      await fireEvent.click(within(form).getByRole('button', { name: 'Remove Ace' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await within(form).findByRole('alert')).toHaveTextContent(
+        'Choose at least one pilot, or switch on Open seats.'
+      );
+      expect(session.sendCommand).not.toHaveBeenCalled();
+    });
+
+    it('does not offer a lineup Grid fills in, or one in a ranked heat that was raced', async () => {
+      const SEEDED: PhaseView = {
+        ...fly([
+          {
+            adapter: 'bench',
+            seat: 'seat-1',
+            source: { FromPhase: { phase: 'quali', position: 1 } }
+          }
+        ])
+      };
+      await openWithPilots(eventView({ phases: [QUALI, HEAT_1, PRACTICE, SEEDED] }), 'practice');
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit Fly' }));
+      const form = await dialog();
+      expect(within(form).getByLabelText('Under')).toBeVisible();
+      expect(within(form).queryByLabelText('Open seats')).toBeNull();
+      expect(within(form).queryByRole('group', { name: 'Pilots to choose from' })).toBeNull();
+      cleanup();
+
+      const RANKED: PhaseView = {
+        ...HEAT_1,
+        def: { ...HEAT_1.def, kind: { Heat: { lineup: [seat(1, { Pilot: 'p-1a' })] } } }
+      };
+      await openWithPilots(
+        eventView({
+          phases: [QUALI, RANKED, HEAT_2],
+          races: [race('quali/heat-1', 1, 'Saved')]
+        }),
+        'quali'
+      );
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit Heat 1' }));
+      const locked = await dialog();
+      expect(within(locked).getByTestId('edit-why')).toBeVisible();
+      expect(within(locked).queryByLabelText('Open seats')).toBeNull();
+    });
+  });
+
   it('a heat in a phase can be moved to another phase, and is never offered the top', async () => {
     await open(view(), 'quali');
     await fireEvent.click(screen.getByRole('button', { name: 'Edit Heat 2' }));

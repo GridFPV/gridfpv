@@ -19,7 +19,7 @@
  * made and puts the active event back.
  */
 import type { Page } from '@playwright/test';
-import { heatOnTimer, openPage, pagesNav } from './nav.js';
+import { heatOnTimer, openPage, pagesNav, tickEventPilots } from './nav.js';
 import { expect, test } from './observability.js';
 
 const STAMP = Date.now();
@@ -68,6 +68,7 @@ test('one pilot runs a home session in full mode: lap rule, format, phase, race,
     await expect(page.getByRole('heading', { name: EVENT, level: 1 })).toBeVisible({
       timeout: 15_000
     });
+    await tickEventPilots(page, [ACE]);
     const minLap = page.getByLabel('Minimum lap time, in seconds');
     await expect(minLap).toHaveValue('');
     await minLap.fill(String(MIN_LAP_SECONDS));

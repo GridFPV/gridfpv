@@ -65,6 +65,8 @@ export function makeTestSession(
       listTimers: async () => [],
       // And for the timers found on the network, which the Timers page reads with the list.
       listDiscoveredTimers: async () => [],
+      // And for the timing profiles, which the Timers page and the live store read too.
+      getTiming: async () => ({ profiles: [] }),
       ...seamOverrides(opts)
     }
   });

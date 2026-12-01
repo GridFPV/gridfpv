@@ -31,6 +31,9 @@ const CLASSES: Class[] = [
   { id: 'cls-old', name: 'Old', hidden: true }
 ];
 
+/** Everyone in the pilot list, for a test where they are all at the event. */
+const HERE = PILOTS.map((pilot) => pilot.id);
+
 async function open(
   view: EventView,
   over: Partial<LiveSession> = {},
@@ -113,9 +116,96 @@ describe('EventPage details', () => {
       (row.textContent ?? '').replace(/\s+/g, ' ').trim()
     );
     // Bee is in both classes and is counted once. A group is not a heat. Only saved races count.
-    expect(rows).toEqual(['Classes 2', 'Pilots in them 3', 'Heats 2', 'Saved races 1']);
+    expect(rows).toEqual(['Pilots 3', 'Classes 2', 'Heats 2', 'Saved races 1']);
     // The card is the numbers and no more: nothing sends the director off to another page.
     expect(screen.queryByRole('link', { name: 'Phases page' })).toBeNull();
+  });
+
+  describe('the pilots at the event', () => {
+    const openRoster = {
+      class: 'cls-open',
+      pilots: ['p-2b'],
+      counted_phases: [],
+      phases: [],
+      standings: []
+    };
+
+    it('says nobody yet for a new event, and lists who is here by callsign', async () => {
+      await open(eventView());
+      expect(await screen.findByTestId('no-event-pilots')).toHaveTextContent('Nobody yet.');
+      cleanup();
+
+      // Cat is on the list. Bee is only in a class, and is at the event all the same.
+      await open(eventView({ pilots: ['p-3c'], rosters: [openRoster] }));
+      const here = await screen.findByRole('list', { name: 'Pilots at this event' });
+      expect(
+        within(here)
+          .getAllByRole('listitem')
+          .map((li) => li.textContent)
+      ).toEqual(['Cat', 'Bee']);
+      expect(here.textContent).not.toMatch(/p-3c|p-2b/);
+      const rows = [...screen.getByLabelText('In this event').children].map((row) =>
+        (row.textContent ?? '').replace(/\s+/g, ' ').trim()
+      );
+      expect(rows[0]).toBe('Pilots 2');
+    });
+
+    it('ticks who is here and sends the whole list, with no class in the event', async () => {
+      const { liveSession } = await open(eventView());
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit pilots' }));
+      const form = await screen.findByRole('form', { name: 'Pilots at this event' });
+      // Every pilot Grid has is offered, by callsign, none ticked.
+      const boxes = within(form).getAllByRole('checkbox');
+      expect(boxes).toHaveLength(3);
+      expect(boxes.every((box) => !(box as HTMLInputElement).checked)).toBe(true);
+      await fireEvent.click(within(form).getByLabelText('Cat'));
+      await fireEvent.click(within(form).getByLabelText('Ace'));
+      expect(within(form).getByTestId('chosen-count')).toHaveTextContent('2 of 3');
+      await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(liveSession.sendCommand).toHaveBeenCalled());
+      expect(sent(liveSession)).toEqual([
+        { Record: { EventPilotsSet: { pilots: ['p-1a', 'p-3c'] } } }
+      ]);
+      await waitFor(() =>
+        expect(screen.queryByRole('form', { name: 'Pilots at this event' })).toBeNull()
+      );
+    });
+
+    it('keeps the order of the list, and a pilot in a class cannot be taken off', async () => {
+      const { liveSession } = await open(eventView({ pilots: ['p-3c'], rosters: [openRoster] }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit pilots' }));
+      const form = await screen.findByRole('form', { name: 'Pilots at this event' });
+      // Bee is in Open: ticked, and not to be unticked here.
+      const bee = within(form).getByLabelText('Bee') as HTMLInputElement;
+      expect(bee.checked).toBe(true);
+      expect(bee.disabled).toBe(true);
+      expect(bee.closest('label')).toHaveAttribute('title', expect.stringMatching(/^In Open\./));
+      // "None" leaves the pilots a class holds. "All" ticks everyone.
+      await fireEvent.click(within(form).getByRole('button', { name: 'None' }));
+      expect((within(form).getByLabelText('Cat') as HTMLInputElement).checked).toBe(false);
+      expect(bee.checked).toBe(true);
+      await fireEvent.click(within(form).getByRole('button', { name: 'All' }));
+      await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await waitFor(() => expect(liveSession.sendCommand).toHaveBeenCalled());
+      // Cat keeps first place, Bee (from the class) is next, Ace is new and goes on the end.
+      expect(sent(liveSession)).toEqual([
+        { Record: { EventPilotsSet: { pilots: ['p-3c', 'p-2b', 'p-1a'] } } }
+      ]);
+    });
+
+    it("shows the Director's words when the list is refused, and stays open", async () => {
+      await open(eventView(), {
+        sendCommand: vi.fn(async () =>
+          Promise.reject(Object.assign(new Error('The event is locked.'), { status: 409 }))
+        )
+      });
+      await fireEvent.click(screen.getByRole('button', { name: 'Edit pilots' }));
+      const form = await screen.findByRole('form', { name: 'Pilots at this event' });
+      await fireEvent.click(within(form).getByLabelText('Ace'));
+      await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      expect(await within(form).findByRole('alert')).toHaveTextContent('The event is locked.');
+      expect((within(form).getByLabelText('Ace') as HTMLInputElement).checked).toBe(true);
+    });
   });
 
   it('no longer holds the phases, the run queue or the buttons that add a heat', async () => {
@@ -481,6 +571,7 @@ describe('classes at the event', () => {
   it('opened, a class is its roster to change in place, in roster order by callsign', async () => {
     await open(
       eventView({
+        pilots: HERE,
         phases,
         rosters: [roster({ counted_phases: [], phases: [], standings: [] })]
       })
@@ -501,6 +592,38 @@ describe('classes at the event', () => {
     expect(document.body.textContent).not.toContain('p-1a');
   });
 
+  it('a roster is filled from the pilots at the event, not from every pilot Grid has', async () => {
+    // Ace and Bee are in the class, so they are at the event. Cat is not at it.
+    await open(
+      eventView({ phases, rosters: [roster({ counted_phases: [], phases: [], standings: [] })] })
+    );
+    const form = within(await openClass('Open')).getByRole('form', { name: 'Roster of Open' });
+    expect(within(form).getByRole('button', { name: 'Remove Ace' })).toBeVisible();
+    expect(within(form).queryByRole('button', { name: 'Cat' })).toBeNull();
+    // Taken out of the class, a pilot is still offered until the roster is saved.
+    await fireEvent.click(within(form).getByRole('button', { name: 'Remove Ace' }));
+    expect(within(form).getByRole('button', { name: 'Ace' })).toBeVisible();
+  });
+
+  it('a new class offers only the pilots on the event list', async () => {
+    await open(eventView({ pilots: ['p-3c'], phases, rosters: [] }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ Add class' }));
+    const form = await screen.findByRole('form', { name: 'Add a class' });
+    expect(within(form).getByRole('button', { name: 'Cat' })).toBeVisible();
+    expect(within(form).queryByRole('button', { name: 'Ace' })).toBeNull();
+    expect(within(form).queryByRole('button', { name: 'Bee' })).toBeNull();
+  });
+
+  it('with nobody at the event, a new class says where to tick them', async () => {
+    await open(eventView({ phases, rosters: [] }));
+    await fireEvent.click(screen.getByRole('button', { name: '+ Add class' }));
+    const form = await screen.findByRole('form', { name: 'Add a class' });
+    expect(within(form).getByTestId('nobody-here')).toHaveTextContent(
+      'Nobody is at this event yet. Tick who is here on the Details page.'
+    );
+    expect(within(form).queryByRole('group', { name: 'Pilots to choose from' })).toBeNull();
+  });
+
   it('a class with nobody in it says so in its line, and opens to an empty roster', async () => {
     await open(
       eventView({
@@ -515,7 +638,7 @@ describe('classes at the event', () => {
   });
 
   it('shows each class by name with its standings and what placed each pilot', async () => {
-    await open(eventView({ phases, rosters: [roster()] }));
+    await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     // Shut, the line already says where the standings come from.
     expect(
       within(screen.getByRole('listitem', { name: 'Open' })).getByTestId('counted')
@@ -536,7 +659,7 @@ describe('classes at the event', () => {
   });
 
   it('adds a class from the directory with a roster from the pilot directory', async () => {
-    const { liveSession } = await open(eventView({ phases, rosters: [roster()] }));
+    const { liveSession } = await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     await fireEvent.click(screen.getByRole('button', { name: '+ Add class' }));
     const form = await screen.findByRole('form', { name: 'Add a class' });
     // Open is already in the event and Old is hidden, so only Spec is offered.
@@ -554,7 +677,7 @@ describe('classes at the event', () => {
   });
 
   it('edits a roster, starting from the pilots in it', async () => {
-    const { liveSession } = await open(eventView({ phases, rosters: [roster()] }));
+    const { liveSession } = await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     const open_ = await openClass('Open');
     const form = within(open_).getByRole('form', { name: 'Roster of Open' });
     await fireEvent.click(within(form).getByRole('button', { name: 'Remove Ace' }));
@@ -574,7 +697,7 @@ describe('classes at the event', () => {
   });
 
   it('Discard puts a changed roster back, and a roster changed back by hand has nothing to save', async () => {
-    const { liveSession } = await open(eventView({ phases, rosters: [roster()] }));
+    const { liveSession } = await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     const open_ = await openClass('Open');
     const form = within(open_).getByRole('form', { name: 'Roster of Open' });
     await fireEvent.click(within(form).getByRole('button', { name: 'Remove Ace' }));
@@ -590,7 +713,7 @@ describe('classes at the event', () => {
   });
 
   it("shows the Director's words when a roster is refused, and keeps what was picked", async () => {
-    const { liveSession } = await open(eventView({ phases, rosters: [roster()] }));
+    const { liveSession } = await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     vi.mocked(liveSession.sendCommand).mockRejectedValueOnce(
       new Error('Ace is in a heat that has been raced.')
     );
@@ -604,7 +727,7 @@ describe('classes at the event', () => {
   });
 
   it('lists the phases the standings come from, worked out by Grid, with no dialog to pick them', async () => {
-    await open(eventView({ phases, rosters: [roster()] }));
+    await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     expect(screen.queryByRole('button', { name: 'Choose what counts for Open' })).toBeNull();
     const open_ = await openClass('Open');
     const from = within(open_).getByRole('region', {
@@ -625,7 +748,7 @@ describe('classes at the event', () => {
   });
 
   it('says a phase does not count, or counts again, with one tick', async () => {
-    const { liveSession } = await open(eventView({ phases, rosters: [roster()] }));
+    const { liveSession } = await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     const open_ = await openClass('Open');
     await fireEvent.click(within(open_).getByRole('checkbox', { name: 'Finals counts' }));
     await waitFor(() =>
@@ -652,7 +775,7 @@ describe('classes at the event', () => {
         { phase: 'quali', counts: true }
       ]
     });
-    const { liveSession } = await open(eventView({ phases, rosters: [two] }));
+    const { liveSession } = await open(eventView({ pilots: HERE, phases, rosters: [two] }));
     const open_ = await openClass('Open');
     // The first one decides, and says so. It cannot go up; the last cannot go down.
     const rows = within(within(open_).getByRole('list', { name: 'Phases of Open' })).getAllByRole(
@@ -685,7 +808,7 @@ describe('classes at the event', () => {
   });
 
   it("shows the Director's words when a change to the phases is refused", async () => {
-    const { liveSession } = await open(eventView({ phases, rosters: [roster()] }));
+    const { liveSession } = await open(eventView({ pilots: HERE, phases, rosters: [roster()] }));
     vi.mocked(liveSession.sendCommand).mockRejectedValueOnce(new Error('Finals is locked.'));
     const open_ = await openClass('Open');
     await fireEvent.click(within(open_).getByRole('checkbox', { name: 'Finals counts' }));

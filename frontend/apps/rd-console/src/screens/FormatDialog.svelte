@@ -160,6 +160,20 @@
           disabled={busy}
         />
       </Field>
+      <Field
+        label="New lap after a gap (seconds)"
+        hint="A seat with no pass for this long starts a new lap at its next pass. Nobody is dropped. Leave empty for none."
+      >
+        <Input
+          type="number"
+          inputmode="numeric"
+          min="1"
+          step="1"
+          aria-label="New lap after a gap, in seconds"
+          bind:value={draft.lapResetSeconds}
+          disabled={busy}
+        />
+      </Field>
       <Field label="Countdown before the start tone (seconds)" hint="0 starts the race at once.">
         <Input
           type="number"

@@ -27,7 +27,7 @@
 //! **Live signal is not logged.** It goes from the connection straight to whoever is
 //! listening and is then gone. (A race's signal is logged; see `gridfpv_adapters::oft`.)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
@@ -171,12 +171,37 @@ pub struct TimerStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub control_name: Option<String>,
+    /// How many other clients are on the timer's stream, besides Grid. A second client can
+    /// make a timer too busy to answer, and is most often the timer's own page left open
+    /// in a browser. Absent while there are none, and on a timer that does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub other_clients: Option<u32>,
     /// A number the timer changes whenever its settings change, whoever changed them. A
     /// console that shows the settings reads them again when it moves. It starts again
     /// when the timer does. Absent on a timer that does not give one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub config_rev: Option<u32>,
+    /// What the timer says is wrong with it, as the short names it gives (OFT spec §6.3):
+    /// `node_missing`, `safe_mode`, `crashed`, or a name Grid does not know. A console
+    /// turns the ones it knows into words. Empty when the timer knows of nothing wrong,
+    /// while it is not connected, and on a timer that does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub timer_problems: Vec<String>,
+    /// The address of the timer's own page, where its network, wiring and firmware are
+    /// set. Absent until the timer has said, and on a timer with no such page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub manage_url: Option<String>,
+    /// Why this timer's channels could not be made the same as the primary's, in words.
+    /// Only for a timer that is an alternate or at a split gate in the timing profile in
+    /// use (`docs/primitives.md` §12.1). Absent when they are the same, when nothing has
+    /// been tried, and on every other timer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub follow_problem: Option<String>,
 }
 
 /// Who may change a timer's settings.
@@ -435,7 +460,7 @@ fn controlled(timer: &Timer, holder: &str) -> TimerError {
         format!("\u{201c}{holder}\u{201d} has")
     };
     TimerError::Controlled(format!(
-        "{who} control of {}, so Grid cannot change it. Open the timer's own page and give control to Grid.",
+        "{who} control of {}, so Grid cannot change it. Open the timer's own page, give control to Grid, then close the page.",
         timer.name
     ))
 }
@@ -466,6 +491,9 @@ struct Inner {
     live: BTreeMap<AdapterId, broadcast::Sender<TimerLive>>,
     /// Timers found on the network, by the full name they advertise under.
     discovered: BTreeMap<String, DiscoveredTimer>,
+    /// Every id and address a timer has been found on the network under, since the
+    /// Director started. A timer in here that is no longer in `discovered` has gone quiet.
+    heard: BTreeSet<String>,
     /// Each timer's seat channels, as last read from it. See [`seat_channels`].
     channels: BTreeMap<AdapterId, KnownChannels>,
     /// The key each timer gave Grid while Grid has control of it (OFT spec §6.6). Every
@@ -483,11 +511,23 @@ struct KnownChannels {
     asked_at: Instant,
     /// Whether someone is asking right now, so two askers do not both go to the timer.
     asking: bool,
+    /// Whether what is known may be out of date: the timer said its settings moved, or it
+    /// connected again, or the last read failed.
+    stale: bool,
 }
 
-/// How long a timer's seat channels are taken as read before the Director asks it again.
-/// However many phones are watching, a timer is asked at most once in this long.
+/// The shortest time between two reads of a timer's seat channels. However many phones
+/// are watching, a timer is asked at most once in this long.
+///
+/// A timer that reports a `config_rev` is not asked on a clock at all (#619): it says
+/// when its settings move, and it is read then, and after it connects. Every request
+/// costs a small timer something, most of all in a race. A timer that gives no
+/// `config_rev` cannot say, so it is asked again once what is known is
+/// [`CHANNELS_OLD_AFTER`] old, and never while a race is on.
 pub const CHANNELS_MAX_AGE: Duration = Duration::from_secs(15);
+
+/// How old the channels of a timer with no `config_rev` may get before it is asked again.
+pub const CHANNELS_OLD_AFTER: Duration = Duration::from_secs(60);
 
 /// The video channel of one seat: which frequency a pilot on that seat flies on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -535,6 +575,7 @@ impl TimerDirectory {
                 status: BTreeMap::new(),
                 live: BTreeMap::new(),
                 discovered: BTreeMap::new(),
+                heard: BTreeSet::new(),
                 channels: BTreeMap::new(),
                 control_keys: BTreeMap::new(),
                 data_dir,
@@ -675,8 +716,16 @@ impl TimerDirectory {
                     .collect(),
                 asked_at: now,
                 asking: false,
+                stale: false,
             },
         );
+        // The settings list every seat the timer has. The list it gave when it connected
+        // goes stale when seats are added, and everything that asks "how many seats?"
+        // (a new heat's "Timed by", most of all) reads this one.
+        if !config.seats.is_empty() {
+            inner.status.entry(id.clone()).or_default().seats =
+                config.seats.iter().map(|seat| seat.seat.clone()).collect();
+        }
     }
 
     /// A timer's seat channels as last read. Empty when it has never answered.
@@ -702,14 +751,38 @@ impl TimerDirectory {
     /// asking, and it has not been asked within [`CHANNELS_MAX_AGE`]. A `true` answer marks
     /// the timer as being asked; the caller must end with [`note_channels`](Self::note_channels)
     /// or [`channels_not_read`](Self::channels_not_read).
-    pub fn should_ask_channels(&self, id: &AdapterId, now: Instant) -> bool {
+    ///
+    /// `race_on` is whether a race is being flown. See [`CHANNELS_MAX_AGE`] for when a
+    /// timer is asked.
+    /// Whether the timer's channels are being read right now, by anyone.
+    pub fn asking_channels(&self, id: &AdapterId) -> bool {
+        self.read()
+            .channels
+            .get(id)
+            .is_some_and(|known| known.asking)
+    }
+
+    pub fn should_ask_channels(&self, id: &AdapterId, now: Instant, race_on: bool) -> bool {
         let mut inner = self.write();
         if !inner.timers.contains_key(id) {
             return false;
         }
+        let says_when_it_changes = inner
+            .status
+            .get(id)
+            .is_some_and(|status| status.connected && status.config_rev.is_some());
         match inner.channels.get_mut(id) {
             Some(known) if known.asking => false,
             Some(known) if now.duration_since(known.asked_at) < CHANNELS_MAX_AGE => false,
+            // Nothing says it moved, and the timer would have said.
+            Some(known) if !known.stale && says_when_it_changes => false,
+            // It cannot say. Ask now and then, but not in the middle of a race.
+            Some(known)
+                if !known.stale
+                    && (race_on || now.duration_since(known.asked_at) < CHANNELS_OLD_AFTER) =>
+            {
+                false
+            }
             Some(known) => {
                 known.asking = true;
                 true
@@ -721,6 +794,7 @@ impl TimerDirectory {
                         seats: Vec::new(),
                         asked_at: now,
                         asking: true,
+                        stale: true,
                     },
                 );
                 true
@@ -735,6 +809,8 @@ impl TimerDirectory {
         if let Some(known) = self.write().channels.get_mut(id) {
             known.asked_at = now;
             known.asking = false;
+            // Still not known to be right: ask again, after the usual gap.
+            known.stale = true;
         }
     }
 
@@ -767,6 +843,7 @@ impl TimerDirectory {
     /// settings changed, or a test wants it asked.
     pub fn age_channels(&self, id: &AdapterId) {
         if let Some(known) = self.write().channels.get_mut(id) {
+            known.stale = true;
             known.asked_at = known
                 .asked_at
                 .checked_sub(CHANNELS_MAX_AGE * 2)
@@ -813,6 +890,8 @@ impl TimerDirectory {
                 moved = false;
             }
         }
+        inner.heard.extend(timer.id.clone());
+        inner.heard.insert(timer.address.clone());
         inner.discovered.insert(key.to_owned(), timer);
         drop(inner);
         if moved {
@@ -847,6 +926,36 @@ impl TimerDirectory {
     /// A timer found earlier has gone from the network.
     pub fn lost(&self, key: &str) {
         self.write().discovered.remove(key);
+    }
+
+    /// Whether a timer in the directory is being heard on the network right now.
+    ///
+    /// - `Some(true)`: it is announcing itself. It is there.
+    /// - `Some(false)`: it was heard earlier and has gone quiet. It is most likely off.
+    /// - `None`: Grid has never heard it on the network since it started, so the network
+    ///   cannot say. Discovery does not work everywhere, and a timer can be added by
+    ///   typing its address.
+    ///
+    /// A timer is matched by the id it gives itself, or by its address.
+    pub fn on_network(&self, id: &AdapterId) -> Option<bool> {
+        let inner = self.read();
+        let timer = inner.timers.get(id)?;
+        let is_it = |found_id: Option<&str>, address: &str| {
+            address == timer.address || (found_id.is_some() && found_id == timer.own_id.as_deref())
+        };
+        if inner
+            .discovered
+            .values()
+            .any(|found| is_it(found.id.as_deref(), &found.address))
+        {
+            return Some(true);
+        }
+        let heard = inner.heard.contains(&timer.address)
+            || timer
+                .own_id
+                .as_ref()
+                .is_some_and(|own| inner.heard.contains(own));
+        heard.then_some(false)
     }
 
     /// The timers found on the network, by name, each marked if a timer at its address is
@@ -905,12 +1014,31 @@ fn config_url(timer: &Timer) -> String {
     format!("http://{}/oft/v1/config", timer.address)
 }
 
+/// Why a request failed, for the log: the error and everything under it. On its own a
+/// `reqwest` error says only "error sending request"; whether the timer was slow or
+/// refused the connection is further down.
+fn why(cause: &reqwest::Error) -> String {
+    let mut said = if cause.is_timeout() {
+        format!("no answer in {} s: {cause}", TIMER_ANSWER.as_secs())
+    } else {
+        cause.to_string()
+    };
+    let mut under = std::error::Error::source(cause);
+    while let Some(next) = under {
+        said.push_str(&format!(": {next}"));
+        under = next.source();
+    }
+    said
+}
+
 /// The sentence for a timer that did not answer. The technical cause goes to the
 /// diagnostics log, not the screen: it names URLs and socket errors a director cannot act on.
 fn unreachable(timer: &Timer, cause: &reqwest::Error) -> TimerError {
     eprintln!(
-        "WARNING: timer {:?} at {} did not answer: {cause}",
-        timer.name, timer.address
+        "WARNING: timer {:?} at {} did not answer: {}",
+        timer.name,
+        timer.address,
+        why(cause)
     );
     TimerError::Unreachable(format!(
         "Could not reach {}. Check that it is switched on and on the network.",
@@ -918,38 +1046,192 @@ fn unreachable(timer: &Timer, cause: &reqwest::Error) -> TimerError {
     ))
 }
 
-/// Read a timer's settings from the timer.
-/// Read what an OFT timer says about its receivers (`GET /oft/v1/info`). A timer's `hello`
-/// carries the same list, but only once per connection, and a receiver can report in, or
-/// come back from a firmware update measuring in another unit, after that.
-pub async fn read_info(timer: &Timer) -> Result<OftInfo, TimerError> {
-    let unreachable = |e: reqwest::Error| unreachable(timer, &e);
-    crate::http::client()
-        .get(format!("http://{}/oft/v1/info", timer.address))
-        .timeout(TIMER_ANSWER)
-        .send()
-        .await
-        .map_err(unreachable)?
-        .error_for_status()
-        .map_err(unreachable)?
-        .json()
-        .await
-        .map_err(unreachable)
+/// Who a read from a timer is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// A person is looking at the answer, or just made a change and is waiting to see it
+    /// land. Worth a second and a third try.
+    Person,
+    /// Grid's own housekeeping. Tried once: the next turn asks again anyway.
+    Background,
 }
 
+/// What a read asks for, for the tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    Info,
+    Config,
+}
+
+/// The waits before a person's second and third try. They grow: a timer that did not
+/// answer is most likely busy, and asking again at once only adds to its load (#619: a
+/// timer under load resets a request after about a second).
+const READ_PAUSES: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
+
+/// After this many reads in a row have failed, the timer is taken to be struggling and
+/// nothing is tried twice until one read works again.
+const STRUGGLING_AFTER: u32 = 2;
+
+/// What Grid has asked one timer over HTTP since the tally was last taken, and how its
+/// reads have gone lately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Requests {
+    /// Reads that failed in a row, up to now.
+    strikes: u32,
+    info: u32,
+    config: u32,
+    writes: u32,
+    failed: u32,
+}
+
+static REQUESTS: std::sync::LazyLock<std::sync::Mutex<BTreeMap<AdapterId, Requests>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn requests<R>(id: &AdapterId, change: impl FnOnce(&mut Requests) -> R) -> R {
+    let mut all = REQUESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    change(all.entry(id.clone()).or_default())
+}
+
+/// Whether a timer's last reads all failed. A person's read is then tried once, like any
+/// other: three tries each time would be three times the load on a timer that is down.
+fn struggling(id: &AdapterId) -> bool {
+    requests(id, |r| r.strikes >= STRUGGLING_AFTER)
+}
+
+/// What Grid asked a timer over HTTP since this was last called, as one line for the log.
+/// `None` when it asked nothing. Whoever holds the timer's connection logs it now and
+/// then, so a log shows how hard Grid leans on a timer and how often it got no answer.
+pub fn take_request_tally(timer: &Timer) -> Option<String> {
+    let taken = requests(&timer.id, |r| {
+        let taken = *r;
+        *r = Requests {
+            strikes: r.strikes,
+            ..Requests::default()
+        };
+        taken
+    });
+    let total = taken.info + taken.config + taken.writes;
+    (total > 0).then(|| {
+        format!(
+            "timer {:?} at {}: {total} HTTP requests since the last count (info {}, settings {}, writes {}), {} failed",
+            timer.name, timer.address, taken.info, taken.config, taken.writes, taken.failed
+        )
+    })
+}
+
+/// `GET` a JSON document from a timer. A person's read is tried up to three times, with a
+/// growing wait between; a background read once. Either way a read changes nothing on the
+/// timer, so asking again is safe.
+async fn read_json<T: serde::de::DeserializeOwned>(
+    timer: &Timer,
+    url: &str,
+    asked: Asked,
+    asker: Asker,
+) -> Result<T, TimerError> {
+    let once = || async {
+        requests(&timer.id, |r| match asked {
+            Asked::Info => r.info += 1,
+            Asked::Config => r.config += 1,
+        });
+        let read = async {
+            crate::http::client()
+                .get(url)
+                .timeout(TIMER_ANSWER)
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<T>()
+                .await
+        }
+        .await;
+        requests(&timer.id, |r| match &read {
+            Ok(_) => r.strikes = 0,
+            Err(_) => {
+                r.strikes = r.strikes.saturating_add(1);
+                r.failed += 1;
+            }
+        });
+        read
+    };
+    let pauses: &[Duration] = if asker == Asker::Person && !struggling(&timer.id) {
+        &READ_PAUSES
+    } else {
+        &[]
+    };
+    let tries = pauses.len() + 1;
+    let mut tried = 1;
+    loop {
+        match once().await {
+            Ok(read) => {
+                if tried > 1 {
+                    eprintln!(
+                        "timer {:?} at {} answered on try {tried}",
+                        timer.name, timer.address
+                    );
+                }
+                return Ok(read);
+            }
+            Err(cause) if tried >= tries => return Err(unreachable(timer, &cause)),
+            Err(cause) => {
+                eprintln!(
+                    "WARNING: timer {:?} at {} did not answer (try {tried} of {tries}): {}",
+                    timer.name,
+                    timer.address,
+                    why(&cause)
+                );
+                tokio::time::sleep(pauses[tried - 1]).await;
+                tried += 1;
+            }
+        }
+    }
+}
+
+/// Read what an OFT timer says about its receivers (`GET /oft/v1/info`). A timer's `hello`
+/// carries the same list, but only once per connection, and a receiver can report in, or
+/// come back from a firmware update measuring in another unit, after that. Tried once.
+pub async fn read_info(timer: &Timer) -> Result<OftInfo, TimerError> {
+    let url = format!("http://{}/oft/v1/info", timer.address);
+    read_json(timer, &url, Asked::Info, Asker::Background).await
+}
+
+/// Read a timer's settings for Grid's own housekeeping. Tried once.
 async fn read_config(timer: &Timer) -> Result<OftConfig, TimerError> {
-    let unreachable = |e: reqwest::Error| unreachable(timer, &e);
-    crate::http::client()
-        .get(config_url(timer))
-        .timeout(TIMER_ANSWER)
-        .send()
-        .await
-        .map_err(unreachable)?
-        .error_for_status()
-        .map_err(unreachable)?
-        .json()
-        .await
-        .map_err(unreachable)
+    read_json(timer, &config_url(timer), Asked::Config, Asker::Background).await
+}
+
+/// Read a timer's settings for a person who is looking at them, or waiting to see a
+/// change land. When the timer's stream is up, "check that it is switched on" is the
+/// wrong thing to say: the timer is there and did not answer this one request. And when
+/// something else is on its stream too, that is the likely reason, so it is named.
+async fn read_config_shown(
+    directory: &TimerDirectory,
+    timer: &Timer,
+) -> Result<OftConfig, TimerError> {
+    let read = read_json(timer, &config_url(timer), Asked::Config, Asker::Person).await;
+    let status = directory.status(&timer.id);
+    match read {
+        Err(TimerError::Unreachable(_)) if status.connected => {
+            Err(TimerError::Unreachable(busy(timer, status.other_clients)))
+        }
+        other => other,
+    }
+}
+
+/// The sentence for a timer whose stream is up and that did not answer a request.
+fn busy(timer: &Timer, other_clients: Option<u32>) -> String {
+    match other_clients {
+        Some(others) if others > 0 => format!(
+            "{} is connected but too busy to answer. Something else is connected to it too. \
+             If the timer's own page is open in a browser, close it, then try again.",
+            timer.name
+        ),
+        _ => format!(
+            "{} is connected but too busy to answer. Wait a moment, then try again.",
+            timer.name
+        ),
+    }
 }
 
 /// The header a write carries while a claim holds control of the timer (OFT spec §6.6).
@@ -974,6 +1256,7 @@ async fn send_write(
     body: Option<&OftConfig>,
 ) -> Result<reqwest::Response, TimerError> {
     let send = |key: Option<String>| {
+        requests(&timer.id, |r| r.writes += 1);
         let mut request = crate::http::client()
             .request(method.clone(), url.clone())
             .timeout(TIMER_ANSWER);
@@ -1053,7 +1336,8 @@ async fn write_config(
     if !response.status().is_success() {
         return Err(refusal(timer, response).await);
     }
-    let now = read_config(timer).await?;
+    // The person who made the change is waiting to see it land.
+    let now = read_config_shown(directory, timer).await?;
     if &now != config {
         return Err(TimerError::NotTaken);
     }
@@ -1171,6 +1455,8 @@ pub async fn delete_timer(
     if let Err(e) = registry.library().forget_timer(&timer_id) {
         eprintln!("WARNING: the removed timer's profiles could not be cleared: {e}");
     }
+    // And out of every event's own timing, so no heat is flown on a timer that is gone.
+    crate::timing::forget_timer_in_events(&registry, &timer_id);
     Ok(StatusCode::OK)
 }
 
@@ -1186,7 +1472,7 @@ pub async fn get_timer_config(
     if timer.kind != TimerKind::Oft {
         return Err(TimerError::NotBuilt.into());
     }
-    let config: TimerConfig = read_config(&timer).await?.into();
+    let config: TimerConfig = read_config_shown(&registry.timers(), &timer).await?.into();
     registry
         .timers()
         .note_channels(&timer_id, &config, Instant::now());
@@ -1196,15 +1482,17 @@ pub async fn get_timer_config(
 /// A timer's seat channels: which frequency each switched-on seat is on.
 ///
 /// The answer comes from what the Director last read from the timer. The timer itself is
-/// asked at most once in [`CHANNELS_MAX_AGE`], whoever is asking and however often, so a
-/// field full of phones costs the timer nothing. A timer that does not answer keeps the
+/// asked only when its settings may have moved (see [`CHANNELS_MAX_AGE`]), whoever is
+/// asking and however often, so a field full of phones costs the timer nothing. A timer that does not answer keeps the
 /// channels it last gave. Only an OFT timer says its channels.
 pub async fn seat_channels(registry: &EventRegistry, timer_id: &AdapterId) -> Vec<SeatChannel> {
     let directory = registry.timers();
     let Some(timer) = directory.get(timer_id) else {
         return Vec::new();
     };
-    if timer.kind == TimerKind::Oft && directory.should_ask_channels(timer_id, Instant::now()) {
+    if timer.kind == TimerKind::Oft
+        && directory.should_ask_channels(timer_id, Instant::now(), registry.race_on())
+    {
         match read_config(&timer).await {
             Ok(config) => directory.note_channels(timer_id, &config.into(), Instant::now()),
             Err(_) => directory.channels_not_read(timer_id, Instant::now()),
@@ -1248,7 +1536,7 @@ pub async fn apply_config(
     // Said before anything is read, so a director is not told about a typing mistake in a
     // change the timer would refuse anyway.
     may_write(&registry.timers(), &timer)?;
-    let config = body.to_oft(&read_config(&timer).await?)?;
+    let config = body.to_oft(&read_config_shown(&registry.timers(), &timer).await?)?;
     let written = write_config(&registry.timers(), &timer, &config).await?;
     // A timer that can keep its settings is asked to, every time: after "Apply" the timer
     // is set, and a power cycle at the field must not quietly put its defaults back.
@@ -1259,7 +1547,169 @@ pub async fn apply_config(
     registry
         .timers()
         .note_channels(timer_id, &written, Instant::now());
+    // The primary's channels are every other timer's channels.
+    let leads = crate::timing::open_events_timing(registry)
+        .is_some_and(|timing| timing.primary.as_ref() == Some(timer_id));
+    if leads {
+        spawn_channel_sync(registry);
+    }
     Ok(written)
+}
+
+/// The frequency a seat nobody has set starts on, in MHz.
+const UNSET_FREQ_MHZ: u32 = 5800;
+
+/// A following timer's settings with the primary's channels put on them: seat 2 here is
+/// on the channel of seat 2 there, and switched on only if that one is.
+///
+/// `channels` is each switched-on seat of the primary, by its number counted from 1.
+/// Everything else the timer has is kept: its thresholds (the two timers stand in
+/// different places), its cooldown, its pass window. A seat the primary does not use is
+/// switched off, not removed, so its threshold is still there when it is used again.
+/// `most` is the most seats the timer can serve, when it says.
+fn following(channels: &BTreeMap<u32, u32>, now: &OftConfig, most: Option<usize>) -> OftConfig {
+    let highest = channels.keys().next_back().copied().unwrap_or(0) as usize;
+    let has = now
+        .seats
+        .iter()
+        .map(|seat| seat.seat as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let count = highest.max(has).min(most.unwrap_or(usize::MAX).max(has));
+    let seats = (0..count as u32)
+        .map(|index| {
+            let was = now.seats.iter().find(|seat| seat.seat == index);
+            let channel = channels.get(&(index + 1)).copied();
+            OftSeatConfig {
+                seat: index,
+                freq_mhz: channel
+                    .or(was.map(|seat| seat.freq_mhz))
+                    .unwrap_or(UNSET_FREQ_MHZ),
+                enabled: channel.is_some(),
+                threshold: was.and_then(|seat| seat.threshold),
+            }
+        })
+        .collect();
+    OftConfig {
+        seats,
+        ..now.clone()
+    }
+}
+
+/// Put the primary's channels on every timer that follows it: the alternates and the
+/// split-gate timers of the open event's timing (`docs/primitives.md` §12.1).
+///
+/// Seats line up by number: seat 2 is seat 2 on every timer. Each connected follower is
+/// read; where its channels differ it is written and read back, as every write to a
+/// timer is. A follower that cannot be set gets the reason on its status. Nothing is
+/// written while the primary's channels are not known: a primary that is switched off
+/// must not switch every other timer's seats off.
+pub async fn sync_channels(registry: &EventRegistry) {
+    let directory = registry.timers();
+    let profile = crate::timing::open_events_timing(registry)
+        .map(|timing| crate::timing::TimingProfileRequest::of("event", &timing));
+    let profile = profile.as_ref();
+    let followers: Vec<AdapterId> = profile
+        .map(|profile| profile.followers().into_iter().cloned().collect())
+        .unwrap_or_default();
+    // A timer that follows nothing has no such problem.
+    for view in directory.list() {
+        if view.status.follow_problem.is_some() && !followers.contains(&view.timer.id) {
+            directory.report(&view.timer.id, |status| status.follow_problem = None);
+        }
+    }
+    let Some(primary) = profile.and_then(|profile| profile.primary.clone()) else {
+        return;
+    };
+    if followers.is_empty() {
+        return;
+    }
+    let primary_seats = directory.status(&primary).seats;
+    let mut known = seat_channels(registry, &primary).await;
+    // Someone else may be reading the primary's channels this moment (it has just
+    // connected, or a page asked). Then nothing is known yet and nobody is asked twice.
+    // Wait for that read rather than give up: nothing would call this again when it lands.
+    let give_up = Instant::now() + TIMER_ANSWER + Duration::from_secs(1);
+    while known.is_empty() && directory.asking_channels(&primary) && Instant::now() < give_up {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        known = seat_channels(registry, &primary).await;
+    }
+    let channels: BTreeMap<u32, u32> = known
+        .into_iter()
+        .filter_map(|channel| {
+            Some((
+                crate::timing::seat_number(&primary_seats, &channel.seat)?,
+                channel.freq_mhz,
+            ))
+        })
+        .collect();
+    if channels.is_empty() {
+        return;
+    }
+    let primary_name = directory
+        .get(&primary)
+        .map_or_else(|| "the primary".to_owned(), |timer| timer.name);
+    for id in followers {
+        let Some(timer) = directory.get(&id) else {
+            continue;
+        };
+        let status = directory.status(&id);
+        if !status.connected {
+            continue;
+        }
+        let outcome = async {
+            if timer.kind != TimerKind::Oft {
+                return Err(format!(
+                    "Grid cannot set this timer's channels. Set them to match {primary_name}."
+                ));
+            }
+            let words = |e: TimerError| ProtocolError::from(e).message;
+            let now = read_config(&timer).await.map_err(words)?;
+            // Only a timer that needs more seats than it has is asked how many it can
+            // serve.
+            let highest = channels.keys().next_back().copied().unwrap_or(0) as usize;
+            let most = if highest > now.seats.len() {
+                read_info(&timer).await.ok().and_then(|info| {
+                    info.nodes
+                        .iter()
+                        .map(|node| node.max_seats.map(|n| n as usize))
+                        .sum::<Option<usize>>()
+                })
+            } else {
+                None
+            };
+            let wanted = following(&channels, &now, most);
+            let short = wanted.seats.len() < highest;
+            if wanted != now {
+                let written = write_config(&directory, &timer, &wanted)
+                    .await
+                    .map_err(words)?;
+                if status.keeps_settings {
+                    keep_config(&directory, &timer).await.map_err(words)?;
+                }
+                directory.note_channels(&id, &written.into(), Instant::now());
+            }
+            if short {
+                return Err(format!(
+                    "It has {} of {primary_name}'s {highest} seats. The other seats get nothing from it.",
+                    wanted.seats.len()
+                ));
+            }
+            Ok(())
+        }
+        .await;
+        directory.report(&id, |status| status.follow_problem = outcome.err());
+    }
+}
+
+/// Bring the following timers' channels into step with the primary's, in the background.
+/// Called whenever either side may have changed: the primary's settings were written, the
+/// timing profile changed, or a timer connected or had its settings changed.
+pub fn spawn_channel_sync(registry: &EventRegistry) {
+    let registry = registry.clone();
+    tokio::spawn(async move {
+        sync_channels(&registry).await;
+    });
 }
 
 /// Put the event's pass window on every timer that can take one, and note on each what it
@@ -1328,6 +1778,10 @@ pub fn spawn_pass_window_sync(registry: &EventRegistry) {
     tokio::spawn(async move {
         let window_ms = open_events_pass_window(&registry);
         sync_pass_window(&registry, window_ms).await;
+        // The same moments are when a following timer's channels may have fallen out of
+        // step with the primary's (a timer connected, or its settings moved). One after
+        // the other, so the two never write to one timer at once.
+        sync_channels(&registry).await;
     });
 }
 
@@ -1439,6 +1893,40 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_says_whether_a_timer_is_heard_on_the_network() {
+        let directory = TimerDirectory::new(None);
+        let gate = directory
+            .create(&request("Gate", "10.0.0.5:7270"))
+            .unwrap()
+            .id;
+        let found = |address: &str, id: Option<&str>| DiscoveredTimer {
+            name: "oft-gate".into(),
+            id: id.map(str::to_owned),
+            address: address.into(),
+            seats: None,
+            added: false,
+        };
+        // Never heard: the network cannot say. A timer that is not in the directory: nothing.
+        assert_eq!(directory.on_network(&gate), None);
+        assert_eq!(directory.on_network(&AdapterId("nope".into())), None);
+        // Another timer being heard says nothing about this one.
+        directory.found(
+            "other._oft._tcp.local.",
+            found("10.0.0.9:7270", Some("oft-other")),
+        );
+        assert_eq!(directory.on_network(&gate), None);
+        // Heard at its address.
+        directory.found("gate._oft._tcp.local.", found("10.0.0.5:7270", None));
+        assert_eq!(directory.on_network(&gate), Some(true));
+        // Gone quiet: it was heard, and is not now.
+        directory.lost("gate._oft._tcp.local.");
+        assert_eq!(directory.on_network(&gate), Some(false));
+        // Back.
+        directory.found("gate._oft._tcp.local.", found("10.0.0.5:7270", None));
+        assert_eq!(directory.on_network(&gate), Some(true));
+    }
+
+    #[test]
     fn a_timer_is_asked_for_its_channels_once_and_then_not_again_for_a_while() {
         let directory = TimerDirectory::new(None);
         let gate = directory
@@ -1447,22 +1935,67 @@ mod tests {
             .id;
         let start = Instant::now();
         assert!(
-            directory.should_ask_channels(&gate, start),
+            directory.should_ask_channels(&gate, start, false),
             "never asked: ask"
         );
         // While that asker is at it, nobody else goes to the timer.
         for _ in 0..50 {
-            assert!(!directory.should_ask_channels(&gate, start));
+            assert!(!directory.should_ask_channels(&gate, start, false));
         }
         directory.note_channels(&gate, &settings(&[Some(5658)]), start);
-        // Fresh: not asked again, right up to the limit.
-        assert!(!directory.should_ask_channels(&gate, start));
-        let nearly = start + CHANNELS_MAX_AGE - Duration::from_millis(1);
-        assert!(!directory.should_ask_channels(&gate, nearly));
-        // Old: one asker goes, and only one.
-        let later = start + CHANNELS_MAX_AGE;
-        assert!(directory.should_ask_channels(&gate, later));
-        assert!(!directory.should_ask_channels(&gate, later));
+        // Fresh: not asked again, right up to the limit. This timer gives no `config_rev`,
+        // so it cannot say when its settings move and is asked again now and then.
+        assert!(!directory.should_ask_channels(&gate, start, false));
+        let nearly = start + CHANNELS_OLD_AFTER - Duration::from_millis(1);
+        assert!(!directory.should_ask_channels(&gate, nearly, false));
+        // Old: one asker goes, and only one. But never in the middle of a race.
+        let later = start + CHANNELS_OLD_AFTER;
+        assert!(!directory.should_ask_channels(&gate, later, true));
+        assert!(directory.should_ask_channels(&gate, later, false));
+        assert!(!directory.should_ask_channels(&gate, later, false));
+    }
+
+    #[test]
+    fn a_timer_that_says_when_its_settings_move_is_not_asked_on_a_clock() {
+        let directory = TimerDirectory::new(None);
+        let gate = directory
+            .create(&request("Gate", "10.0.0.5:7270"))
+            .unwrap()
+            .id;
+        directory.report(&gate, |status| {
+            status.connected = true;
+            status.config_rev = Some(4);
+        });
+        let start = Instant::now();
+        assert!(
+            directory.should_ask_channels(&gate, start, false),
+            "never asked: ask"
+        );
+        directory.note_channels(&gate, &settings(&[Some(5658)]), start);
+        // An hour of phones asking, race or no race: the timer is left alone.
+        for minutes in 1..=60 {
+            let at = start + Duration::from_secs(60 * minutes);
+            assert!(!directory.should_ask_channels(&gate, at, false));
+            assert!(!directory.should_ask_channels(&gate, at, true));
+        }
+        // Its settings moved (or it connected again): asked once, even in a race, since a
+        // pilot on the wrong channel is worse than one request.
+        let hour = start + Duration::from_secs(3600);
+        directory.age_channels(&gate);
+        assert!(directory.should_ask_channels(&gate, hour, true));
+        assert!(!directory.should_ask_channels(&gate, hour, true));
+        // The read fails. It is tried again after the usual gap, not at once, and it is
+        // still owed.
+        directory.channels_not_read(&gate, hour);
+        assert!(!directory.should_ask_channels(&gate, hour + Duration::from_secs(1), false));
+        assert!(directory.should_ask_channels(&gate, hour + CHANNELS_MAX_AGE, false));
+        directory.note_channels(&gate, &settings(&[Some(5800)]), hour + CHANNELS_MAX_AGE);
+        // Read: left alone again.
+        assert!(!directory.should_ask_channels(&gate, hour + Duration::from_secs(7200), false));
+        // While it is not connected nothing says its settings did not move, so it falls
+        // back to being asked now and then.
+        directory.report(&gate, |status| status.connected = false);
+        assert!(directory.should_ask_channels(&gate, hour + Duration::from_secs(7200), false));
     }
 
     #[test]
@@ -1474,8 +2007,8 @@ mod tests {
             .id;
         let start = Instant::now();
         directory.note_channels(&gate, &settings(&[Some(5658)]), start);
-        let later = start + CHANNELS_MAX_AGE;
-        assert!(directory.should_ask_channels(&gate, later));
+        let later = start + CHANNELS_OLD_AFTER;
+        assert!(directory.should_ask_channels(&gate, later, false));
         directory.channels_not_read(&gate, later);
         assert_eq!(
             directory.known_channels(&gate)[0].freq_mhz,
@@ -1483,19 +2016,19 @@ mod tests {
             "the old answer stands"
         );
         assert!(
-            !directory.should_ask_channels(&gate, later),
+            !directory.should_ask_channels(&gate, later, false),
             "not asked again at once"
         );
-        assert!(directory.should_ask_channels(&gate, later + CHANNELS_MAX_AGE));
+        assert!(directory.should_ask_channels(&gate, later + CHANNELS_MAX_AGE, false));
         // A timer that has never answered: nothing known, and the same patience.
         let dead = directory
             .create(&request("Dead", "10.0.0.6:7270"))
             .unwrap()
             .id;
-        assert!(directory.should_ask_channels(&dead, start));
+        assert!(directory.should_ask_channels(&dead, start, false));
         directory.channels_not_read(&dead, start);
         assert!(directory.known_channels(&dead).is_empty());
-        assert!(!directory.should_ask_channels(&dead, start));
+        assert!(!directory.should_ask_channels(&dead, start, false));
     }
 
     #[test]
@@ -1513,17 +2046,17 @@ mod tests {
         directory.note_channels(&gate, &settings(&[Some(5658)]), now);
         assert!(directory.known_channels(&other).is_empty());
         assert!(
-            directory.should_ask_channels(&other, now),
+            directory.should_ask_channels(&other, now, false),
             "the other timer is its own"
         );
         directory.delete(&gate).unwrap();
         assert!(directory.known_channels(&gate).is_empty());
         // A timer that is not in the directory is never asked and never remembered.
-        assert!(!directory.should_ask_channels(&gate, now));
+        assert!(!directory.should_ask_channels(&gate, now, false));
         directory.note_channels(&gate, &settings(&[Some(5658)]), now);
         assert!(directory.known_channels(&gate).is_empty());
         let unknown = AdapterId("no-such-timer".into());
-        assert!(!directory.should_ask_channels(&unknown, now));
+        assert!(!directory.should_ask_channels(&unknown, now, false));
         assert!(directory.known_channels(&unknown).is_empty());
         directory.channels_not_read(&unknown, now);
         directory.age_channels(&unknown);
@@ -1538,9 +2071,9 @@ mod tests {
             .id;
         let now = Instant::now();
         directory.note_channels(&gate, &settings(&[Some(5658)]), now);
-        assert!(!directory.should_ask_channels(&gate, now));
+        assert!(!directory.should_ask_channels(&gate, now, false));
         directory.age_channels(&gate);
-        assert!(directory.should_ask_channels(&gate, now));
+        assert!(directory.should_ask_channels(&gate, now, false));
     }
 
     #[test]
@@ -2204,6 +2737,135 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
         )
+    }
+
+    /// A fake OFT timer whose first `failures` answers to a settings read are errors. Gives
+    /// its `host:port` and how often it was asked.
+    async fn fake_flaky_timer(failures: u32) -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        use std::sync::atomic::Ordering;
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let read = {
+            let asked = asked.clone();
+            move || {
+                let asked = asked.clone();
+                async move {
+                    if asked.fetch_add(1, Ordering::SeqCst) < failures {
+                        return (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "seats": [{"seat": 0, "freq_mhz": 5800, "enabled": true}],
+                            "threshold": {"mode": "auto", "snr_enter": 150, "hysteresis": 50},
+                            "min_lap_ms": 2000,
+                        })),
+                    )
+                }
+            }
+        };
+        let app = axum::Router::new().route("/oft/v1/config", axum::routing::get(read));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr.to_string(), asked)
+    }
+
+    #[tokio::test]
+    async fn a_person_s_read_is_tried_again_with_a_growing_wait_and_a_struggling_timer_once() {
+        use std::sync::atomic::Ordering;
+        // Two lost answers, then a good one: the director sees the settings, not an error.
+        let registry = EventRegistry::new(None).unwrap();
+        let (address, asked) = fake_flaky_timer(2).await;
+        let timer = registry
+            .timers()
+            .create(&request("Gate", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        let started = Instant::now();
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        // It backed off between the tries: half a second, then a second and a half.
+        assert!(started.elapsed() >= READ_PAUSES[0] + READ_PAUSES[1]);
+
+        // A timer that never answers is asked three times, then given up on.
+        let (address, asked) = fake_flaky_timer(u32::MAX).await;
+        let timer = registry
+            .timers()
+            .create(&request("Spare", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        // Its stream is not up, so it may well be off.
+        assert_eq!(
+            body["message"],
+            "Could not reach Spare. Check that it is switched on and on the network."
+        );
+
+        // It is struggling now. The next person's read is one request, not three more.
+        registry
+            .timers()
+            .report(&timer.id, |status| status.connected = true);
+        let (status, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        // With its stream up it is plainly on: the words say busy.
+        assert_eq!(
+            body["message"],
+            "Spare is connected but too busy to answer. Wait a moment, then try again."
+        );
+        // And when something else is on its stream, that is named as the likely cause.
+        registry
+            .timers()
+            .report(&timer.id, |status| status.other_clients = Some(1));
+        let (_, body) = call(&registry, "GET", &uri, None).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            body["message"],
+            "Spare is connected but too busy to answer. Something else is connected to it too. If the timer's own page is open in a browser, close it, then try again."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_works_ends_the_struggle_and_background_reads_are_tried_once() {
+        use std::sync::atomic::Ordering;
+        let registry = EventRegistry::new(None).unwrap();
+        // Three failures (one person's read, all three tries), then it answers.
+        let (address, asked) = fake_flaky_timer(3).await;
+        let timer = registry
+            .timers()
+            .create(&request("Gate", &address))
+            .unwrap();
+        let uri = format!("/timers/{}/config", timer.id.0);
+        assert_eq!(
+            call(&registry, "GET", &uri, None).await.0,
+            StatusCode::CONFLICT
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert!(struggling(&timer.id));
+        // The next read works on its one try, and the timer is no longer struggling.
+        assert_eq!(call(&registry, "GET", &uri, None).await.0, StatusCode::OK);
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+        assert!(!struggling(&timer.id));
+
+        // A background read (the channels phones ask for) goes to the timer once, even
+        // when the timer is well.
+        let (address, asked) = fake_flaky_timer(1).await;
+        let timer = registry
+            .timers()
+            .create(&request("Spare", &address))
+            .unwrap();
+        assert!(seat_channels(&registry, &timer.id).await.is_empty());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        // The tally says what was asked, once, and then starts again.
+        let tally = take_request_tally(&timer).unwrap();
+        assert!(tally.contains("1 HTTP requests"), "{tally}");
+        assert!(tally.contains("settings 1"), "{tally}");
+        assert!(tally.ends_with("1 failed"), "{tally}");
+        assert_eq!(take_request_tally(&timer), None);
     }
 
     async fn with_timer(kind: Fake) -> (EventRegistry, String) {
@@ -2938,5 +3600,741 @@ mod tests {
         );
         assert_eq!(fake.refused.load(Ordering::SeqCst), 2);
         assert_eq!(fake.writes.load(Ordering::SeqCst), 0);
+    }
+
+    // --- Timing profiles and following timers (`docs/primitives.md` §12.1) -----------
+
+    fn oft(seats: &[(u32, u32, bool, Option<OftThreshold>)]) -> OftConfig {
+        OftConfig {
+            seats: seats
+                .iter()
+                .map(|(seat, freq_mhz, enabled, threshold)| OftSeatConfig {
+                    seat: *seat,
+                    freq_mhz: *freq_mhz,
+                    enabled: *enabled,
+                    threshold: *threshold,
+                })
+                .collect(),
+            threshold: OftThreshold::Auto {
+                snr_enter: 150,
+                hysteresis: 50,
+            },
+            min_lap_ms: 1500,
+            exit_hold_ms: Some(40),
+            pass_window_ms: Some(250),
+        }
+    }
+
+    fn channels(of: &[(u32, u32)]) -> BTreeMap<u32, u32> {
+        of.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_follower_takes_the_primarys_channels_and_keeps_everything_else() {
+        let own = Some(OftThreshold::Manual {
+            enter: 700,
+            exit: 600,
+        });
+        let now = oft(&[(0, 5705, true, None), (1, 5745, true, own)]);
+        let wanted = following(&channels(&[(1, 5658), (2, 5917)]), &now, None);
+        assert_eq!(wanted, oft(&[(0, 5658, true, None), (1, 5917, true, own)]));
+        // Its own threshold, cooldown, exit hold and pass window are as they were.
+        assert_eq!(wanted.min_lap_ms, 1500);
+        assert_eq!(wanted.exit_hold_ms, Some(40));
+        assert_eq!(wanted.pass_window_ms, Some(250));
+    }
+
+    #[test]
+    fn a_follower_already_in_step_is_left_exactly_as_it_is() {
+        let now = oft(&[(0, 5658, true, None), (1, 5917, true, None)]);
+        assert_eq!(
+            following(&channels(&[(1, 5658), (2, 5917)]), &now, None),
+            now
+        );
+    }
+
+    #[test]
+    fn a_seat_the_primary_has_off_is_switched_off_and_keeps_its_channel_and_threshold() {
+        let own = Some(OftThreshold::Manual {
+            enter: 700,
+            exit: 600,
+        });
+        let now = oft(&[
+            (0, 5658, true, None),
+            (1, 5745, true, own),
+            (2, 5880, true, None),
+        ]);
+        // The primary has seats 1 and 3 on; seat 2 is off there.
+        let wanted = following(&channels(&[(1, 5658), (3, 5917)]), &now, None);
+        assert_eq!(
+            wanted,
+            oft(&[
+                (0, 5658, true, None),
+                (1, 5745, false, own),
+                (2, 5917, true, None)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_follower_with_fewer_seats_is_given_more_up_to_what_it_can_serve() {
+        let now = oft(&[(0, 5658, true, None)]);
+        let primary = channels(&[(1, 5658), (2, 5695), (3, 5732), (4, 5769)]);
+        // It does not say how many it can serve: it is asked for all of them.
+        assert_eq!(following(&primary, &now, None).seats.len(), 4);
+        // It can serve two.
+        let two = following(&primary, &now, Some(2));
+        assert_eq!(two, oft(&[(0, 5658, true, None), (1, 5695, true, None)]));
+        // It says it can serve fewer than it already has: none is taken away.
+        let has_three = oft(&[(0, 1, true, None), (1, 2, true, None), (2, 3, true, None)]);
+        assert_eq!(following(&primary, &has_three, Some(1)).seats.len(), 3);
+    }
+
+    #[test]
+    fn a_follower_with_more_seats_than_the_primary_has_the_rest_switched_off() {
+        let now = oft(&[
+            (0, 5800, true, None),
+            (1, 5658, true, None),
+            (2, 5917, true, None),
+        ]);
+        let wanted = following(&channels(&[(1, 5740)]), &now, None);
+        assert_eq!(
+            wanted,
+            oft(&[
+                (0, 5740, true, None),
+                (1, 5658, false, None),
+                (2, 5917, false, None)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_gap_in_a_followers_seats_is_filled_with_a_seat_that_is_off() {
+        // It has seats 0 and 2 only. The primary uses seat 3.
+        let now = oft(&[(0, 5800, true, None), (2, 5917, true, None)]);
+        let wanted = following(&channels(&[(3, 5880)]), &now, None);
+        assert_eq!(
+            wanted,
+            oft(&[
+                (0, 5800, false, None),
+                (1, UNSET_FREQ_MHZ, false, None),
+                (2, 5880, true, None)
+            ])
+        );
+    }
+
+    fn timing_body(name: &str, primary: Option<&AdapterId>) -> serde_json::Value {
+        match primary {
+            Some(primary) => serde_json::json!({"name": name, "primary": primary}),
+            None => serde_json::json!({"name": name}),
+        }
+    }
+
+    fn two_timers() -> (EventRegistry, AdapterId, AdapterId) {
+        let registry = EventRegistry::new(None).unwrap();
+        let gate = registry
+            .timers()
+            .create(&request("Gate", "10.0.0.1:7270"))
+            .unwrap()
+            .id;
+        let far = registry
+            .timers()
+            .create(&request("Far end", "10.0.0.2:7270"))
+            .unwrap()
+            .id;
+        (registry, gate, far)
+    }
+
+    #[tokio::test]
+    async fn timing_profiles_are_saved_changed_chosen_and_removed() {
+        let (registry, gate, far) = two_timers();
+        let (status, empty) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(empty, serde_json::json!({"profiles": []}));
+
+        // The first one saved is put in use.
+        let body = timing_body(" Field ", Some(&gate));
+        let (status, field) = call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{field}");
+        assert_eq!(field["name"], "Field");
+        assert_eq!(field["speed_unit"], "Kmh");
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["active"], field["id"]);
+
+        // A second one is saved and is not.
+        let body = timing_body("Garage", None);
+        let (status, garage) = call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{garage}");
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["active"], field["id"]);
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 2);
+
+        // Change the first: an alternate would need a part of its own, a split gate and a
+        // trap from the start/finish to it, shown in mph.
+        let path = format!("/timing/profiles/{}", field["id"].as_str().unwrap());
+        let full = serde_json::json!({
+            "name": "Field",
+            "primary": gate,
+            "splits": [{"name": "", "timers": [far]}],
+            "traps": [{"name": "Straight", "from": 0, "to": 1, "distance_mm": 25_000}],
+            "speed_unit": "Mph",
+        });
+        let (status, changed) = call(&registry, "PUT", &path, Some(full)).await;
+        assert_eq!(status, StatusCode::OK, "{changed}");
+        assert_eq!(changed["splits"][0]["name"], "Split 1");
+        assert_eq!(changed["speed_unit"], "Mph");
+        assert_eq!(changed["id"], field["id"]);
+
+        // Choose the other, then none.
+        let choose = serde_json::json!({"profile": garage["id"]});
+        let (status, now) = call(&registry, "PUT", "/timing/active", Some(choose)).await;
+        assert_eq!(status, StatusCode::OK, "{now}");
+        assert_eq!(now["active"], garage["id"]);
+        let (status, now) = call(
+            &registry,
+            "PUT",
+            "/timing/active",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(now.get("active").is_none());
+
+        // Removing the one in use leaves none in use; removing another leaves it be.
+        let choose = serde_json::json!({"profile": field["id"]});
+        call(&registry, "PUT", "/timing/active", Some(choose)).await;
+        let other = format!("/timing/profiles/{}", garage["id"].as_str().unwrap());
+        let (status, _) = call(&registry, "DELETE", &other, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["active"], field["id"]);
+        let (status, _) = call(&registry, "DELETE", &path, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed, serde_json::json!({"profiles": []}));
+    }
+
+    #[tokio::test]
+    async fn a_timing_profile_that_does_not_hold_together_is_refused_with_the_reason() {
+        let (registry, gate, far) = two_timers();
+        let refused = |body: serde_json::Value| {
+            let registry = registry.clone();
+            async move {
+                let (status, said) = call(&registry, "POST", "/timing/profiles", Some(body)).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+                said["message"].as_str().unwrap().to_owned()
+            }
+        };
+        assert_eq!(refused(timing_body("  ", None)).await, "It needs a name.");
+        assert_eq!(
+            refused(serde_json::json!({"name": "A", "primary": gate, "alternates": [gate]})).await,
+            "A timer can have one part only."
+        );
+        assert_eq!(
+            refused(serde_json::json!({"name": "A", "primary": "nobody"})).await,
+            "A timer in this profile is not on the Timers page."
+        );
+        assert_eq!(
+            refused(serde_json::json!({"name": "A", "alternates": [far]})).await,
+            "Choose the primary timer first."
+        );
+        assert_eq!(
+            refused(serde_json::json!({
+                "name": "A", "primary": gate,
+                "splits": [{"name": "S", "timers": [far]}],
+                "traps": [{"name": "", "from": 1, "to": 1, "distance_mm": 5}],
+            }))
+            .await,
+            "A speed trap needs two different gates."
+        );
+        // Nothing was saved along the way.
+        assert!(registry.library().timing().profiles.is_empty());
+
+        // A name another profile has is refused too, whatever its case, on save and on
+        // change. A profile may keep its own name.
+        let (_, field) = call(
+            &registry,
+            "POST",
+            "/timing/profiles",
+            Some(timing_body("Field", None)),
+        )
+        .await;
+        let (status, said) = call(
+            &registry,
+            "POST",
+            "/timing/profiles",
+            Some(timing_body("field ", None)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        let (_, garage) = call(
+            &registry,
+            "POST",
+            "/timing/profiles",
+            Some(timing_body("Garage", None)),
+        )
+        .await;
+        let path = format!("/timing/profiles/{}", garage["id"].as_str().unwrap());
+        let (status, _) = call(&registry, "PUT", &path, Some(timing_body("FIELD", None))).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = call(&registry, "PUT", &path, Some(timing_body("garage", None))).await;
+        assert_eq!(status, StatusCode::OK);
+        let _ = field;
+
+        // A profile that is not there.
+        let (status, _) = call(
+            &registry,
+            "PUT",
+            "/timing/profiles/nope",
+            Some(timing_body("X", None)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&registry, "DELETE", "/timing/profiles/nope", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let choose = serde_json::json!({"profile": "nope"});
+        let (status, _) = call(&registry, "PUT", "/timing/active", Some(choose)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn removing_a_timer_by_its_route_takes_it_out_of_the_timing_profiles() {
+        let (registry, gate, far) = two_timers();
+        let body = serde_json::json!({
+            "name": "Field", "primary": gate,
+            "splits": [{"name": "Far", "timers": [far]}],
+            "traps": [{"name": "T", "from": 0, "to": 1, "distance_mm": 9_000}],
+        });
+        let (status, _) = call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let (status, _) = call(&registry, "DELETE", &format!("/timers/{}", far.0), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        let profile = &listed["profiles"][0];
+        assert_eq!(profile["primary"], serde_json::json!(gate));
+        assert_eq!(profile["splits"], serde_json::json!([]));
+        assert_eq!(profile["traps"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn an_event_owns_its_timing_and_a_new_event_starts_with_a_copy_of_the_saved_one() {
+        let (registry, gate, far) = two_timers();
+        // An event made before any profile is saved has no timing.
+        let (status, bare) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Bare"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{bare}");
+        let bare = bare["id"].as_str().unwrap().to_owned();
+        let (_, state) = call(&registry, "GET", &format!("/events/{bare}/state"), None).await;
+        assert!(state.get("timing").is_none(), "{state}");
+
+        let body = serde_json::json!({
+            "name": "Field", "primary": gate,
+            "splits": [{"name": "Far", "timers": [far]}],
+        });
+        let (_, saved) = call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        // Saving a profile changes no event.
+        let (_, state) = call(&registry, "GET", &format!("/events/{bare}/state"), None).await;
+        assert!(state.get("timing").is_none(), "{state}");
+
+        // A new event starts with a copy of it.
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let event = made["id"].as_str().unwrap().to_owned();
+        let path = format!("/events/{event}/timing");
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["timing"]["primary"], serde_json::json!(gate));
+        assert_eq!(state["timing"]["splits"][0]["name"], "Far");
+
+        // The event changes its own: the far timer becomes an alternate.
+        let own = serde_json::json!({"primary": gate, "alternates": [far], "speed_unit": "Mph"});
+        let (status, said) = call(&registry, "PUT", &path, Some(own)).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["timing"]["alternates"], serde_json::json!([far]));
+        assert_eq!(state["timing"]["splits"], serde_json::json!([]));
+        assert_eq!(state["timing"]["speed_unit"], "Mph");
+        // The saved profile is as it was.
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["profiles"][0]["id"], saved["id"]);
+        assert_eq!(listed["profiles"][0]["splits"][0]["name"], "Far");
+        assert_eq!(listed["profiles"][0]["alternates"], serde_json::json!([]));
+        // No event is open, so the timers follow nothing.
+        assert!(listed.get("event").is_none(), "{listed}");
+        registry
+            .set_active(&crate::events::EventId(event.clone()))
+            .unwrap();
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["event"]["alternates"], serde_json::json!([far]));
+
+        // A timing that does not hold together is refused in a sentence, and nothing changes.
+        let twice = serde_json::json!({"primary": gate, "alternates": [gate]});
+        let (status, said) = call(&registry, "PUT", &path, Some(twice)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(said["message"], "A timer can have one part only.");
+        let (status, _) = call(
+            &registry,
+            "PUT",
+            "/events/nope/timing",
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A timer that is removed is no longer part of the open event's timing.
+        let (status, _) = call(&registry, "DELETE", &format!("/timers/{}", far.0), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, listed) = call(&registry, "GET", "/timing", None).await;
+        assert_eq!(listed["event"]["primary"], serde_json::json!(gate));
+        assert_eq!(listed["event"]["alternates"], serde_json::json!([]));
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["timing"]["alternates"], serde_json::json!([]));
+    }
+
+    /// An event with a heat timed by the event's timing, on seat numbers `seats`.
+    async fn event_timed_heat(registry: &EventRegistry, seats: &[u32]) -> String {
+        let (_, made) = call(
+            registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let event = made["id"].as_str().unwrap().to_owned();
+        let lineup: Vec<_> = seats
+            .iter()
+            .map(|seat| {
+                serde_json::json!({
+                    "adapter": "event-timing", "seat": seat.to_string(), "source": "Open",
+                })
+            })
+            .collect();
+        let heat = serde_json::json!({"Record": {"PhaseDefined": {"def": {
+            "id": "heat", "label": "Heat 1", "kind": {"Heat": {"lineup": lineup}},
+        }}}});
+        let (status, said) = call(
+            registry,
+            "POST",
+            &format!("/events/{event}/commands"),
+            Some(heat),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        event
+    }
+
+    /// The lineup the next race of the heat would be flown on, as the snapshot gives it.
+    async fn seated_on(registry: &EventRegistry, event: &str) -> Vec<(String, String)> {
+        let (_, state) = call(registry, "GET", &format!("/events/{event}/state"), None).await;
+        state["phases"][0]["lineup"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seat| {
+                (
+                    seat["adapter"].as_str().unwrap().to_owned(),
+                    seat["seat"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    async fn start(registry: &EventRegistry, event: &str) -> (StatusCode, serde_json::Value) {
+        call(
+            registry,
+            "POST",
+            &format!("/events/{event}/commands"),
+            Some(serde_json::json!({"StartRace": {"heat": "heat"}})),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn removing_the_primary_moves_every_events_heats_to_the_alternate() {
+        let (registry, gate, backup) = two_timers();
+        let body = serde_json::json!({"name": "Field", "primary": gate, "alternates": [backup]});
+        call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        // Two events, both with the copy. Only one is open.
+        let open = event_timed_heat(&registry, &[0]).await;
+        let closed = event_timed_heat(&registry, &[0]).await;
+        registry
+            .set_active(&crate::events::EventId(open.clone()))
+            .unwrap();
+        assert_eq!(
+            seated_on(&registry, &open).await,
+            vec![(gate.0.clone(), "0".into())]
+        );
+
+        let (status, _) = call(&registry, "DELETE", &format!("/timers/{}", gate.0), None).await;
+        assert_eq!(status, StatusCode::OK);
+        // Not only hidden from the pages: the heat itself is on the backup now, in the
+        // open event and in the one that is not open.
+        for event in [&open, &closed] {
+            assert_eq!(
+                seated_on(&registry, event).await,
+                vec![(backup.0.clone(), "0".into())],
+                "{event}"
+            );
+            let id = crate::events::EventId(event.clone());
+            let logged = crate::control::with_event(&registry, &id, |session| {
+                Ok(session.state().timing.clone())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(logged.primary, Some(backup.clone()));
+            assert!(logged.alternates.is_empty());
+        }
+        // And the race is started on it.
+        let (status, said) = start(&registry, &open).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+        let (_, state) = call(&registry, "GET", &format!("/events/{open}/state"), None).await;
+        assert_eq!(
+            state["races"][0]["seats"][0]["adapter"],
+            serde_json::json!(backup)
+        );
+
+        // The last timer at the start/finish goes too: the heat cannot be started, and
+        // the reason is a sentence.
+        let (status, _) = call(&registry, "DELETE", &format!("/timers/{}", backup.0), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, said) = start(&registry, &closed).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        assert!(
+            said["message"]
+                .as_str()
+                .unwrap()
+                .contains("no primary timer"),
+            "{said}"
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_timer_leaves_alone_an_event_that_names_timers_from_another_computer() {
+        use gridfpv_events::{Command, Event, EventTiming, ProfileSplit, SpeedTrap};
+        let (registry, gate, far) = two_timers();
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Brought in"})),
+        )
+        .await;
+        let id = crate::events::EventId(made["id"].as_str().unwrap().to_owned());
+        // As an import leaves it: the event's own log names timers this Director has
+        // never had, with a course set up on them.
+        let foreign = EventTiming {
+            primary: Some(AdapterId("their-gate".into())),
+            splits: vec![ProfileSplit {
+                name: "Their far end".into(),
+                timers: vec![AdapterId("their-far".into())],
+            }],
+            traps: vec![SpeedTrap {
+                name: "Straight".into(),
+                from: 0,
+                to: 1,
+                distance_mm: 20_000,
+            }],
+            ..Default::default()
+        };
+        crate::control::with_event(&registry, &id, |session| {
+            session.commands(vec![Command::Record(Box::new(Event::TimingSet {
+                timing: foreign.clone(),
+            }))])
+        })
+        .unwrap();
+        // Two timers of this Director are removed. Neither is in that event's timing.
+        for timer in [&gate, &far] {
+            let (status, _) =
+                call(&registry, "DELETE", &format!("/timers/{}", timer.0), None).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let logged = crate::control::with_event(&registry, &id, |session| {
+            Ok(session.state().timing.clone())
+        })
+        .unwrap();
+        assert_eq!(logged, Some(foreign));
+    }
+
+    #[tokio::test]
+    async fn a_heat_is_not_started_on_a_primary_that_is_gone_or_has_too_few_seats() {
+        let (registry, gate, backup) = two_timers();
+        let event = event_timed_heat(&registry, &[0, 1, 2]).await;
+        let id = crate::events::EventId(event.clone());
+        let on = |primary: &AdapterId| gridfpv_events::EventTiming {
+            primary: Some(primary.clone()),
+            ..Default::default()
+        };
+        crate::timing::set_event_timing(&registry, &id, &on(&gate)).unwrap();
+
+        // The gate has two seats. The heat uses three.
+        registry.timers().report(&gate, |status| {
+            status.seats = vec![SeatRef("0".into()), SeatRef("1".into())];
+        });
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        assert_eq!(
+            said["message"],
+            "Heat 1 uses 1 more seat than Gate has. Gate has 2."
+        );
+        // Nothing was logged: no race.
+        let (_, state) = call(&registry, "GET", &format!("/events/{event}/state"), None).await;
+        assert_eq!(state["races"], serde_json::json!([]));
+
+        // The event's timing names a timer this Director does not have, as an event
+        // brought in from another computer does. No id is in the sentence.
+        crate::timing::set_event_timing(&registry, &id, &on(&backup)).unwrap();
+        registry.timers().delete(&backup).unwrap();
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        let message = said["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("Heat 1 is timed by the event's timing"),
+            "{message}"
+        );
+        assert!(message.contains("has been removed"), "{message}");
+        assert!(!message.contains(&backup.0), "{message}");
+
+        // A primary with the seats (or one that has listed none yet) starts the race.
+        crate::timing::set_event_timing(&registry, &id, &on(&gate)).unwrap();
+        registry.timers().report(&gate, |status| {
+            status.seats = (0..4).map(|n| SeatRef(n.to_string())).collect();
+        });
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_heat_on_a_named_timer_is_not_held_to_the_events_timing() {
+        let (registry, gate, backup) = two_timers();
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let event = made["id"].as_str().unwrap().to_owned();
+        let id = crate::events::EventId(event.clone());
+        crate::timing::set_event_timing(
+            &registry,
+            &id,
+            &gridfpv_events::EventTiming {
+                primary: Some(gate.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // The gate has one seat. The heat is on the backup by name, on its seat 3.
+        registry.timers().report(&gate, |status| {
+            status.seats = vec![SeatRef("0".into())];
+        });
+        let heat = serde_json::json!({"Record": {"PhaseDefined": {"def": {
+            "id": "heat", "label": "Heat 1",
+            "kind": {"Heat": {"lineup": [{"adapter": backup, "seat": "3", "source": "Open"}]}},
+        }}}});
+        call(
+            &registry,
+            "POST",
+            &format!("/events/{event}/commands"),
+            Some(heat),
+        )
+        .await;
+        let (status, said) = start(&registry, &event).await;
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_heat_defined_and_started_in_one_go_is_told_its_other_timers() {
+        use gridfpv_events::{Command, Event, HeatSeat, PhaseDef, PhaseId, PhaseKind, SeatSource};
+        let (registry, gate, backup) = two_timers();
+        let body = serde_json::json!({"name": "Field", "primary": gate, "alternates": [backup]});
+        call(&registry, "POST", "/timing/profiles", Some(body)).await;
+        let (_, made) = call(
+            &registry,
+            "POST",
+            "/events",
+            Some(serde_json::json!({"name": "Race day"})),
+        )
+        .await;
+        let id = crate::events::EventId(made["id"].as_str().unwrap().to_owned());
+        let heat = PhaseDef {
+            id: PhaseId("heat".into()),
+            label: "Heat 1".into(),
+            parent: None,
+            kind: PhaseKind::Heat {
+                lineup: vec![HeatSeat {
+                    adapter: AdapterId::event_timing(),
+                    seat: SeatRef("0".into()),
+                    source: SeatSource::Open,
+                }],
+            },
+            format: None,
+            false_start_limit: None,
+            display_hint: None,
+            class: None,
+        };
+        // One batch: the heat does not exist until the first command is checked.
+        let started = crate::control::with_event(&registry, &id, |session| {
+            session.commands(vec![
+                Command::Record(Box::new(Event::PhaseDefined { def: heat })),
+                Command::StartRace {
+                    heat: PhaseId("heat".into()),
+                },
+            ])?;
+            Ok(session
+                .state()
+                .races
+                .iter()
+                .next()
+                .map(|race| race.setup.clone()))
+        })
+        .unwrap()
+        .expect("the race was started");
+        assert_eq!(started.lineup[0].adapter, gate);
+        let timing = started.timing.expect("the race names its alternate");
+        assert_eq!(timing.primary, gate);
+        assert_eq!(timing.alternates[0].adapter, backup);
+        assert_eq!(timing.alternates[0].seats[0].theirs, SeatRef("0".into()));
+    }
+
+    #[test]
+    fn timing_profiles_are_kept_across_a_restart_and_a_bad_file_does_not_stop_one() {
+        let dir = std::env::temp_dir().join(format!("gridfpv-timing-{}", tail()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let saved = {
+            let registry = EventRegistry::new(Some(dir.clone())).unwrap();
+            let gate = registry
+                .timers()
+                .create(&request("Gate", "10.0.0.1:7270"))
+                .unwrap()
+                .id;
+            let profile = crate::timing::TimingProfileRequest {
+                name: "Field".into(),
+                primary: Some(gate.clone()),
+                ..Default::default()
+            }
+            .checked(&[gate])
+            .unwrap();
+            registry.library().create_timing(profile).unwrap()
+        };
+        let again = EventRegistry::new(Some(dir.clone())).unwrap();
+        let now = again.library().timing();
+        assert_eq!(now.active.as_deref(), Some(saved.id.as_str()));
+        assert_eq!(now.profiles, vec![saved]);
+
+        // A file that cannot be read is treated as no profiles.
+        std::fs::write(dir.join(crate::timing::TIMING_FILE), b"{ not json").unwrap();
+        let broken = EventRegistry::new(Some(dir.clone())).unwrap();
+        assert!(broken.library().timing().profiles.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -17,6 +17,9 @@ import type {
 import type { Names } from './names.js';
 import { bestLapRun, consecutiveLaps, holeShot, type LapRun } from './overlay.js';
 import { isHeat, phaseTree } from './phases.js';
+import { livePlace } from './run.js';
+import { lapTiming, topSpeeds, type SpeedCell, type SplitCell } from './timing.js';
+import { isLap } from './laps.js';
 
 /** A phase the Results page can show, with its place in the tree spelled out. */
 export interface ResultChoice {
@@ -199,7 +202,7 @@ export function bestLapSource(races: readonly PhaseRace[], pilot: PilotId): Sour
     for (const seat of entry.view.seats) {
       if (seat.pilot !== pilot) continue;
       for (const lap of seat.laps) {
-        if (lap.restart || lap.timer_restarted) continue;
+        if (!isLap(lap)) continue;
         if (best === undefined || lap.micros < best.micros) {
           best = { micros: lap.micros, from: refOf(entry) };
         }
@@ -269,6 +272,10 @@ export interface RaceLap {
   inBestRun: boolean;
   /** The pilot's fastest lap of the race. */
   best: boolean;
+  /** The lap's split times, in course order. Empty for the hole shot and with no split gate. */
+  splits: SplitCell[];
+  /** The lap's speeds, a trap each. Empty for the hole shot and with no trap. */
+  speeds: SpeedCell[];
 }
 
 /** One pilot's part in a race, in full. */
@@ -286,6 +293,8 @@ export interface RaceDetailRow {
   falseStart: boolean;
   /** Whether the pilot was marked out of the race (crashed, did not finish). */
   out: boolean;
+  /** The pilot's fastest pass through each trap of the race. Empty with no trap. */
+  topSpeeds: SpeedCell[];
   /** The hole shot, then every counted lap in order. */
   lapList: RaceLap[];
 }
@@ -296,7 +305,7 @@ export interface RaceDetailRow {
  */
 export function raceDetail(race: RaceView, names: Names, runLength?: number): RaceDetailRow[] {
   const rows = race.seats.map((seat, index): RaceDetailRow => {
-    const counted = seat.laps.filter((lap) => !lap.restart && !lap.timer_restarted);
+    const counted = seat.laps.filter((lap) => isLap(lap));
     const bestRun = runLength === undefined ? undefined : bestLapRun(seat.laps, runLength);
     const fastest = counted.length ? Math.min(...counted.map((lap) => lap.micros)) : undefined;
     const shot = holeShot(seat);
@@ -306,23 +315,25 @@ export function raceDetail(race: RaceView, names: Names, runLength?: number): Ra
         seat.pilot === undefined
           ? names.seat(seat.adapter, seat.seat, index)
           : names.pilot(seat.pilot),
-      place: seat.finish,
+      place: livePlace(race, seat),
       laps: counted.length,
       bestLapMicros: seat.best_lap_micros ?? fastest,
       bestRun,
       totalMicros: seat.total_micros,
       falseStart: seat.false_start,
       out: seat.out,
+      topSpeeds: topSpeeds(race, seat),
       lapList: [
         ...(shot === undefined
           ? []
-          : [{ label: 'HS', micros: shot, inBestRun: false, best: false }]),
+          : [{ label: 'HS', micros: shot, inBestRun: false, best: false, splits: [], speeds: [] }]),
         ...counted.map((lap, i) => ({
           label: `L${i + 1}`,
           micros: lap.micros,
           inBestRun:
             bestRun !== undefined && i >= bestRun.start && i < bestRun.start + bestRun.length,
-          best: lap.micros === fastest
+          best: lap.micros === fastest,
+          ...lapTiming(race, seat, lap.crossing)
         }))
       ]
     };

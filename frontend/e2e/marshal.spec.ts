@@ -21,7 +21,7 @@
  */
 import type { Locator, Page } from '@playwright/test';
 import { expect, test } from './observability.js';
-import { gotoEvents, gotoPage, heatOnTimer, openPage, pagesNav } from './nav.js';
+import { gotoEvents, gotoPage, heatOnTimer, openPage, pagesNav, tickEventPilots } from './nav.js';
 
 const STAMP = Date.now();
 const EVENT = `Review Night ${STAMP}`;
@@ -80,6 +80,7 @@ test('a marshal reviews a flagged race: lap rulings, a protest, looked at, and t
     await expect(page.getByRole('heading', { name: EVENT, level: 1 })).toBeVisible({
       timeout: 15_000
     });
+    await tickEventPilots(page, [ACE, BEE]);
     const active = (await (await page.request.get('/active-event')).json()) as {
       event: { id: string } | null;
     };

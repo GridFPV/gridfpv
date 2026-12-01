@@ -67,8 +67,33 @@ control?: TimerControl,
  */
 control_name?: string, 
 /**
+ * How many other clients are on the timer's stream, besides Grid. A second client can
+ * make a timer too busy to answer, and is most often the timer's own page left open
+ * in a browser. Absent while there are none, and on a timer that does not say.
+ */
+other_clients?: number, 
+/**
  * A number the timer changes whenever its settings change, whoever changed them. A
  * console that shows the settings reads them again when it moves. It starts again
  * when the timer does. Absent on a timer that does not give one.
  */
-config_rev?: number, };
+config_rev?: number, 
+/**
+ * What the timer says is wrong with it, as the short names it gives (OFT spec §6.3):
+ * `node_missing`, `safe_mode`, `crashed`, or a name Grid does not know. A console
+ * turns the ones it knows into words. Empty when the timer knows of nothing wrong,
+ * while it is not connected, and on a timer that does not say.
+ */
+timer_problems?: Array<string>, 
+/**
+ * The address of the timer's own page, where its network, wiring and firmware are
+ * set. Absent until the timer has said, and on a timer with no such page.
+ */
+manage_url?: string, 
+/**
+ * Why this timer's channels could not be made the same as the primary's, in words.
+ * Only for a timer that is an alternate or at a split gate in the timing profile in
+ * use (`docs/primitives.md` §12.1). Absent when they are the same, when nothing has
+ * been tried, and on every other timer.
+ */
+follow_problem?: string, };
