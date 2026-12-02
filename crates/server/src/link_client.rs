@@ -4,6 +4,9 @@
 //! It only ever connects outward, over HTTPS (plain HTTP is let through for this same
 //! computer alone, §13.5). Every failure comes back as words a director can read.
 
+use std::io::Write as _;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gridfpv_events::PilotId;
@@ -49,6 +52,31 @@ pub enum Held {
     Removed,
 }
 
+/// How much has gone to a server and come back from it, in bytes (§13.13). It counts what
+/// Grid itself sends and reads: each request and answer, with its headers. What the
+/// network adds around that (the secure connection, the packets) is not in it, so the
+/// real figure on a phone's data plan is a little more.
+#[derive(Debug, Default)]
+pub struct Tally {
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl Tally {
+    /// Bytes sent so far.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Bytes received so far.
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+}
+
+/// A body smaller than this is sent as it is: packing it saves next to nothing.
+const PACK_FROM: usize = 512;
+
 /// A connection to one server, with one token: one saved club.
 pub struct Client {
     http: reqwest::Client,
@@ -56,6 +84,9 @@ pub struct Client {
     token: String,
     /// The saved club this is for, by its id on the desk.
     club: String,
+    tally: Arc<Tally>,
+    /// The server said it takes packed (gzip) bodies. An older server does not.
+    packs: AtomicBool,
 }
 
 impl Client {
@@ -89,7 +120,65 @@ impl Client {
             base: stored.url.clone(),
             token: stored.token.clone(),
             club: stored.id.clone(),
+            tally: Arc::default(),
+            packs: AtomicBool::new(false),
         })
+    }
+
+    /// Count what this client sends and reads on `tally`, with whatever else counts
+    /// there. A Director keeps two connections to one server, and both use its data.
+    pub fn counting_on(mut self, tally: Arc<Tally>) -> Self {
+        self.tally = tally;
+        self
+    }
+
+    /// What this client has sent and read.
+    pub fn tally(&self) -> Arc<Tally> {
+        self.tally.clone()
+    }
+
+    /// Send bigger bodies packed from here on. Only for a server that said it takes them
+    /// ([`PushHello::packed`]).
+    pub fn pack(&self, yes: bool) {
+        self.packs.store(yes, Ordering::Relaxed);
+    }
+
+    /// Count a piece read from the stream of [`Client::listen`].
+    pub fn count_received(&self, bytes: usize) {
+        self.tally
+            .received
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// A request with this body, packed when the server takes that and it is worth it.
+    fn with_body(
+        &self,
+        request: reqwest::RequestBuilder,
+        body: Vec<u8>,
+    ) -> reqwest::RequestBuilder {
+        let request = request.header(reqwest::header::CONTENT_TYPE, "application/json");
+        if !self.packs.load(Ordering::Relaxed) || body.len() < PACK_FROM {
+            return request.body(body);
+        }
+        let mut packer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        match packer.write_all(&body).and_then(|()| packer.finish()) {
+            Ok(packed) => request
+                .header(reqwest::header::CONTENT_ENCODING, "gzip")
+                .body(packed),
+            // Writing to memory does not fail. If it ever does, the body goes as it is.
+            Err(_) => request.body(body),
+        }
+    }
+
+    /// A request with this value as its JSON body.
+    fn with_json<T: serde::Serialize>(
+        &self,
+        request: reqwest::RequestBuilder,
+        value: &T,
+    ) -> Result<reqwest::RequestBuilder, PushError> {
+        let body = serde_json::to_vec(value)
+            .map_err(|e| PushError::Server(format!("What to send could not be written: {e}")))?;
+        Ok(self.with_body(request, body))
     }
 
     /// The saved club this client is for, by its id on the desk.
@@ -104,9 +193,27 @@ impl Client {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response, PushError> {
-        let response = request.send().await.map_err(|e| {
+        let request = request
+            .build()
+            .map_err(|e| PushError::Server(format!("The request could not be made: {e}")))?;
+        // The request line and each header line, then the body.
+        let sent = request.method().as_str().len()
+            + request.url().as_str().len()
+            + 12
+            + head_len(request.headers())
+            + request
+                .body()
+                .and_then(|body| body.as_bytes())
+                .map_or(0, <[u8]>::len);
+        self.tally.sent.fetch_add(sent as u64, Ordering::Relaxed);
+        let response = self.http.execute(request).await.map_err(|e| {
             PushError::Server(format!("The server could not be reached: {}", plain(e)))
         })?;
+        // The status line and each header line now. The body is counted as it is read:
+        // by its stated length here, or a piece at a time for the stream that never ends.
+        let received =
+            17 + head_len(response.headers()) + response.content_length().unwrap_or(0) as usize;
+        self.count_received(received);
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(PushError::Token);
         }
@@ -216,7 +323,7 @@ impl Client {
     ) -> Result<bool, PushError> {
         let path = format!("/push/events/{}", event.0);
         let response = self
-            .send(self.request(reqwest::Method::PUT, &path).json(header))
+            .send(self.with_json(self.request(reqwest::Method::PUT, &path), header)?)
             .await?;
         if response.status() == reqwest::StatusCode::CONFLICT {
             return Self::refused(response).await.map(|()| false);
@@ -238,11 +345,10 @@ impl Client {
     ) -> Result<Result<PushStatus, PushRefused>, PushError> {
         let path = format!("/push/events/{}/log", event.0);
         let response = self
-            .send(
-                self.request(reqwest::Method::POST, &path)
-                    .header(reqwest::header::CONTENT_TYPE, "application/json")
-                    .body(log_body(from, before, entries, now_micros())),
-            )
+            .send(self.with_body(
+                self.request(reqwest::Method::POST, &path),
+                log_body(from, before, entries, now_micros()).into_bytes(),
+            ))
             .await?;
         if response.status() == reqwest::StatusCode::CONFLICT {
             return Self::read(response).await.map(Err);
@@ -297,7 +403,7 @@ impl Client {
     pub async fn answer(&self, id: &str, answer: &PushAnswer) -> Result<bool, PushError> {
         let path = format!("/push/requests/{id}");
         let response = self
-            .send(self.request(reqwest::Method::POST, &path).json(answer))
+            .send(self.with_json(self.request(reqwest::Method::POST, &path), answer)?)
             .await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(false);
@@ -322,10 +428,7 @@ impl Client {
     /// Tell the server the pilots this Director has. It adds them to what the club knows.
     pub async fn put_pilots(&self, pilots: &[PushPilot]) -> Result<(), PushError> {
         let response = self
-            .send(
-                self.request(reqwest::Method::PUT, "/push/pilots")
-                    .json(pilots),
-            )
+            .send(self.with_json(self.request(reqwest::Method::PUT, "/push/pilots"), &pilots)?)
             .await?;
         if !response.status().is_success() {
             return Err(Self::unexpected(response).await);
@@ -352,11 +455,12 @@ impl Client {
     ) -> Result<(), PushError> {
         let path = format!("/push/pilots/{}/account", pilot.0);
         let request = match account {
-            Some(account) => self
-                .request(reqwest::Method::PUT, &path)
-                .json(&PushPilotAccount {
+            Some(account) => self.with_json(
+                self.request(reqwest::Method::PUT, &path),
+                &PushPilotAccount {
                     account: account.to_owned(),
-                }),
+                },
+            )?,
             None => self.request(reqwest::Method::DELETE, &path),
         };
         let response = self.send(request).await?;
@@ -365,6 +469,16 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// About how many bytes a set of headers is on the wire: each as `name: value` and a line
+/// end, and the empty line after them.
+fn head_len(headers: &reqwest::header::HeaderMap) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.len() + 4)
+        .sum::<usize>()
+        + 2
 }
 
 /// A network error without the address in it twice, and with its cause.

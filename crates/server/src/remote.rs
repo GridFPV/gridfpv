@@ -32,6 +32,10 @@ pub struct PushHello {
     pub version: String,
     /// The club this Director's link token pushes into.
     pub club: PushClub,
+    /// The server takes bodies packed with gzip (`Content-Encoding: gzip`). An older
+    /// server leaves this out, and is sent everything as it is.
+    #[serde(default)]
+    pub packed: bool,
 }
 
 /// A club on a server (§13.2), as a Director needs to know it.

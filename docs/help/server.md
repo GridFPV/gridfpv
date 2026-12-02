@@ -64,6 +64,16 @@ about a second after it is flown.
 - Only the pilots in an event go up with it. Your whole pilot list does not. A club
   only hears of the pilots who fly in its events.
 
+## How much data it uses
+
+Not much. A whole race night is about 1 MB. A phone hotspot is fine.
+
+While Grid is connected, the top card shows how much it has used, like **824 KB used**.
+That is what Grid has sent and read since it connected. Your phone's data plan counts a
+little more.
+
+People who watch the server's page use the server's connection, not yours.
+
 ## Pilots and their accounts
 
 This part works with the club of the event that is open.

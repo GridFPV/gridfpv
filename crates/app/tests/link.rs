@@ -2056,3 +2056,295 @@ async fn an_event_removed_on_the_director_goes_to_no_club_any_more() {
     assert!(again.link().stored().events.is_empty());
     assert_eq!(again.link().stored().clubs.len(), 1);
 }
+
+// ── How much data a race night uses (§13.13) ────────────────────────────────
+
+/// Copy a folder and everything in it.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A measurement, not a check: how much data a real night's events use going to a server,
+/// packed and not, and what a quiet link uses while it waits. Point it at a Director's
+/// data folder:
+///
+/// `GRIDFPV_NIGHT=.gridfpv-data/club-night cargo test -p gridfpv-app --test link
+/// measure_a_real_night -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "a measurement: set GRIDFPV_NIGHT to a Director's data folder"]
+async fn measure_a_real_night() {
+    let night = std::path::PathBuf::from(std::env::var("GRIDFPV_NIGHT").unwrap());
+    let night = if night.is_absolute() {
+        night
+    } else {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(night)
+    };
+    let kb = |bytes: u64| format!("{:.1} KB", bytes as f64 / 1024.0);
+
+    for packed in [false, true] {
+        let s = server().await;
+        let dir = tempfile::tempdir().unwrap();
+        copy_dir(&night, &dir.path().join("data"));
+        let registry = EventRegistry::new(Some(dir.path().join("data"))).unwrap();
+        link_to(&registry, &s.url(), Some(&s.token), true, LinkTrust::System);
+        let client = client_of(&registry);
+        client.pack(packed);
+        let entries: usize = registry
+            .list()
+            .iter()
+            .map(|meta| {
+                let log = registry.log(&meta.id).unwrap();
+                let log = log.lock().unwrap();
+                log.read_raw_from(0).unwrap().len()
+            })
+            .sum();
+        sync_all(&registry, &client, &mut Memory::default())
+            .await
+            .unwrap();
+        let tally = client.tally();
+        println!(
+            "the whole night ({} events, {entries} entries), packed {packed}: sent {}, read {}",
+            registry.list().len(),
+            kb(tally.sent()),
+            kb(tally.received()),
+        );
+
+        if packed {
+            // Left running with nothing happening: what a minute of waiting uses.
+            let task = spawn(registry.clone());
+            let open = registry.active().map(|event| event.id);
+            let used = || {
+                registry
+                    .link()
+                    .view(&registry.list(), open.as_ref())
+                    .data
+                    .map(|data| (data.sent, data.received))
+            };
+            until("the link is up", 20, || used().is_some()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let before = used().unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let after = used().unwrap();
+            println!(
+                "a quiet minute: sent {}, read {}",
+                kb(after.0 - before.0),
+                kb(after.1 - before.1)
+            );
+            task.abort();
+        }
+    }
+}
+
+/// A server in front of the real one that notes whether any request came packed. With
+/// `old`, it is a server from before packing: its `hello` does not say `packed`.
+async fn watched_server(old: bool) -> (Server, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::open(dir.path()).unwrap();
+    let token = state
+        .book
+        .new_token(&ClubId("club".into()), "laptop")
+        .unwrap()
+        .1;
+    let packed = Arc::new(AtomicUsize::new(0));
+    let seen = packed.clone();
+    let app = router(state.clone()).layer(axum::middleware::from_fn(
+        move |request: Request<Body>, next: axum::middleware::Next| {
+            let seen = seen.clone();
+            async move {
+                if request.headers().contains_key(header::CONTENT_ENCODING) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                let hello = request.uri().path() == "/push/hello";
+                let response = next.run(request).await;
+                if !(old && hello && response.status().is_success()) {
+                    return response;
+                }
+                let (parts, body) = response.into_parts();
+                let bytes = body.collect().await.unwrap().to_bytes();
+                let mut said: Value = serde_json::from_slice(&bytes).unwrap();
+                said.as_object_mut().unwrap().remove("packed").unwrap();
+                let mut response =
+                    axum::response::Response::from_parts(parts, Body::from(said.to_string()));
+                response.headers_mut().remove(header::CONTENT_LENGTH);
+                response
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (
+        Server {
+            dir,
+            state,
+            addr,
+            token,
+            task,
+        },
+        packed,
+    )
+}
+
+#[tokio::test]
+async fn left_running_a_server_that_takes_packed_bodies_is_sent_them_and_holds_the_same_log() {
+    let (s, packed) = watched_server(false).await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    passes(&d, &event, 40).await;
+    let task = spawn(d.registry.clone());
+    let club = save_club(&d, &s.url(), &s.token).await;
+    send_to(&d, &event, Some(&club)).await;
+    until("the event is on the server", 10, || {
+        s.held(&event)
+            .is_some_and(|held| held == log_of(&d, &event))
+    })
+    .await;
+    assert!(packed.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn left_running_a_server_from_before_packing_is_sent_everything_as_it_is() {
+    let (s, packed) = watched_server(true).await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    passes(&d, &event, 40).await;
+    let task = spawn(d.registry.clone());
+    let club = save_club(&d, &s.url(), &s.token).await;
+    send_to(&d, &event, Some(&club)).await;
+    until("the event is on the server", 10, || {
+        s.held(&event)
+            .is_some_and(|held| held == log_of(&d, &event))
+    })
+    .await;
+    // More goes up, and a pilot list: still nothing packed.
+    passes(&d, &event, 10).await;
+    until("the laps are on the server", 10, || {
+        s.held(&event).unwrap() == log_of(&d, &event)
+    })
+    .await;
+    assert_eq!(packed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    task.abort();
+}
+
+#[tokio::test]
+async fn one_look_packed_sends_the_same_log_in_far_fewer_bytes() {
+    let mut sent = Vec::new();
+    for pack in [false, true] {
+        let s = server().await;
+        let d = director();
+        let event = event(&d, "Friday").await;
+        passes(&d, &event, 300).await;
+        link(&d, &s.url(), &s.token, true);
+        let client = client(&d);
+        client.pack(pack);
+        sync_all(&d.registry, &client, &mut Memory::default())
+            .await
+            .unwrap();
+        assert_eq!(s.held(&event).unwrap(), log_of(&d, &event));
+        let tally = client.tally();
+        // The count is of real traffic: at least the log's own text went out when it is
+        // not packed, and something came back.
+        let text: usize = log_of(&d, &event).iter().map(|(json, _)| json.len()).sum();
+        if !pack {
+            assert!(tally.sent() as usize > text, "{} <= {text}", tally.sent());
+        }
+        assert!(tally.received() > 0);
+        sent.push(tally.sent());
+    }
+    assert!(
+        sent[1] * 3 < sent[0],
+        "packed {} against {} plain",
+        sent[1],
+        sent[0]
+    );
+}
+
+#[tokio::test]
+async fn left_running_the_link_says_how_much_data_it_has_used() {
+    let s = server().await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    let task = spawn(d.registry.clone());
+
+    // Not sent anywhere: nothing is used, and nothing is said.
+    let club = save_club(&d, &s.url(), &s.token).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(view(&d).data.is_none());
+
+    send_to(&d, &event, Some(&club)).await;
+    until("the link says what it used", 10, || {
+        view(&d).state == LinkState::Connected
+            && view(&d)
+                .data
+                .is_some_and(|data| data.sent > 0 && data.received > 0)
+    })
+    .await;
+    until("the event is on the server", 10, || {
+        s.held(&event)
+            .is_some_and(|held| held == log_of(&d, &event))
+    })
+    .await;
+
+    // Laps go up: more is used. (They may go in one packed batch, so not much more.)
+    let before = view(&d).data.unwrap();
+    passes(&d, &event, 20).await;
+    until("the laps are counted", 10, || {
+        s.held(&event).unwrap() == log_of(&d, &event)
+            && view(&d)
+                .data
+                .is_some_and(|data| data.sent > before.sent + 200)
+    })
+    .await;
+    // Many more, so this connection has plainly used more than a new one starts with.
+    passes(&d, &event, 150).await;
+    until("the laps are on the server", 10, || {
+        s.held(&event).unwrap() == log_of(&d, &event)
+    })
+    .await;
+    let after = view(&d).data.unwrap();
+    assert!(after.received >= before.received);
+
+    // The console reads it at `GET /server-link`.
+    let read = direct(&d, Method::GET, "/server-link", Value::Null).await;
+    assert!(read["data"]["sent"].as_u64().unwrap() >= after.sent);
+    assert!(read["data"]["received"].as_u64().unwrap() >= after.received);
+
+    // Sent to no club: the link is down, and its count is not shown.
+    send_to(&d, &event, None).await;
+    until("the count is gone", 10, || view(&d).data.is_none()).await;
+    let read = direct(&d, Method::GET, "/server-link", Value::Null).await;
+    assert!(read.get("data").is_none(), "{read}");
+
+    // The task lets go of the server at its next look, up to a second on. Once that
+    // connection is really closed, connecting again starts a new count. (Sent to the
+    // club again before then, the same connection carries on, and so does its count.)
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(!s.state.asks.listening(&ClubId("club".into())));
+    send_to(&d, &event, Some(&club)).await;
+    until("a new count", 10, || view(&d).data.is_some()).await;
+    let fresh = view(&d).data.unwrap();
+    assert!(
+        fresh.sent < after.sent,
+        "{} after connecting again, {} before",
+        fresh.sent,
+        after.sent
+    );
+    task.abort();
+}

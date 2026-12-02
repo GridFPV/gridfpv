@@ -24,6 +24,7 @@
     formOf,
     formProblem,
     linkLabel,
+    dataUsed,
     linkLine,
     linkProblem,
     linkTone,
@@ -209,7 +210,16 @@
             <span data-testid="link-state">{linkLabel(view)}</span>
           </Badge>
         </header>
-        <p class="muted" data-testid="link-line">{linkLine(view)}</p>
+        <p class="muted">
+          <span data-testid="link-line">{linkLine(view)}</span>
+          {#if dataUsed(view)}
+            <span
+              data-testid="link-data"
+              title="Data sent and received since Grid connected. A phone's data plan counts a little more."
+              >{dataUsed(view)}</span
+            >
+          {/if}
+        </p>
         {#if linkProblem(view.state)}
           <Banner tone="warn"
             ><span data-testid="link-problem">{linkProblem(view.state)}</span></Banner

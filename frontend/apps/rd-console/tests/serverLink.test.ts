@@ -6,6 +6,8 @@ import {
   changed,
   clubById,
   clubName,
+  dataSize,
+  dataUsed,
   eventLabel,
   eventNote,
   eventTone,
@@ -138,6 +140,47 @@ describe('the link in words', () => {
     // An event is named, never shown by its id.
     expect(linkLine(view())).not.toContain('friday');
     expect(linkLine(view())).not.toContain('k1');
+  });
+});
+
+describe('the data the link has used', () => {
+  it('writes a count of bytes as a person reads it', () => {
+    expect(dataSize(0)).toBe('0 B');
+    expect(dataSize(1023)).toBe('1023 B');
+    expect(dataSize(1024)).toBe('1 KB');
+    expect(dataSize(832_000)).toBe('813 KB');
+    expect(dataSize(1024 * 1024)).toBe('1.0 MB');
+    expect(dataSize(5_065_000)).toBe('4.8 MB');
+    expect(dataSize(48 * 1024 * 1024)).toBe('48 MB');
+    expect(dataSize(3 * 1024 * 1024 * 1024)).toBe('3.0 GB');
+  });
+
+  it('adds what was sent to what was read, while connected', () => {
+    const view: LinkView = {
+      clubs: [RECON],
+      open: 'friday',
+      club: 'k1',
+      state: 'Connected',
+      data: { sent: 800 * 1024, received: 24 * 1024 },
+      events: []
+    };
+    expect(dataUsed(view)).toBe('824 KB used');
+    expect(dataUsed({ ...view, data: { sent: 0, received: 0 } })).toBe('0 B used');
+  });
+
+  it('says nothing when the server has not been reached, or the count is not known', () => {
+    const view: LinkView = {
+      clubs: [RECON],
+      open: 'friday',
+      club: 'k1',
+      state: 'Connected',
+      events: []
+    };
+    expect(dataUsed(view)).toBeUndefined();
+    const data = { sent: 5, received: 5 };
+    expect(dataUsed({ ...view, data, state: 'Connecting' })).toBeUndefined();
+    expect(dataUsed({ ...view, data, state: 'NotSet' })).toBeUndefined();
+    expect(dataUsed({ ...view, data, state: { Failed: { message: 'no' } } })).toBeUndefined();
   });
 });
 

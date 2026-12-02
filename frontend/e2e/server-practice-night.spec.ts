@@ -15,7 +15,8 @@
  * The story: until the director ticks her on the event's Details page she is not in the
  * event, and the server offers her no seat. Once ticked, with no class and no heat naming
  * her, she takes an open seat from the server's page with the race code, and its laps are
- * hers.
+ * hers. They show under "My practice" on the server's page as she flies them, stay hers
+ * when she drops the seat, and are still there when the race is saved.
  */
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,7 +80,7 @@ test('with no class, a pilot ticked at the event takes an open seat from the ser
   browser,
   director
 }) => {
-  test.setTimeout(180_000);
+  test.setTimeout(300_000);
   const read = async <T>(path: string): Promise<T> =>
     (await (await fetch(`${director.baseUrl}${path}`)).json()) as T;
 
@@ -241,10 +242,79 @@ test('with no class, a pilot ticked at the event takes an open seat from the ser
       { timeout: 15_000 }
     )
     .toBeGreaterThanOrEqual(2);
-  // No wire handle is on either page.
+  /** How many laps the newest stint on Seat 1 has, as the Director has it. */
+  const lapsNow = async () => {
+    const now = await read<{
+      races: { seats: { stints: { pilot: string; laps: unknown[] }[] }[] }[];
+    }>(`/events/${event}/state`);
+    return now.races[0].seats[0].stints.at(-1)?.laps.length ?? 0;
+  };
+
+  // ── Her page on the server shows them under "My practice", as they are flown. ──
+  const runs = pia.getByRole('list', { name: 'My practice' }).locator('> li');
+  await expect(runs).toHaveCount(1, { timeout: 20_000 });
+  const first = runs.first();
+  await expect(first).toContainText(HEAT);
+  await expect(first).toContainText('Seat 1');
+  await expect(first).toContainText('Flying now');
+  const lapsOf = (run: typeof first) => run.getByRole('list').getByRole('listitem');
+  const flown = await lapsNow();
+  await expect(lapsOf(first)).toHaveCount(flown, { timeout: 20_000 });
+  // One more lap arrives without her touching the page.
+  await crossing.click();
+  await expect.poll(lapsNow, { timeout: 15_000 }).toBe(flown + 1);
+  await expect(lapsOf(first)).toHaveCount(flown + 1, { timeout: 20_000 });
+  // The best lap is marked, and the totals count them.
+  await expect(first.locator('li.best')).toHaveCount(1);
+  await expect(first).toContainText(`${flown + 1} laps`);
+  await expect(first).toContainText('Best');
+
+  // ── She drops the seat. The laps stay hers, and she is no longer flying. ──
+  await fly.getByRole('button', { name: 'Drop Seat 1' }).click();
+  await expect.poll(async () => (await holders())[0], { timeout: 15_000 }).toBeNull();
+  await expect(first).not.toContainText('Flying now', { timeout: 20_000 });
+  await expect(lapsOf(first)).toHaveCount(flown + 1);
+  // A lap flown on the seat with nobody on it is nobody's.
+  await crossing.click();
+  await expect(pia.getByRole('dialog')).toHaveCount(0);
+  await expect(lapsOf(first)).toHaveCount(flown + 1);
+
+  // ── She takes it again. Her browser kept the code, so it is not asked for. ──
+  await fly.getByRole('button', { name: 'Take Seat 1' }).click({ timeout: 20_000 });
+  await expect.poll(async () => (await holders())[0], { timeout: 15_000 }).toBe(dash);
+  await expect(pia.getByRole('dialog')).toHaveCount(0);
+  // A second spell on the seat, listed first. The first spell is as it was.
+  await expect(runs).toHaveCount(2, { timeout: 20_000 });
+  await expect(runs.nth(0)).toContainText('Flying now');
+  await expect(runs.nth(0)).toContainText('No laps yet.');
+  await expect(runs.nth(1)).not.toContainText('Flying now');
+  await expect(lapsOf(runs.nth(1))).toHaveCount(flown + 1);
+  for (let pass = 0; pass < 3; pass += 1) await crossing.click();
+  await expect.poll(lapsNow, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+  const again = await lapsNow();
+  await expect(lapsOf(runs.nth(0))).toHaveCount(again, { timeout: 20_000 });
+
+  // ── Someone who is not signed in sees the event, and no practice of hers. ──
+  const visitor = await fresh(browser);
+  await visitor.goto(`${server.baseUrl}/#/event/club/${event}`);
+  await expect(visitor.getByTestId('server-event')).toHaveText(EVENT);
+  await expect(visitor.getByRole('tab').first()).toBeVisible();
+  await expect(visitor.getByRole('tab', { name: 'Me' })).toHaveCount(0);
+  await expect(visitor.getByRole('list', { name: 'My practice' })).toHaveCount(0);
+
+  // No wire handle is on any page.
   expect(await page.locator('body').innerText()).not.toContain(dash);
   expect(await pia.locator('body').innerText()).not.toContain(dash);
+  expect(await visitor.locator('body').innerText()).not.toContain(dash);
 
+  // ── The director stops and saves. Her laps are still there, and after a reload. ──
   await page.getByRole('button', { name: 'Stop', exact: true }).click();
   await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(runs.nth(0)).not.toContainText('Flying now', { timeout: 20_000 });
+  await pia.reload();
+  await pia.getByRole('tab', { name: 'Me' }).click();
+  await expect(runs).toHaveCount(2, { timeout: 20_000 });
+  await expect(lapsOf(runs.nth(0))).toHaveCount(again);
+  await expect(lapsOf(runs.nth(1))).toHaveCount(flown + 1);
+  await expect(pia.getByText('Flying now')).toHaveCount(0);
 });

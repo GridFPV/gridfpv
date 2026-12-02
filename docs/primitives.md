@@ -2634,11 +2634,31 @@ Sign-up does not need this proof: a pilot may sign up for a heat before they arr
 The friend still needs an account that holds a pilot in the event. The director can drop
 anyone from a seat on the Run page, and make a new code.
 
-**Not built yet.**
+**How much data the Director uses (measured 2026-12-02).** It is small. A hotspot is fine.
 
-- "My practice" on the server's page is the same page as at the race, but has not been
-  checked through on a real race day.
-- How much data the Director uses on a phone hotspot has not been measured.
+- A real club night's whole log (one event, about 17,800 entries, most of it race signal
+  and laps) is about 4.9 MB sent as it is, and about 0.8 MB packed.
+- A connected Director with nothing happening uses about 5 KB a minute, or 0.3 MB an hour.
+- **Bodies are packed.** The Director packs what it sends with gzip when the server says
+  it takes that (`packed` in the server's hello). An older server does not say so and is
+  sent everything as it is. The server counts a packed body against its size limit
+  unpacked.
+- **The Server page shows the figure** beside the connection: what Grid has sent and read
+  since it connected. A phone's data plan counts a little more, because the secure
+  connection and the network add their own. A new connection counts from nothing.
+- People watching the server's page use the server's connection, not the hotspot.
+- To measure a night again: `GRIDFPV_NIGHT=<a Director's data folder> cargo test -p
+  gridfpv-app --test link measure_a_real_night -- --ignored --nocapture`.
+
+**"My practice" on the server's page (checked 2026-12-02).** It is the same page as at
+the race. A browser test flies a practice night through a real server: the pilot's laps
+show as she flies them, stay hers when she drops the seat, a second spell is listed apart
+from the first, and all of it is still there once the race is saved. Someone not signed in
+sees none of it.
+
+**Not done yet.**
+
+- None of this has been used on a real race day.
 
 The server's page is about a second behind the race. That is fine for sign-up and
 check-in. Lap callouts stay on the director's computer.

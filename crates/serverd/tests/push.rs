@@ -226,6 +226,8 @@ async fn hello_says_which_club_the_token_is_for() {
     assert_eq!(hello.club.id, "club");
     assert_eq!(hello.club.name, "Recon FPV");
     assert!(!hello.version.is_empty());
+    // This build unpacks a packed body, and says so.
+    assert!(hello.packed);
 }
 
 #[tokio::test]
@@ -810,4 +812,150 @@ async fn the_copy_is_still_there_after_the_server_restarts() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(held(body).len, 5);
+}
+
+// ── Packed bodies (docs/primitives.md §13.13) ───────────────────────────────
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut packer = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    packer.write_all(bytes).unwrap();
+    packer.finish().unwrap()
+}
+
+/// One request whose body says it is packed with gzip.
+async fn call_packed(rig: &Rig, method: Method, path: &str, body: Vec<u8>) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("authorization", format!("Bearer {}", rig.token))
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .body(Body::from(body))
+        .unwrap();
+    let response = rig.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn stored(rig: &Rig, id: &str) -> Vec<(String, Option<i64>)> {
+    rig.state
+        .store
+        .get(&ClubId("club".into()), &EventId(id.to_owned()))
+        .unwrap()
+        .map(|copy| {
+            copy.read_raw_from(0)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.json, e.recorded_at))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_packed_batch_and_a_packed_header_are_kept_just_as_plain_ones_are() {
+    let rig = rig();
+    let all = entries(40);
+
+    // The first half packed, the second half plain: one log, in order, as sent.
+    let first = batch(&all, 0, 20).to_string();
+    let (status, value) = call_packed(
+        &rig,
+        Method::POST,
+        "/push/events/e/log",
+        gzip(first.as_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(held(value).len, 20);
+    let (status, value) = push(&rig, "e", batch(&all, 20, 40)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(held(value).chain, chain(&all).to_hex());
+    assert_eq!(stored(&rig, "e"), all);
+
+    let (status, value) = call_packed(
+        &rig,
+        Method::PUT,
+        "/push/events/e",
+        gzip(header("e", "Friday night").to_string().as_bytes()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let (_, list) = call(&rig.app, Method::GET, "/api/clubs/club/events", None, None).await;
+    assert_eq!(list[0]["name"], "Friday night");
+}
+
+#[tokio::test]
+async fn a_packed_body_needs_the_token_like_any_other() {
+    let rig = rig();
+    let body = gzip(batch(&entries(3), 0, 3).to_string().as_bytes());
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/push/events/e/log")
+        .header("content-type", "application/json")
+        .header("content-encoding", "gzip")
+        .body(Body::from(body))
+        .unwrap();
+    let response = rig.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(stored(&rig, "e").is_empty());
+}
+
+#[tokio::test]
+async fn a_body_that_says_it_is_packed_and_is_not_is_refused_and_keeps_nothing() {
+    let rig = rig();
+    let plain = batch(&entries(3), 0, 3).to_string();
+    let (status, _) =
+        call_packed(&rig, Method::POST, "/push/events/e/log", plain.into_bytes()).await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(stored(&rig, "e").is_empty());
+
+    // Packed, then cut short.
+    let mut cut = gzip(batch(&entries(30), 0, 30).to_string().as_bytes());
+    cut.truncate(cut.len() / 2);
+    let (status, _) = call_packed(&rig, Method::POST, "/push/events/e/log", cut).await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(stored(&rig, "e").is_empty());
+}
+
+/// A small packed body can unpack to a huge one. The limit counts it unpacked.
+#[tokio::test]
+async fn a_small_packed_body_that_unpacks_past_the_limit_is_refused() {
+    let rig = rig();
+    let mut body = batch(&entries(3), 0, 3).to_string().into_bytes();
+    // Spaces after a JSON value are allowed, and pack to almost nothing.
+    body.resize(body.len() + 33 * 1024 * 1024, b' ');
+    let packed = gzip(&body);
+    assert!(packed.len() < 100 * 1024, "{}", packed.len());
+    let (status, _) = call_packed(&rig, Method::POST, "/push/events/e/log", packed).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(stored(&rig, "e").is_empty());
+
+    // The same batch, packed and under the limit, is taken.
+    let mut body = batch(&entries(3), 0, 3).to_string().into_bytes();
+    body.resize(body.len() + 1024 * 1024, b' ');
+    let (status, value) = call_packed(&rig, Method::POST, "/push/events/e/log", gzip(&body)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(stored(&rig, "e").len(), 3);
+}
+
+#[tokio::test]
+async fn a_packing_this_server_does_not_know_is_refused() {
+    let rig = rig();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/push/events/e/log")
+        .header("authorization", format!("Bearer {}", rig.token))
+        .header("content-type", "application/json")
+        .header("content-encoding", "br")
+        .body(Body::from(batch(&entries(3), 0, 3).to_string()))
+        .unwrap();
+    let response = rig.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(stored(&rig, "e").is_empty());
 }

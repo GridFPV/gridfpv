@@ -192,6 +192,28 @@ async function addClub(url: string, secret: string, called = '') {
   await fireEvent.click(save());
 }
 
+describe('ServerPage and the data it has used', () => {
+  const used = () => screen.queryByTestId('link-data');
+
+  it('shows how much the connection has used, with what that means on hover', async () => {
+    await page({ ...CONNECTED, data: { sent: 800 * 1024, received: 24 * 1024 } });
+    expect(used()?.textContent).toBe('824 KB used');
+    expect(used()?.getAttribute('title')).toContain('since Grid connected');
+    // The line beside it still reads as it did.
+    expect(line()).toBe('Friday Night is sent to Recon FPV.');
+  });
+
+  it('shows nothing from a Director that does not say, or while not connected', async () => {
+    await page(CONNECTED);
+    expect(used()).toBeNull();
+  });
+
+  it('shows nothing when no club is saved', async () => {
+    await page(EMPTY);
+    expect(used()).toBeNull();
+  });
+});
+
 describe('ServerPage with nothing saved', () => {
   it('says the open event is not sent, and offers to add a club', async () => {
     await page(EMPTY);

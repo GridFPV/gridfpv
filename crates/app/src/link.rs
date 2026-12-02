@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use gridfpv_server::events::{EventId, EventRegistry};
-use gridfpv_server::link::{LinkDesk, LinkEvent, LinkEventState, LinkState, SavedClub};
+use gridfpv_server::link::{LinkData, LinkDesk, LinkEvent, LinkEventState, LinkState, SavedClub};
 pub use gridfpv_server::link_client::{Client, Held, PushError, log_body};
 use gridfpv_server::remote::PushRefusal;
 use gridfpv_storage::{Chain, RawEntry};
@@ -421,13 +421,29 @@ pub fn spawn(registry: EventRegistry) -> JoinHandle<()> {
                     continue;
                 }
             };
+            // A server that takes packed bodies is sent them: a race's signal packs to
+            // about a seventh, which matters on a phone hotspot (§13.13).
+            client.pack(hello.packed);
             desk.report_server(hello.club, hello.version);
             desk.report(LinkState::Connected);
+            // What this connection has used. A new connection counts from nothing.
+            let tally = client.tally();
+            let used = |desk: &LinkDesk| {
+                desk.report_data(LinkData {
+                    sent: tally.sent(),
+                    received: tally.received(),
+                });
+            };
+            used(&desk);
             // While connected, hear what pilots ask for on the server (§13.4). It stops
             // when this connection is given up, below.
-            let _listening = Client::new(&club)
-                .ok()
-                .map(|client| Listening(crate::listen::spawn(registry.clone(), client)));
+            let _listening = Client::new(&club).ok().map(|listener| {
+                listener.pack(hello.packed);
+                Listening(crate::listen::spawn(
+                    registry.clone(),
+                    listener.counting_on(client.tally()),
+                ))
+            });
 
             // Connected. Push until another club is wanted or the server stops answering.
             let mut memory = Memory::default();
@@ -449,7 +465,9 @@ pub fn spawn(registry: EventRegistry) -> JoinHandle<()> {
                 if let Some((_, grew)) = &mut open {
                     grew.borrow_and_update();
                 }
-                if let Err(why) = sync_all(&registry, &client, &mut memory).await {
+                let synced = sync_all(&registry, &client, &mut memory).await;
+                used(&desk);
+                if let Err(why) = synced {
                     desk.report(LinkState::Failed {
                         message: why.to_string(),
                     });
@@ -459,9 +477,9 @@ pub fn spawn(registry: EventRegistry) -> JoinHandle<()> {
                     break;
                 }
                 // The events are up. Pilots come after, and never hold them back.
-                if let Err(PushError::Token | PushError::Closed(_)) =
-                    sync_pilots(&registry, &client, &mut memory, false).await
-                {
+                let pilots = sync_pilots(&registry, &client, &mut memory, false).await;
+                used(&desk);
+                if let Err(PushError::Token | PushError::Closed(_)) = pilots {
                     // The token was taken back between two requests. The next look says so.
                     continue;
                 }
@@ -486,6 +504,8 @@ pub fn spawn(registry: EventRegistry) -> JoinHandle<()> {
                     gone = changed.changed() => if gone.is_err() { return },
                 }
             }
+            // This connection is given up. The next one counts from nothing.
+            desk.end_data();
         }
     })
 }

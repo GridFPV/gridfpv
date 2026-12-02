@@ -204,6 +204,7 @@ pub async fn get_events(
 /// `GET /push/hello`.
 pub async fn get_hello(Pusher(club): Pusher) -> Json<PushHello> {
     Json(PushHello {
+        packed: true,
         version: gridfpv_server::BUILD_VERSION.to_owned(),
         club: PushClub {
             id: club.id.0,

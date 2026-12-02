@@ -71,6 +71,24 @@ export function linkLine(view: LinkView): string {
     : `${open.name} is not sent to a server. Pick a club for it under Events.`;
 }
 
+/** A count of bytes as a person reads it: `812 KB`, `1.4 MB`. */
+export function dataSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb < 1024) return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} MB`;
+  return `${(mb / 1024).toFixed(1)} GB`;
+}
+
+/**
+ * How much data the link has used since it connected, sent and received together. Nothing
+ * while it is not connected: the count is of one connection (§13.13).
+ */
+export function dataUsed(view: LinkView): string | undefined {
+  if (view.state !== 'Connected' || view.data === undefined) return undefined;
+  return `${dataSize(view.data.sent + view.data.received)} used`;
+}
+
 /** How one event stands on the server, in a few words. */
 export function eventLabel(event: LinkEvent): string {
   const state = event.state;
