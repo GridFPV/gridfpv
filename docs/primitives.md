@@ -2650,10 +2650,15 @@ anyone from a seat on the Run page, and make a new code.
 - To measure a night again: `GRIDFPV_NIGHT=<a Director's data folder> cargo test -p
   gridfpv-app --test link measure_a_real_night -- --ignored --nocapture`.
 
-**Not built yet.**
+**"My practice" on the server's page (checked 2026-12-02).** It is the same page as at
+the race. A browser test flies a practice night through a real server: the pilot's laps
+show as she flies them, stay hers when she drops the seat, a second spell is listed apart
+from the first, and all of it is still there once the race is saved. Someone not signed in
+sees none of it.
 
-- "My practice" on the server's page is the same page as at the race, but has not been
-  checked through on a real race day.
+**Not done yet.**
+
+- None of this has been used on a real race day.
 
 The server's page is about a second behind the race. That is fine for sign-up and
 check-in. Lap callouts stay on the director's computer.
