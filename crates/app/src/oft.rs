@@ -456,6 +456,16 @@ impl Link {
                 }
                 Some(info) = info_rx.recv() => {
                     adapter.learn_nodes(&info.nodes, info.calibrated);
+                    // The levels already held were stamped with the unit as it was known
+                    // when the timer's last status came. Stamp them again now, before
+                    // anyone is told of the new unit: a race started in between would
+                    // otherwise log its first levels in the old one.
+                    for (seat, levels) in &mut self.levels {
+                        if let Ok(index) = seat.0.parse() {
+                            levels.2 = adapter.unit(index);
+                        }
+                    }
+                    self.log_levels();
                     let unit = adapter.shared_unit();
                     let page = manage_page(&timer.address, info.manage_url.as_deref());
                     self.registry.timers().report(&self.id, |status| {
