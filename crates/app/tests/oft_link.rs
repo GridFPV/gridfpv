@@ -56,6 +56,8 @@ struct Fake {
     clients: Arc<Mutex<Option<u32>>>,
     /// How many times `/info` has been read.
     info_reads: Arc<Mutex<u32>>,
+    /// Set to make `/info` wait before it answers, until this is cleared.
+    info_held: Arc<Mutex<bool>>,
 }
 
 /// One standing claim on the fake.
@@ -249,6 +251,9 @@ async fn write_config(
 
 async fn info(State(fake): State<Fake>) -> axum::Json<serde_json::Value> {
     *fake.info_reads.lock().unwrap() += 1;
+    while *fake.info_held.lock().unwrap() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let mut info = serde_json::json!({
         "id": "oft-fake", "boot_id": "b001", "proto": 1, "calibrated": false,
         "nodes": fake.nodes.lock().unwrap().clone(),
@@ -511,6 +516,7 @@ async fn fake_timer_up_for(up_for: Duration) -> (Fake, SocketAddr) {
         problems: Arc::default(),
         clients: Arc::default(),
         info_reads: Arc::default(),
+        info_held: Arc::default(),
     };
     let app = Router::new()
         .route("/oft/v1/stream", get(stream))
@@ -892,22 +898,28 @@ async fn a_race_started_before_the_next_status_logs_its_levels_in_the_new_unit()
     })
     .await;
 
-    // The receiver reports in: `status` names it, and its levels come with it. Then the
-    // timer goes quiet: no more `status`. Only after that does Grid read the list.
+    // The link's first read of the list, with no receiver on it, is over.
+    let reads = eventually("the list to be read", || {
+        Some(*fake.info_reads.lock().unwrap()).filter(|reads| *reads > 0)
+    })
+    .await;
+    // The receiver reports in: `status` names it, and its levels come with it. Grid asks
+    // for the list because of that `status`, and the timer is slow to answer. Meanwhile
+    // it goes quiet: no more `status`. Only then does the list arrive.
+    *fake.info_held.lock().unwrap() = true;
     *fake.nodes.lock().unwrap() = serde_json::json!([{
         "id": "0011223344ff", "chip": "stm32f1-rx5808", "fw": "0.2.0",
         "range_mhz": [5645, 5945], "max_seats": 8,
         "level": {"unit": "mV", "scale": 1}, "link": "uart",
     }]);
-    let reads = *fake.info_reads.lock().unwrap();
     *fake.status_node.lock().unwrap() = Some("0011223344ff".into());
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    eventually("the list to be asked for again", || {
+        (*fake.info_reads.lock().unwrap() > reads).then_some(())
+    })
+    .await;
     *fake.status_node.lock().unwrap() = None;
-    assert_eq!(
-        *fake.info_reads.lock().unwrap(),
-        reads,
-        "the list was read before the timer went quiet: this test proves nothing"
-    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    *fake.info_held.lock().unwrap() = false;
     eventually("the timer's unit to become millivolts", || {
         (registry.timers().list()[0].status.level_unit == Some(SignalUnit::Millivolts))
             .then_some(())
