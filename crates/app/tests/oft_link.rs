@@ -56,6 +56,8 @@ struct Fake {
     clients: Arc<Mutex<Option<u32>>>,
     /// How many times `/info` has been read.
     info_reads: Arc<Mutex<u32>>,
+    /// Set to make `/info` wait before it answers, until this is cleared.
+    info_held: Arc<Mutex<bool>>,
 }
 
 /// One standing claim on the fake.
@@ -249,6 +251,9 @@ async fn write_config(
 
 async fn info(State(fake): State<Fake>) -> axum::Json<serde_json::Value> {
     *fake.info_reads.lock().unwrap() += 1;
+    while *fake.info_held.lock().unwrap() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let mut info = serde_json::json!({
         "id": "oft-fake", "boot_id": "b001", "proto": 1, "calibrated": false,
         "nodes": fake.nodes.lock().unwrap().clone(),
@@ -511,6 +516,7 @@ async fn fake_timer_up_for(up_for: Duration) -> (Fake, SocketAddr) {
         problems: Arc::default(),
         clients: Arc::default(),
         info_reads: Arc::default(),
+        info_held: Arc::default(),
     };
     let app = Router::new()
         .route("/oft/v1/stream", get(stream))
@@ -864,6 +870,83 @@ async fn a_receiver_that_reports_millivolts_after_the_hello_is_logged_in_millivo
     })
     .await;
     assert_eq!(&chunk.levels[..3], [-900, -900, -880]);
+}
+
+/// The levels Grid holds were stamped with the unit as it was known when the timer's last
+/// `status` came. When the receiver's unit is then read, a race that starts before the
+/// next `status` must still log its levels in the receiver's unit, and only once.
+#[tokio::test]
+async fn a_race_started_before_the_next_status_logs_its_levels_in_the_new_unit() {
+    use gridfpv_events::SignalUnit;
+
+    let (fake, addr) = fake_timer().await;
+    let registry = EventRegistry::new(None).unwrap();
+    let timer_id = registry
+        .timers()
+        .create(&CreateTimerRequest {
+            name: "Gate".into(),
+            kind: TimerKind::Oft,
+            address: addr.to_string(),
+            own_id: None,
+        })
+        .unwrap()
+        .id;
+    let event = event_with_heat(&registry, &timer_id);
+    let _links = gridfpv_app::oft::spawn(registry.clone());
+    eventually("the timer to connect", || {
+        registry.timers().list()[0].status.connected.then_some(())
+    })
+    .await;
+
+    // The link's first read of the list, with no receiver on it, is over.
+    let reads = eventually("the list to be read", || {
+        Some(*fake.info_reads.lock().unwrap()).filter(|reads| *reads > 0)
+    })
+    .await;
+    // The receiver reports in: `status` names it, and its levels come with it. Grid asks
+    // for the list because of that `status`, and the timer is slow to answer. Meanwhile
+    // it goes quiet: no more `status`. Only then does the list arrive.
+    *fake.info_held.lock().unwrap() = true;
+    *fake.nodes.lock().unwrap() = serde_json::json!([{
+        "id": "0011223344ff", "chip": "stm32f1-rx5808", "fw": "0.2.0",
+        "range_mhz": [5645, 5945], "max_seats": 8,
+        "level": {"unit": "mV", "scale": 1}, "link": "uart",
+    }]);
+    *fake.status_node.lock().unwrap() = Some("0011223344ff".into());
+    eventually("the list to be asked for again", || {
+        (*fake.info_reads.lock().unwrap() > reads).then_some(())
+    })
+    .await;
+    *fake.status_node.lock().unwrap() = None;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    *fake.info_held.lock().unwrap() = false;
+    eventually("the timer's unit to become millivolts", || {
+        (registry.timers().list()[0].status.level_unit == Some(SignalUnit::Millivolts))
+            .then_some(())
+    })
+    .await;
+
+    with_event(&registry, &event, |session| {
+        session.commands(vec![Command::StartRace {
+            heat: PhaseId("heat".into()),
+        }])
+    })
+    .unwrap();
+    eventually("the race's signal to be logged", || {
+        events(&registry, &event)
+            .into_iter()
+            .any(|e| matches!(e, Event::SignalChunk(_)))
+            .then_some(())
+    })
+    .await;
+    let logged: Vec<(i32, i32, SignalUnit)> = events(&registry, &event)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::SignalThresholds(levels) => Some((levels.enter, levels.exit, levels.unit)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(logged, [(600, 550, SignalUnit::Millivolts)]);
 }
 
 // ── The timer's own page, and what it says is wrong (OFT spec v0.12, §6.3) ─────
