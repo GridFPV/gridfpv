@@ -94,6 +94,11 @@ test('an event goes to the server once a club is saved and the event is sent to 
   await expect(page.getByTestId('link-line')).toHaveText(
     `${E2E_EVENT_NAME} is sent to ${server.club}.`
   );
+  // How much data the connection has used is beside it (§13.13), and what that counts is
+  // on hover.
+  const used = page.getByTestId('link-data');
+  await expect(used).toHaveText(/^\d+(\.\d)? (B|KB|MB) used$/, { timeout: 15_000 });
+  await expect(used).toHaveAttribute('title', /since Grid connected/);
 
   // The server holds it, and shows what the Director's own public page shows.
   expect(await eventsOf('club')).toContain(E2E_EVENT_NAME);
@@ -115,6 +120,8 @@ test('an event goes to the server once a club is saved and the event is sent to 
   // Sent nowhere, it stops, and says so. What is on the server stays.
   await whereSent(page, E2E_EVENT_NAME).selectOption({ index: 0 });
   await expect(state(page)).toHaveText('Not sent');
+  // Nothing is connected, so no data figure is shown.
+  await expect(page.getByTestId('link-data')).toHaveCount(0);
   await expect(row(page, E2E_EVENT_NAME)).not.toContainText('On the server');
   expect(await eventsOf('club')).toContain(E2E_EVENT_NAME);
 });

@@ -226,8 +226,24 @@ pub struct LinkView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub server_version: Option<String>,
+    /// How much data the link has used since it last connected (§13.13).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub data: Option<LinkData>,
     /// Every event the Director has, in the order it lists them.
     pub events: Vec<LinkEvent>,
+}
+
+/// How much data the link to a server has used since it last connected, in bytes. It is
+/// what Grid sent and read. A phone's data plan counts a little more than this: the
+/// secure connection and the network add their own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "bindings/")]
+pub struct LinkData {
+    #[ts(type = "number")]
+    pub sent: u64,
+    #[ts(type = "number")]
+    pub received: u64,
 }
 
 /// Why settings were not taken.
@@ -263,6 +279,7 @@ struct Status {
     for_club: Option<String>,
     state: LinkState,
     server_version: Option<String>,
+    data: Option<LinkData>,
     events: BTreeMap<EventId, LinkEvent>,
     /// Events whose copy on the server the director said to replace.
     replace: Vec<EventId>,
@@ -582,6 +599,7 @@ impl LinkDesk {
                 .collect(),
             open: open.cloned(),
             server_version: inner.status.server_version.clone().filter(|_| live),
+            data: inner.status.data.filter(|_| live),
             events: events
                 .iter()
                 .map(|meta| {
@@ -632,6 +650,8 @@ impl LinkDesk {
             };
         }
         inner.status.state = LinkState::Connecting;
+        // A new connection counts its data from nothing.
+        inner.status.data = None;
     }
 
     /// How the connection stands.
@@ -655,6 +675,19 @@ impl LinkDesk {
             // Kept when it can be. It is said again at the next connection anyway.
             Self::keep(&mut inner, next).ok();
         }
+    }
+
+    /// How much data the link has used since it last connected.
+    pub fn report_data(&self, data: LinkData) {
+        let mut inner = self.write();
+        if inner.status.data != Some(data) {
+            inner.status.data = Some(data);
+        }
+    }
+
+    /// The connection was given up: its count is no longer shown.
+    pub fn end_data(&self) {
+        self.write().status.data = None;
     }
 
     /// How one event stands.

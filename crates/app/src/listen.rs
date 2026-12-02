@@ -68,6 +68,7 @@ async fn listen_once(registry: &EventRegistry, client: &Client) -> Result<(), Pu
         let Some(piece) = piece else {
             return Ok(());
         };
+        client.count_received(piece.len());
         held.push_str(&String::from_utf8_lossy(&piece));
         // One message ends with an empty line. Keep what comes after the last one.
         let Some(end) = held.rfind("\n\n") else {

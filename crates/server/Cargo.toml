@@ -41,6 +41,8 @@ futures-util = { version = "0.3", default-features = false }
 # Every outgoing HTTP client is built in `http.rs`. HTTPS is for the remote server
 # (`gridfpv-app`'s `link.rs`); `rustls-no-provider` leaves the crypto library to us, and
 # `ring` builds with a plain C compiler on all three release platforms.
+# Packs what a Director sends to a remote server, to spare a phone hotspot (§13.13).
+flate2 = "1"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # A server's certificate as a fingerprint and as PEM text, for the director to check and

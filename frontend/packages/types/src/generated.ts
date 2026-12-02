@@ -223,6 +223,7 @@ export type * from '@bindings/PushStatus';
 export type * from '@bindings/ServerEvent';
 export type * from '@bindings/LinkEvent';
 export type * from '@bindings/LinkEventState';
+export type * from '@bindings/LinkData';
 export type * from '@bindings/LinkClub';
 export type * from '@bindings/PilotProfile';
 export type * from '@bindings/EmailChange';

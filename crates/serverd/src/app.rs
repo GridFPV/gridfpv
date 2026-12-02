@@ -397,6 +397,9 @@ pub fn router(state: AppState) -> Router {
             people::same_site,
         ))
         .layer(DefaultBodyLimit::max(BODY_MAX))
+        // A Director may send a body packed with gzip (§13.13). It is unpacked before
+        // anything reads it, and the limit above counts it unpacked.
+        .layer(tower_http::decompression::RequestDecompressionLayer::new())
         .with_state(state)
 }
 

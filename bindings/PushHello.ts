@@ -12,4 +12,9 @@ version: string,
 /**
  * The club this Director's link token pushes into.
  */
-club: PushClub, };
+club: PushClub, 
+/**
+ * The server takes bodies packed with gzip (`Content-Encoding: gzip`). An older
+ * server leaves this out, and is sent everything as it is.
+ */
+packed: boolean, };
