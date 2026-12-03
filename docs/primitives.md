@@ -2410,8 +2410,8 @@ club, or an owner of the server.
   to for that, as it does for who holds a pilot (§13.7). It checks that it has that pilot.
 
 **Choices made while building.** Ryan agreed to 1, 2, 8 and 9, changed 3 and 10, and said
-4 and 7 are fine for now (2026-11-27). 5, 6 and 11 are not confirmed, and nor is the race
-code of §13.13.
+4 and 7 are fine for now (2026-11-27), and agreed to 6 (2026-12-03). 5 and 11 are not
+confirmed, and nor is the race code of §13.13.
 
 1. **Every event is sent** once a server is linked. There is no switch for one event. An
    event can be hidden on the server afterwards (§13.9).
