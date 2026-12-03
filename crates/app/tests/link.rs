@@ -2348,3 +2348,390 @@ async fn left_running_the_link_says_how_much_data_it_has_used() {
     );
     task.abort();
 }
+
+// ── Removing an event from the server too (§13.12) ──────────────────────────
+
+/// The director deletes an event, with "Also remove from the server" on or off.
+async fn delete(d: &Director, event: &str, server: bool) -> (StatusCode, Value) {
+    let uri = if server {
+        format!("/events/{event}?server=true")
+    } else {
+        format!("/events/{event}")
+    };
+    ask(d, true, Method::DELETE, &uri, None).await
+}
+
+fn here(d: &Director, event: &str) -> bool {
+    d.registry.meta_of(&EventId(event.to_owned())).is_some()
+}
+
+#[tokio::test]
+async fn deleting_with_the_switch_on_removes_the_event_from_the_server_too() {
+    let s = server().await;
+    let d = director();
+    let first = event(&d, "First").await;
+    let second = event(&d, "Second").await;
+    passes(&d, &first, 3).await;
+    link(&d, &s.url(), &s.token, true);
+    let client = client(&d);
+    let mut memory = Memory::default();
+    sync_all(&d.registry, &client, &mut memory).await.unwrap();
+    assert!(s.held(&first).is_some() && s.held(&second).is_some());
+
+    let (status, body) = delete(&d, &first, true).await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    // Gone here and there. The server marks it removed, as from its own page.
+    assert!(!here(&d, &first));
+    assert!(s.held(&first).is_none());
+    assert!(removed_on_server(&s, &first));
+    let (status, _) = s.read(&format!("/api/clubs/club/events/{first}")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // The other event is as it was, on both.
+    assert!(here(&d, &second));
+    assert_eq!(s.held(&second).unwrap(), log_of(&d, &second));
+    assert!(!removed_on_server(&s, &second));
+
+    // The next look sends nothing of it and is not upset by it.
+    sync_all(&d.registry, &client, &mut memory).await.unwrap();
+    assert!(s.held(&first).is_none());
+    let view = view(&d);
+    assert_eq!(view.events.len(), 1);
+    assert_eq!(view.events[0].id.0, second);
+    assert!(d.registry.link().stored().events.len() == 1);
+}
+
+#[tokio::test]
+async fn the_switch_is_off_unless_asked_and_off_keeps_the_servers_copy() {
+    let s = server().await;
+    let d = director();
+    let plain = event(&d, "Plain").await;
+    let said_no = event(&d, "Said No").await;
+    link(&d, &s.url(), &s.token, true);
+    sync_all(&d.registry, &client(&d), &mut Memory::default())
+        .await
+        .unwrap();
+
+    let (status, _) = delete(&d, &plain, false).await;
+    assert!(status.is_success());
+    let (status, _) = ask(
+        &d,
+        true,
+        Method::DELETE,
+        &format!("/events/{said_no}?server=false"),
+        None,
+    )
+    .await;
+    assert!(status.is_success());
+    for event in [&plain, &said_no] {
+        assert!(!here(&d, event));
+        assert!(s.held(event).is_some(), "the server keeps its copy");
+        assert!(!removed_on_server(&s, event));
+    }
+}
+
+#[tokio::test]
+async fn when_the_server_cannot_be_reached_nothing_is_deleted_and_the_director_is_told() {
+    let s = server().await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    passes(&d, &event, 2).await;
+    link(&d, &s.url(), &s.token, true);
+    sync_all(&d.registry, &client(&d), &mut Memory::default())
+        .await
+        .unwrap();
+    let before = log_of(&d, &event);
+
+    // The server goes away: a port nothing listens on.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = listener.local_addr().unwrap();
+    drop(listener);
+    link(&d, &format!("http://{dead}"), &s.token, true);
+    let (status, body) = delete(&d, &event, true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "Refused");
+    let message = body["message"].as_str().unwrap();
+    assert!(
+        message
+            .starts_with("The event could not be removed from the server, so nothing was deleted.")
+            && message.contains("could not be reached"),
+        "{message}"
+    );
+    // Nothing changed on either side, and the event still goes to its club.
+    assert!(here(&d, &event));
+    assert_eq!(log_of(&d, &event), before);
+    assert_eq!(s.held(&event).unwrap(), before);
+    assert!(!removed_on_server(&s, &event));
+    assert!(
+        d.registry
+            .link()
+            .club_id_of(&EventId(event.clone()))
+            .is_some()
+    );
+
+    // A token the server does not take: the same.
+    link(&d, &s.url(), "gfs_not-the-token", true);
+    let (status, body) = delete(&d, &event, true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not take the link token"),
+        "{body}"
+    );
+    assert!(here(&d, &event));
+    assert_eq!(s.held(&event).unwrap(), before);
+
+    // The director can still delete it here alone.
+    let (status, _) = delete(&d, &event, false).await;
+    assert!(status.is_success());
+    assert!(!here(&d, &event));
+    assert_eq!(s.held(&event).unwrap(), before);
+}
+
+#[tokio::test]
+async fn the_server_coming_back_lets_the_same_delete_go_through() {
+    let s = server().await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    link(&d, &s.url(), &s.token, true);
+    sync_all(&d.registry, &client(&d), &mut Memory::default())
+        .await
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = listener.local_addr().unwrap();
+    drop(listener);
+    link(&d, &format!("http://{dead}"), &s.token, true);
+    assert_eq!(delete(&d, &event, true).await.0, StatusCode::CONFLICT);
+    link(&d, &s.url(), &s.token, true);
+    assert!(delete(&d, &event, true).await.0.is_success());
+    assert!(!here(&d, &event));
+    assert!(s.held(&event).is_none());
+    assert!(removed_on_server(&s, &event));
+}
+
+#[tokio::test]
+async fn the_switch_on_an_event_with_nothing_on_the_server_just_deletes_it() {
+    let s = server().await;
+    let d = director();
+    // One that goes to no club, with a club saved.
+    let no_club = event(&d, "No Club").await;
+    save_club(&d, &s.url(), &s.token).await;
+    assert!(delete(&d, &no_club, true).await.0.is_success());
+    assert!(!here(&d, &no_club));
+
+    // One that goes to the club and was never sent.
+    let never_sent = event(&d, "Never Sent").await;
+    link(&d, &s.url(), &s.token, true);
+    assert!(delete(&d, &never_sent, true).await.0.is_success());
+    assert!(!here(&d, &never_sent));
+    assert!(
+        !removed_on_server(&s, &never_sent),
+        "no mark is left for an event the server never held"
+    );
+
+    // One already removed on the server's page.
+    let already = event(&d, "Already").await;
+    link(&d, &s.url(), &s.token, true);
+    sync_all(&d.registry, &client(&d), &mut Memory::default())
+        .await
+        .unwrap();
+    remove_on_the_page(&s, &already).await;
+    assert!(delete(&d, &already, true).await.0.is_success());
+    assert!(!here(&d, &already));
+    assert!(removed_on_server(&s, &already));
+
+    // No server saved at all.
+    let alone = director();
+    let event = event(&alone, "Alone").await;
+    assert!(delete(&alone, &event, true).await.0.is_success());
+    assert!(!here(&alone, &event));
+}
+
+#[tokio::test]
+async fn only_the_director_may_delete_with_the_switch_and_only_an_event_that_is_there() {
+    let s = server().await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    link(&d, &s.url(), &s.token, true);
+    sync_all(&d.registry, &client(&d), &mut Memory::default())
+        .await
+        .unwrap();
+
+    // A visitor on the network cannot, and the server is not asked.
+    let (status, _) = ask(
+        &d,
+        false,
+        Method::DELETE,
+        &format!("/events/{event}?server=true"),
+        None,
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(here(&d, &event));
+    assert!(s.held(&event).is_some());
+    assert!(!removed_on_server(&s, &event));
+
+    // An event that is not here is not looked for on the server.
+    let (status, body) = delete(&d, "no-such-event", true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "UnknownScope");
+
+    // A value that is not yes or no is refused, and nothing is deleted.
+    let (status, _) = ask(
+        &d,
+        true,
+        Method::DELETE,
+        &format!("/events/{event}?server=maybe"),
+        None,
+    )
+    .await;
+    assert!(status.is_client_error(), "{status}");
+    assert!(here(&d, &event));
+    assert!(s.held(&event).is_some());
+}
+
+#[tokio::test]
+async fn an_event_goes_from_the_club_it_was_sent_to_and_no_other() {
+    let s = server().await;
+    let (north, north_token) = north(&s);
+    let d = director();
+    let ours = event(&d, "Ours").await;
+    let theirs = event(&d, "Theirs").await;
+    let recon_club = save_club(&d, &s.url(), &s.token).await;
+    let north_club = save_club(&d, &s.url(), &north_token).await;
+    send_to(&d, &ours, Some(&recon_club)).await;
+    send_to(&d, &theirs, Some(&north_club)).await;
+    for club in d.registry.link().stored().clubs {
+        let client = Client::new(&club).unwrap();
+        d.registry.link().begin(&club);
+        sync_all(&d.registry, &client, &mut Memory::default())
+            .await
+            .unwrap();
+    }
+    assert!(held_in(&s, &recon(), &ours).is_some());
+    assert!(held_in(&s, &north, &theirs).is_some());
+
+    // North's event is removed from North, while Recon's is the open one.
+    open(&d, &ours).await;
+    assert!(delete(&d, &theirs, true).await.0.is_success());
+    assert!(held_in(&s, &north, &theirs).is_none());
+    assert!(
+        s.state
+            .book
+            .event_note(&north, &theirs)
+            .removed_at
+            .is_some()
+    );
+    assert!(held_in(&s, &recon(), &ours).is_some());
+    assert!(here(&d, &ours));
+}
+
+#[tokio::test]
+async fn left_running_a_deleted_event_does_not_come_back_from_this_laptop_or_another() {
+    let s = server().await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    passes(&d, &event, 2).await;
+    let club = save_club(&d, &s.url(), &s.token).await;
+    send_to(&d, &event, Some(&club)).await;
+    let task = spawn(d.registry.clone());
+    until("first push", 10, || {
+        s.held(&event).is_some_and(|h| h == log_of(&d, &event))
+    })
+    .await;
+
+    // A second laptop holds the same event, from a copy of the first one's data.
+    let other_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        other_dir.path().join("index.html"),
+        "<title>console</title>",
+    )
+    .unwrap();
+    copy_dir(&d.dir.path().join("data"), &other_dir.path().join("data"));
+    let other_registry = EventRegistry::new(Some(other_dir.path().join("data"))).unwrap();
+    let other = Director {
+        app: build_app(other_registry.clone(), other_dir.path()),
+        registry: other_registry,
+        dir: other_dir,
+    };
+    assert!(here(&other, &event));
+
+    // Deleted while the race is still open and the link is live.
+    let (status, body) = delete(&d, &event, true).await;
+    assert!(status.is_success(), "{status}: {body}");
+    assert!(s.held(&event).is_none());
+    // The running link does not put it back, and stays up.
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(s.held(&event).is_none());
+    assert!(removed_on_server(&s, &event));
+    assert!(view(&d).events.is_empty());
+
+    // The other laptop is told it was removed, and sends none of it by itself.
+    let other_task = spawn(other.registry.clone());
+    open(&other, &event).await;
+    until("the other laptop is told", 20, || {
+        state_of(&other, &event) == LinkEventState::Removed
+    })
+    .await;
+    passes(&other, &event, 2).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(s.held(&event).is_none());
+
+    // Its director says to send it again, and then it is back.
+    send_it_again(&other, &event).await;
+    until("it is sent again", 20, || {
+        s.held(&event).is_some_and(|h| h == log_of(&other, &event))
+    })
+    .await;
+    assert!(!removed_on_server(&s, &event));
+    task.abort();
+    other_task.abort();
+}
+
+#[tokio::test]
+async fn a_server_from_before_the_switch_still_loses_its_copy() {
+    // A server that does not read `removed`: the query is taken off on the way in.
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::open(dir.path()).unwrap();
+    let token = state
+        .book
+        .new_token(&ClubId("club".into()), "laptop")
+        .unwrap()
+        .1;
+    let app = router(state.clone()).layer(axum::middleware::from_fn(
+        |mut request: Request<Body>, next: axum::middleware::Next| async move {
+            let path = request.uri().path().to_owned();
+            *request.uri_mut() = path.parse().unwrap();
+            next.run(request).await
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let s = Server {
+        dir,
+        state,
+        addr,
+        token,
+        task,
+    };
+    let d = director();
+    let event = event(&d, "Friday").await;
+    link(&d, &s.url(), &s.token, true);
+    sync_all(&d.registry, &client(&d), &mut Memory::default())
+        .await
+        .unwrap();
+    assert!(s.held(&event).is_some());
+
+    assert!(delete(&d, &event, true).await.0.is_success());
+    assert!(!here(&d, &event));
+    assert!(s.held(&event).is_none(), "the copy is gone");
+    assert!(
+        !removed_on_server(&s, &event),
+        "an old server leaves no mark"
+    );
+}

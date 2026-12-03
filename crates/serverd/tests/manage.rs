@@ -1025,6 +1025,202 @@ async fn one_clubs_token_cannot_bring_back_what_another_club_removed() {
     assert_eq!(status, StatusCode::CONFLICT, "North's is still removed");
 }
 
+/// What the server answers a Director about an event that was removed.
+fn says_removed() -> Value {
+    json!({ "reason": "Removed", "held": { "len": 0, "chain": Chain::start().to_hex() } })
+}
+
+#[tokio::test]
+async fn a_director_removing_an_event_from_grid_leaves_it_as_removed_as_from_the_page() {
+    let rig = rig();
+    let all = entries(4);
+    send_event(&rig, &rig.north, "open-day", "Open Day", 4).await;
+    send_event(&rig, &rig.north, "club-night", "Club Night", 2).await;
+    send_event(&rig, &rig.south, "open-day", "South Open Day", 2).await;
+    let director = rig.member("Dee", "north", Role::Director);
+    // Hidden first: the mark must not outlive the removal.
+    let (status, _) = send(
+        &rig,
+        By::Session(&director),
+        Method::PUT,
+        "/api/clubs/north/events/open-day/listing",
+        Some(json!({ "hidden": true })),
+    )
+    .await;
+    assert!(status.is_success());
+
+    let (status, _) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::DELETE,
+        "/push/events/open-day?removed=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    // Gone for everyone. The club's other event and the other club's are not touched.
+    assert_eq!(
+        listed(&rig, By::Session(&director), "north").await,
+        ["Club Night"]
+    );
+    assert_eq!(
+        opens(&rig, "north", "open-day").await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(opens(&rig, "north", "club-night").await, StatusCode::OK);
+    assert_eq!(opens(&rig, "south", "open-day").await, StatusCode::OK);
+    assert_eq!(listed(&rig, By::Nobody, "south").await, ["South Open Day"]);
+
+    // Another laptop that still holds it cannot put it back by itself.
+    for (method, path, body) in [
+        (Method::GET, "/push/events/open-day", None),
+        (
+            Method::PUT,
+            "/push/events/open-day",
+            Some(header("open-day", "Open Day", 1)),
+        ),
+        (
+            Method::POST,
+            "/push/events/open-day/log",
+            Some(batch(&all, 0)),
+        ),
+    ] {
+        let (status, answer) = send(&rig, By::Token(&rig.north), method.clone(), path, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method} {path}");
+        assert_eq!(answer, says_removed(), "{method} {path}");
+    }
+    let (_, held) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::GET,
+        "/push/events",
+        None,
+    )
+    .await;
+    let mut held = held.as_array().unwrap().clone();
+    held.sort_by_key(|event| event["id"].as_str().unwrap().to_owned());
+    assert_eq!(held[1]["id"], "open-day");
+    assert_eq!(held[1]["removed"], true);
+    assert_eq!(held[0]["removed"], false);
+
+    // Asked twice is the same as once, and it stays removed over a restart.
+    let rig = rig.restarted();
+    let (status, _) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::DELETE,
+        "/push/events/open-day?removed=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, answer) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::GET,
+        "/push/events/open-day",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer, says_removed());
+
+    // "Send it again" still brings it back, listed, not hidden.
+    let (status, _) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::DELETE,
+        "/push/events/open-day",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    send_event(&rig, &rig.north, "open-day", "Open Day", 4).await;
+    assert_eq!(
+        listed(&rig, By::Nobody, "north").await,
+        ["Club Night", "Open Day"]
+    );
+}
+
+#[tokio::test]
+async fn removing_from_grid_needs_the_clubs_own_token_and_an_event_that_is_there() {
+    let rig = rig();
+    send_event(&rig, &rig.north, "open-day", "Open Day", 2).await;
+    let owner = rig.owner("Oz");
+
+    // No token, a made-up one, or a signed-in person on the Director's route: nothing.
+    for by in [By::Nobody, By::Token("gfs_made-up"), By::Session(&owner)] {
+        let (status, _) = send(
+            &rig,
+            by,
+            Method::DELETE,
+            "/push/events/open-day?removed=true",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // Another club's token reaches only that club's events. It holds none by this id.
+    let (status, _) = send(
+        &rig,
+        By::Token(&rig.south),
+        Method::DELETE,
+        "/push/events/open-day?removed=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(opens(&rig, "north", "open-day").await, StatusCode::OK);
+    assert_eq!(listed(&rig, By::Nobody, "north").await, ["Open Day"]);
+
+    // An event never sent is not there to remove, and no mark is left for it: sent later,
+    // it is taken.
+    let (status, _) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::DELETE,
+        "/push/events/never-sent?removed=true",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(rig.state.book.event_notes(&club("north")).is_empty());
+    assert!(rig.state.book.event_notes(&club("south")).is_empty());
+    send_event(&rig, &rig.north, "never-sent", "Sent After All", 2).await;
+    assert_eq!(opens(&rig, "north", "never-sent").await, StatusCode::OK);
+
+    // Not an id, or a value that is not yes or no: refused, nothing removed.
+    for path in [
+        "/push/events/..%2Fbook?removed=true",
+        "/push/events/open-day?removed=maybe",
+    ] {
+        let (status, _) = send(&rig, By::Token(&rig.north), Method::DELETE, path, None).await;
+        assert!(status.is_client_error(), "{path}: {status}");
+    }
+    assert_eq!(opens(&rig, "north", "open-day").await, StatusCode::OK);
+
+    // `removed=false` is the old meaning: the copy is cleared and may be sent again.
+    let (status, _) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::DELETE,
+        "/push/events/open-day?removed=false",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(
+        &rig,
+        By::Token(&rig.north),
+        Method::GET,
+        "/push/events/open-day",
+        None,
+    )
+    .await;
+    assert_ne!(status, StatusCode::CONFLICT, "it was not marked removed");
+}
+
 #[tokio::test]
 async fn what_the_server_holds_is_told_only_to_a_token() {
     let rig = rig();

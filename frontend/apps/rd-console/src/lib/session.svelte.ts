@@ -1242,9 +1242,12 @@ export class Session {
    * `undefined` if a gated Director's token prompt was cancelled, or throws on any other failure
    * (an unknown id is a **404**).
    */
-  async deleteEvent(id: EventMeta['id']): Promise<true | undefined> {
+  async deleteEvent(
+    id: EventMeta['id'],
+    options: { server?: boolean } = {}
+  ): Promise<true | undefined> {
     const deleted = await this.#privilegedWrite(async (token) => {
-      await this.#api.deleteEvent(this.baseUrl, id, token);
+      await this.#api.deleteEvent(this.baseUrl, id, token, { server: options.server });
       return true as const;
     });
     if (!deleted) return undefined;

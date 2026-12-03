@@ -371,6 +371,20 @@ impl Client {
         Err(Self::unexpected(response).await)
     }
 
+    /// Remove an event from the server, as someone who runs the club does on its page: the
+    /// server keeps none of it and takes none of it until told to. Holding none is as good.
+    /// A server from before this was built clears its copy and does not mark it.
+    pub async fn remove(&self, event: &EventId) -> Result<(), PushError> {
+        let path = format!("/push/events/{}?removed=true", event.0);
+        let response = self
+            .send(self.request(reqwest::Method::DELETE, &path))
+            .await?;
+        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        Err(Self::unexpected(response).await)
+    }
+
     /// Open the stream the server tells this Director things on (`GET /push/listen`). It
     /// stays open: read it a piece at a time with [`reqwest::Response::chunk`]. The server
     /// writes to it every few seconds, so a long silence means the connection is dead.

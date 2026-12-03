@@ -161,14 +161,26 @@ Ask an owner of the server to bring the club back. Grid then carries on by itsel
 
 ## Removed on the server
 
-Someone who runs your club removed this event on the server's page. Grid sends none of it
-while it says this. Your own copy is not touched.
+Someone who runs your club removed this event on the server's page, or deleted it from
+the server in Grid on another computer. Grid sends none of it while it says this. Your own copy is not touched.
 
 Press **Send it again** if it should be on the server after all.
 
 A director can also **hide** an event on the server's page. A hidden event is left out of
 the list there, but anyone who has its link can still open it. Grid keeps sending a hidden
 event as usual.
+
+## Deleting an event
+
+Deleting an event in Grid does not remove it from the server. The server keeps its copy,
+and the results stay there for your club.
+
+If you want it gone from the server too, turn on **Also remove from the server** in the
+Delete box. The switch is off every time the box opens. It only shows for an event that is
+sent to a club.
+
+If Grid cannot reach the server, nothing is deleted, and the box tells you. You can try
+again later, or turn the switch off and delete the event in Grid only.
 
 ## A server with its own certificate
 
