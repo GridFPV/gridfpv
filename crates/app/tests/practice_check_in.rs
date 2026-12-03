@@ -681,3 +681,232 @@ async fn a_checked_in_pilot_is_ranked_on_their_own_laps_once_the_race_is_saved()
     // Bee's 11 beats Ace's 12. The 5 second lap flown before Ace took the seat is nobody's.
     assert_eq!(ranking, [("Bee".to_string(), 11), ("Ace".to_string(), 12)]);
 }
+
+// ── At the kiosk (§11.8): a pass is the pilot, on the tablet the director set up ──
+
+const KIOSK: &str = "192.168.1.50:50000";
+const PASS: &str = "x-gridfpv-kiosk";
+
+impl Rig {
+    /// The director makes a kiosk code and types it on the tablet. Returns the tablet's
+    /// cookie, as a header value.
+    async fn tablet(&self) -> String {
+        let made = send(
+            &self.app,
+            HERE,
+            Method::POST,
+            "/kiosk/codes",
+            None,
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(made.status, StatusCode::OK, "{}", made.body);
+        let code = made.json()["codes"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/public/pilot/kiosk/device")
+            .header(header::HOST, "192.168.1.5:8081")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "code": code }).to_string()))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(KIOSK.parse::<SocketAddr>().unwrap()));
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let set = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        set.split(';').next().unwrap().to_owned()
+    }
+
+    /// A pilot types their code at the kiosk and is given a pass.
+    async fn pass(&self, tablet: &str, callsign: &str) -> String {
+        let access = send(
+            &self.app,
+            HERE,
+            Method::GET,
+            &format!("/events/{}/access", self.event),
+            None,
+            None,
+            &[],
+        )
+        .await
+        .json();
+        let id = self.pilot(callsign);
+        let code = access["pilots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pilot"] == id)
+            .unwrap_or_else(|| panic!("{callsign} has a code"))["code"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let answer = send(
+            &self.app,
+            KIOSK,
+            Method::POST,
+            "/public/pilot/kiosk",
+            None,
+            Some(json!({ "code": code })),
+            &[("cookie", tablet)],
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+        answer.json()["pass"].as_str().unwrap().to_owned()
+    }
+
+    /// Take or drop at the kiosk, with whatever headers the test gives.
+    async fn at_kiosk(&self, route: &str, n: Option<u32>, extra: &[(&str, &str)]) -> Answer {
+        let mut body = n.map_or(json!({}), seat);
+        body["race"] = json!(self.race());
+        send(
+            &self.app,
+            KIOSK,
+            Method::POST,
+            &format!("/public/pilot/checkin/{route}"),
+            None,
+            Some(body),
+            extra,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn a_pilot_takes_and_drops_a_seat_at_the_kiosk_and_the_laps_are_theirs() {
+    let rig = rig().await;
+    let tablet = rig.tablet().await;
+    let ace = rig.pass(&tablet, "Ace").await;
+    let with_ace = [("cookie", tablet.as_str()), (PASS, ace.as_str())];
+
+    assert_eq!(
+        rig.at_kiosk("take", Some(1), &with_ace).await.status,
+        StatusCode::OK
+    );
+    rig.cross(1, 10).await;
+    rig.cross(1, 25).await;
+    assert_eq!(
+        rig.seats(&rig.state().await).await,
+        ["Ace [Ace*:15]", "- []", "- []"]
+    );
+
+    // The next pilot at the same tablet has their own pass, and takes the other seat.
+    let bee = rig.pass(&tablet, "Bee").await;
+    let with_bee = [("cookie", tablet.as_str()), (PASS, bee.as_str())];
+    assert_eq!(
+        rig.at_kiosk("take", Some(2), &with_bee).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        rig.seats(&rig.state().await).await,
+        ["Ace [Ace*:15]", "Bee [Bee*:]", "- []"]
+    );
+    // Bee's pass drops Bee's seat and nobody else's.
+    assert_eq!(
+        rig.at_kiosk("drop", None, &with_bee).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        rig.seats(&rig.state().await).await,
+        ["Ace [Ace*:15]", "- [Bee:]", "- []"]
+    );
+    let again = rig.at_kiosk("drop", None, &with_bee).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "{}", again.body);
+    assert_eq!(
+        rig.seats(&rig.state().await).await,
+        ["Ace [Ace*:15]", "- [Bee:]", "- []"]
+    );
+
+    // Ace drops theirs. The laps stay Ace's.
+    assert_eq!(
+        rig.at_kiosk("drop", None, &with_ace).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        rig.seats(&rig.state().await).await,
+        ["- [Ace:15]", "- [Bee:]", "- []"]
+    );
+}
+
+#[tokio::test]
+async fn at_the_kiosk_the_pass_decides_who_takes_the_seat_and_nothing_else_does() {
+    let rig = rig().await;
+    let tablet = rig.tablet().await;
+    let ace = rig.pass(&tablet, "Ace").await;
+    let empty = ["- []", "- []", "- []"];
+
+    // The tablet alone is nobody.
+    for route in ["take", "drop"] {
+        let answer = rig
+            .at_kiosk(route, Some(1), &[("cookie", tablet.as_str())])
+            .await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{route}");
+    }
+    // A pass that was made up, and a real pass on a device that is not the kiosk.
+    for extra in [
+        vec![("cookie", tablet.as_str()), (PASS, "not-a-pass")],
+        vec![(PASS, ace.as_str())],
+        vec![
+            ("cookie", "gridfpv_kiosk=not-the-tablet"),
+            (PASS, ace.as_str()),
+        ],
+    ] {
+        let answer = rig.at_kiosk("take", Some(1), &extra).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{extra:?}");
+    }
+    assert_eq!(rig.seats(&rig.state().await).await, empty);
+
+    // Dan once signed in on this tablet the ordinary way. With Ace's pass it is Ace.
+    let dan = rig.sign_in("Dan").await;
+    let both = format!("{tablet}; gridfpv_pilot={}", dan.1);
+    let answer = rig
+        .at_kiosk("take", Some(1), &[("cookie", &both), (PASS, &ace)])
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(
+        rig.seats(&rig.state().await).await,
+        ["Ace [Ace*:]", "- []", "- []"]
+    );
+    // And a pass that has run out does not fall back to Dan.
+    let done = send(
+        &rig.app,
+        KIOSK,
+        Method::DELETE,
+        "/public/pilot/kiosk",
+        None,
+        None,
+        &[("cookie", tablet.as_str()), (PASS, ace.as_str())],
+    )
+    .await;
+    assert!(done.status.is_success(), "{}", done.body);
+    for route in ["take", "drop"] {
+        let answer = rig
+            .at_kiosk(route, Some(2), &[("cookie", &both), (PASS, &ace)])
+            .await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{route}");
+    }
+    // Pressing Done does not give the seat up: Ace is still flying.
+    assert_eq!(
+        rig.seats(&rig.state().await).await,
+        ["Ace [Ace*:]", "- []", "- []"]
+    );
+
+    // The same rules as on a phone: a seat with a name on it is not open, in words.
+    let bee = rig.pass(&tablet, "Bee").await;
+    let answer = rig
+        .at_kiosk("take", Some(3), &[("cookie", &tablet), (PASS, &bee)])
+        .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+    assert_eq!(
+        answer.message(),
+        "that seat in race 1 of Open Practice has a pilot named on it, so it cannot be taken"
+    );
+}
