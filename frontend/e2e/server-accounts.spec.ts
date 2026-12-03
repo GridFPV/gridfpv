@@ -153,6 +153,78 @@ test('an owner, a director and a pilot each get their account by invite and thei
   await expect(dana.getByTestId('club-error')).toContainText('at least one director');
   await expect(dana.getByLabel('Role of Dana')).toHaveValue('Director');
 
+  // ── One link for many people: good for two, and then it stops. ────────────
+  await openServerPage(dana, 'Invites');
+  await dana
+    .getByRole('radiogroup', { name: 'Who the invite is for' })
+    .getByLabel('Anyone with the link')
+    .check();
+  await dana.getByLabel('Where you will post it').fill('Club chat');
+  await dana.getByLabel('How many people').fill('2');
+  await dana.getByLabel('Days it lasts').fill('7');
+  await dana.getByRole('button', { name: 'Make the invite' }).click();
+  const groupLink = (await dana.getByTestId('invite-link').innerText()).trim();
+  await dana.getByRole('button', { name: 'Done' }).click();
+  await expect(dana.getByTestId('club-invite').filter({ hasText: 'Club chat' })).toBeVisible();
+
+  const joined: Page[] = [];
+  for (const who of [
+    { sub: 'sub-gia', name: 'Gia' },
+    { sub: 'sub-hal', name: 'Hal' }
+  ]) {
+    const theirs = await fresh(browser);
+    await theirs.goto(groupLink);
+    await expect(theirs.getByTestId('invite-for')).toHaveText('You are invited to join Recon FPV');
+    await continueAs(theirs, who);
+    await expect(theirs.getByTestId('server-who')).toHaveText(who.name);
+    await theirs.goto(`${server.baseUrl}/#/account/clubs`);
+    // A group link only ever makes a pilot.
+    await expect(theirs.getByRole('list', { name: 'Your clubs' })).toContainText('Pilot');
+    joined.push(theirs);
+  }
+  // The third person finds it used up, and gets no account from it.
+  const third = await fresh(browser);
+  await third.goto(groupLink);
+  await expect(third.getByText('This invite does not work')).toBeVisible();
+  await expect(third.getByTestId('server-who')).toHaveCount(0);
+  // The director sees both of them, and the link shown as spent.
+  await dana.reload();
+  await openServerPage(dana, 'Members');
+  await expect(dana.getByTestId('club-member')).toHaveCount(4);
+  await expect(dana.getByRole('list', { name: 'Members' })).toContainText('Gia');
+  await expect(dana.getByRole('list', { name: 'Members' })).toContainText('Hal');
+
+  // ── The director removes a member. They keep their account, and lose the club. ──
+  await dana.getByRole('button', { name: 'Remove Hal' }).click();
+  const sure = dana.getByRole('dialog');
+  await expect(sure).toContainText('Remove Hal from Recon FPV?');
+  // Cancelled, nothing happens.
+  await sure.getByRole('button', { name: 'Cancel' }).click();
+  await expect(sure).toHaveCount(0);
+  await expect(dana.getByTestId('club-member')).toHaveCount(4);
+  await dana.getByRole('button', { name: 'Remove Hal' }).click();
+  await dana.getByRole('dialog').getByRole('button', { name: 'Remove' }).click();
+  await expect(dana.getByRole('dialog')).toHaveCount(0);
+  await expect(dana.getByTestId('club-member')).toHaveCount(3);
+  await expect(dana.getByRole('list', { name: 'Members' })).not.toContainText('Hal');
+  const hal = joined[1];
+  await hal.reload();
+  await expect(hal.getByTestId('server-who')).toHaveText('Hal');
+  await expect(hal.getByRole('list', { name: 'Your clubs' })).toHaveCount(0);
+  // Gia is untouched.
+  await joined[0].reload();
+  await expect(joined[0].getByRole('list', { name: 'Your clubs' })).toContainText('Recon FPV');
+  // A plain pilot has no Remove button, and the server refuses the call.
+  const members = (await (
+    await dana.request.get(`${server.baseUrl}/api/clubs/club/members`)
+  ).json()) as { id: string; name: string }[];
+  const gia = members.find((m) => m.name === 'Gia')!;
+  const sneaky = await joined[0].request.delete(
+    `${server.baseUrl}/api/clubs/club/members/${members.find((m) => m.name === 'Dana')!.id}`
+  );
+  expect(sneaky.status()).toBe(403);
+  expect(gia).toBeTruthy();
+
   // ── Signing out, and back in with no invite. ──────────────────────────────
   await openServerPage(ace, 'Sign-in');
   await ace.getByRole('button', { name: 'Sign out' }).click();

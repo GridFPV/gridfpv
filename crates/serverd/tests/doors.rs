@@ -507,6 +507,13 @@ struct Rig {
     pilot: String,
     /// A director of South, with no place in North.
     elsewhere: String,
+    /// A director of South who is also a plain pilot of North. Running one club gives
+    /// nothing in the other.
+    both: String,
+    /// An approver of South, with no place in North.
+    other_approver: String,
+    /// Signed in, and in no club at all.
+    nowhere: String,
 }
 
 fn club(id: &str) -> ClubId {
@@ -586,6 +593,47 @@ async fn rig() -> Rig {
     let (flier_id, flier) = member("Fay", "north", Role::Pilot);
     let pilot = member("Pip", "north", Role::Pilot).1;
     let elsewhere = member("Sal", "south", Role::Director).1;
+    let (both_id, both) = member("Bo", "south", Role::Director);
+    {
+        let (_, again) = state
+            .accounts
+            .new_invite(
+                NewInvite {
+                    kind: InviteKind::Personal {
+                        club: club("north"),
+                        role: Role::Pilot,
+                        pilot: None,
+                    },
+                    label: "Bo in North".into(),
+                    max_uses: 1,
+                    expires_at: None,
+                },
+                None,
+                now_ms(),
+            )
+            .unwrap();
+        state
+            .accounts
+            .accept_invite(
+                &again,
+                &gridfpv_serverd::accounts::AccountId(both_id),
+                now_ms(),
+            )
+            .unwrap();
+    }
+    let other_approver = member("Ann", "south", Role::Approver).1;
+    let nowhere = {
+        let sign_in = NewSignIn {
+            provider: "discord",
+            subject: "subject-of-Nell",
+            label: "Nell",
+        };
+        state
+            .accounts
+            .join_open(&sign_in, "Nell", now_ms())
+            .unwrap()
+            .1
+    };
 
     let rig = Rig {
         app: router(state.clone()),
@@ -598,6 +646,9 @@ async fn rig() -> Rig {
         flier,
         pilot,
         elsewhere,
+        both,
+        other_approver,
+        nowhere,
         _dir: dir,
     };
     // North has an event, Friday, that names Ace. Fay holds Ace.
@@ -752,34 +803,42 @@ async fn each_route_turns_away_everyone_it_is_not_for() {
                     "a made-up session: {what}"
                 );
 
-                let refused: &[(&str, &String)] = match door {
-                    Door::Account => &[],
-                    Door::Member => &[("another club's director", &rig.elsewhere)],
-                    Door::Answers => &[
-                        ("a pilot", &rig.pilot),
-                        ("another club's director", &rig.elsewhere),
-                    ],
-                    Door::Runs => &[
+                // People with no standing in North, whatever they are elsewhere.
+                let outside: [(&str, &String); 3] = [
+                    ("another club's director", &rig.elsewhere),
+                    ("another club's approver", &rig.other_approver),
+                    ("someone in no club", &rig.nowhere),
+                ];
+                // A director of South who is only a pilot here.
+                let only_a_pilot_here = ("another club's director who is a pilot here", &rig.both);
+                let mut refused: Vec<(&str, &String)> = match door {
+                    Door::Account => vec![],
+                    Door::Member => vec![],
+                    Door::Answers => vec![("a pilot", &rig.pilot), only_a_pilot_here],
+                    Door::Runs => vec![
                         ("a pilot", &rig.pilot),
                         ("an approver", &rig.approver),
-                        ("another club's director", &rig.elsewhere),
+                        only_a_pilot_here,
                     ],
                     // Holding no pilot the event names: even those who run the club.
-                    Door::PilotOfEvent => &[
+                    Door::PilotOfEvent => vec![
                         ("a pilot with no pilot", &rig.pilot),
                         ("an approver", &rig.approver),
                         ("a director", &rig.director),
                         ("the owner", &rig.owner),
-                        ("another club's director", &rig.elsewhere),
+                        only_a_pilot_here,
                     ],
-                    Door::Owner => &[
+                    Door::Owner => vec![
                         ("a pilot", &rig.pilot),
                         ("an approver", &rig.approver),
                         ("a director", &rig.director),
-                        ("another club's director", &rig.elsewhere),
+                        only_a_pilot_here,
                     ],
                     Door::Anyone | Door::Token => unreachable!(),
                 };
+                if door != Door::Account {
+                    refused.extend(outside);
+                }
                 for (who, session) in refused {
                     let (status, text) = ask(Who::Session(session)).await;
                     assert_eq!(status, StatusCode::FORBIDDEN, "{who}: {what}: {text}");

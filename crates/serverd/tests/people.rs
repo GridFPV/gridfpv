@@ -727,6 +727,159 @@ async fn using_a_link_needs_an_account_and_a_link_that_works() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn a_group_link_stops_working_when_it_is_used_up_or_past_its_end() {
+    let rig = rig();
+    let now = now_ms();
+    // `made` is when the link was made: one that has ended was made before its end.
+    let group = |max_uses: u32, expires_at: i64, made: i64| -> String {
+        rig.state
+            .accounts
+            .new_invite(
+                NewInvite {
+                    kind: InviteKind::Group {
+                        club: club("north"),
+                    },
+                    label: "Club night".into(),
+                    max_uses,
+                    expires_at: Some(expires_at),
+                },
+                None,
+                made,
+            )
+            .unwrap()
+            .1
+    };
+    let in_north = |me: &Value| {
+        me["account"]["clubs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["club"]["id"] == "north")
+    };
+    let people: Vec<Person> = ["Ace", "Bee", "Cat"]
+        .iter()
+        .map(|name| rig.member(name, "south", Role::Pilot))
+        .collect();
+
+    // Good for two people. Both get in as pilots, and nothing more than that.
+    let two = group(2, now + 86_400_000, now);
+    let path = format!("/api/invites/{two}/accept");
+    for person in &people[..2] {
+        let (status, me) = call(&rig, Some(person), Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{me}");
+        assert!(
+            me["account"]["clubs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["club"]["id"] == "north" && c["role"] == "Pilot"),
+            "{me}"
+        );
+    }
+    // The third person is turned away, and is in no new club.
+    let (status, _) = call(&rig, Some(&people[2]), Method::POST, &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, me) = call(&rig, Some(&people[2]), Method::GET, "/api/me", None).await;
+    assert!(!in_north(&me), "{me}");
+    // The link's own page says it does not work, to anyone.
+    let (status, _) = call(
+        &rig,
+        None,
+        Method::GET,
+        &format!("/api/invites/{two}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // One that ended a moment ago, with uses left.
+    let ended = group(10, now - 1, now - 86_400_000);
+    let (status, _) = call(
+        &rig,
+        Some(&people[2]),
+        Method::POST,
+        &format!("/api/invites/{ended}/accept"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &rig,
+        None,
+        Method::GET,
+        &format!("/api/invites/{ended}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, me) = call(&rig, Some(&people[2]), Method::GET, "/api/me", None).await;
+    assert!(!in_north(&me), "{me}");
+}
+
+#[tokio::test]
+async fn a_sign_in_that_has_run_out_opens_nothing() {
+    let rig = rig();
+    let boss = rig.member("Boss", "north", Role::Director);
+    let now = now_ms();
+    let old = rig
+        .state
+        .accounts
+        .new_session(
+            &boss.id,
+            now - gridfpv_serverd::accounts::SESSION_MS - 1_000,
+        )
+        .unwrap();
+    let nearly = rig
+        .state
+        .accounts
+        .new_session(
+            &boss.id,
+            now - gridfpv_serverd::accounts::SESSION_MS + 60_000,
+        )
+        .unwrap();
+
+    // The one that ran out is nobody: the page shows it as signed out, and what needs
+    // an account or a role is refused.
+    let ((status, me), _) = call_with(&rig, Some(&old), Method::GET, "/api/me", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(me["account"].is_null(), "{me}");
+    for (method, path, body) in [
+        (Method::GET, "/api/clubs/north/members", None),
+        (Method::GET, "/api/clubs/north/tokens", None),
+        (
+            Method::PATCH,
+            "/api/me",
+            Some(json!({"name": "Taken Over"})),
+        ),
+        (
+            Method::POST,
+            "/api/clubs/north/invites",
+            Some(json!({"kind": "Personal", "label": "x", "role": "Director"})),
+        ),
+    ] {
+        let ((status, _), _) = call_with(&rig, Some(&old), method.clone(), path, body, &[]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    // One with a minute left still works, and so does the person's newest one.
+    for session in [nearly.as_str(), boss.session.as_str()] {
+        let ((status, me), _) =
+            call_with(&rig, Some(session), Method::GET, "/api/me", None, &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["account"]["name"], "Boss", "{me}");
+        let ((status, _), _) = call_with(
+            &rig,
+            Some(session),
+            Method::GET,
+            "/api/clubs/north/members",
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
+
 // ── Members and roles ───────────────────────────────────────────────────────
 
 #[tokio::test]
