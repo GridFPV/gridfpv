@@ -14,7 +14,8 @@
    * The **admin area** looks different on purpose, so it is plain which one is open:
    * - **Club** is for those who run a club: its members, invites, pilots, events, link
    *   tokens and settings. With more than one club, the page itself has a box to pick which.
-   * - **Server** is for an owner of the server: its clubs, how people sign in, and email.
+   * - **Server** is for an owner of the server: its clubs, its owners, how people sign in,
+   *   and email.
    *
    * A part someone has no say in is not shown. Using a thing and setting it up are kept
    * apart: nothing in the pilot area runs a club or the server.
@@ -96,6 +97,7 @@
     if (side === 'server') {
       return [
         { key: 'clubs', label: 'Clubs', to: { kind: 'admin', page: 'clubs' } },
+        { key: 'owners', label: 'Owners', to: { kind: 'admin', page: 'owners' } },
         { key: 'sign-in', label: 'Sign-in', to: { kind: 'admin', page: 'sign-in' } },
         { key: 'email', label: 'Email', to: { kind: 'admin', page: 'email' } }
       ];

@@ -178,6 +178,14 @@ fn doors() -> Vec<(Method, &'static str, Door, Option<Value>)> {
             Owner,
             Some(json!({"archived": true})),
         ),
+        // ── Who owns the server ─────────────────────────────────────────────
+        (Method::GET, "/api/accounts", Owner, None),
+        (
+            Method::PUT,
+            "/api/accounts/{account}/owner",
+            Owner,
+            Some(json!({"owner": false})),
+        ),
         // ── Helping someone who cannot sign in ──────────────────────────────
         (Method::GET, "/api/accounts/{account}/sign-ins", Owner, None),
         (

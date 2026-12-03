@@ -733,6 +733,66 @@ impl Accounts {
             .collect())
     }
 
+    /// Make an account an owner of this server, or stop it being one. Whether the asker
+    /// may is the caller's to check. Saying what is already so changes nothing.
+    pub fn set_owner(&self, account: &AccountId, owner: bool) -> Result<()> {
+        let conn = self.lock();
+        if Self::account_in(&conn, account)?.is_none() {
+            return Err(AccountError::NoSuchAccount);
+        }
+        if owner {
+            conn.execute(
+                "INSERT OR IGNORE INTO owners (account) VALUES (?1)",
+                params![account.0],
+            )?;
+        } else {
+            conn.execute("DELETE FROM owners WHERE account = ?1", params![account.0])?;
+        }
+        Ok(())
+    }
+
+    /// [`set_owner`](Self::set_owner), asked for by an owner. The asker is checked and the
+    /// change made in one step, so two owners who remove each other at the same moment
+    /// cannot both do it. `false` when the asker is not an owner.
+    pub fn set_owner_as(
+        &self,
+        asker: &AccountId,
+        account: &AccountId,
+        owner: bool,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        let asks: bool = conn
+            .query_row(
+                "SELECT 1 FROM owners WHERE account = ?1",
+                params![asker.0],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !asks {
+            return Ok(false);
+        }
+        if Self::account_in(&conn, account)?.is_none() {
+            return Err(AccountError::NoSuchAccount);
+        }
+        if owner {
+            conn.execute(
+                "INSERT OR IGNORE INTO owners (account) VALUES (?1)",
+                params![account.0],
+            )?;
+        } else {
+            conn.execute("DELETE FROM owners WHERE account = ?1", params![account.0])?;
+        }
+        Ok(true)
+    }
+
+    /// How many owners this server has.
+    pub fn owner_count(&self) -> Result<u32> {
+        Ok(self
+            .lock()
+            .query_row("SELECT COUNT(*) FROM owners", [], |row| row.get(0))?)
+    }
+
     /// Whether this server has an owner yet.
     pub fn has_owner(&self) -> Result<bool> {
         Ok(self

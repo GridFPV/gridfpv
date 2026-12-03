@@ -11,6 +11,7 @@ import type {
   ServerEmailChange,
   ServerSignInService,
   ServerSignInServiceChange,
+  ServerAccount,
   ServerClub,
   MySignIn,
   ReconnectMade,
@@ -80,6 +81,8 @@ export interface FakeServer {
   removed: string[];
   /** The clubs on the server, archived ones too. */
   clubList: ServerClub[];
+  /** Every account on the server, as an owner is shown them. */
+  accountList: ServerAccount[];
   /** How each account signs in, by account id. */
   signIns: Record<string, MySignIn[]>;
   /** Re-connect links that work: secret to the account it is for. */
@@ -171,6 +174,7 @@ export function fakeServer(over: Partial<FakeServer> = {}): FakeServer {
     emailLinks: {},
     forgotten: [],
     passwords: {},
+    accountList: [],
     clubList: [
       { ...NORTH, word: 'north-fpv', archived: false, open: false },
       { ...SOUTH, word: 'south-fpv', archived: false, open: false }
@@ -872,6 +876,21 @@ export function fakePeople(server: FakeServer) {
       const found =
         server.clubList.find((c) => c.id === club) ?? refuse('This server has no such club.');
       found.archived = archived;
+      return { ...found };
+    }),
+    serverAccounts: vi.fn(async (): Promise<ServerAccount[]> => {
+      if (server.account?.owner !== true) refuse('Only an owner of this server can do that.');
+      return server.accountList
+        .map((a) => ({ ...a }))
+        .sort((a, b) => Number(b.owner) - Number(a.owner) || a.name.localeCompare(b.name));
+    }),
+    setOwner: vi.fn(async (account: string, owner: boolean): Promise<ServerAccount> => {
+      if (server.account?.owner !== true) refuse('Only an owner of this server can do that.');
+      if (account === server.account?.id)
+        refuse('You cannot change this for yourself. Another owner has to do it.');
+      const found =
+        server.accountList.find((a) => a.id === account) ?? refuse('There is no such account.');
+      found.owner = owner;
       return { ...found };
     })
   } satisfies PeopleApi;

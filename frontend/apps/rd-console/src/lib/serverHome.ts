@@ -20,7 +20,7 @@ export const MANAGE_PAGES = [
 export type ManagePage = (typeof MANAGE_PAGES)[number];
 
 /** The pages the server itself is run from, for its owners. */
-export const ADMIN_PAGES = ['clubs', 'sign-in', 'email'] as const;
+export const ADMIN_PAGES = ['clubs', 'owners', 'sign-in', 'email'] as const;
 export type AdminPage = (typeof ADMIN_PAGES)[number];
 
 /** Where the page is. */

@@ -311,6 +311,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(crate::email::post_forgot),
         )
         .route("/api/sign-out", axum::routing::post(people::post_sign_out))
+        .route("/api/accounts", get(crate::owners::get_accounts))
+        .route(
+            "/api/accounts/{account}/owner",
+            axum::routing::put(crate::owners::put_owner),
+        )
         .route(
             "/api/accounts/{account}/sign-ins",
             get(recover::get_sign_ins),

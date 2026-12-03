@@ -100,6 +100,8 @@ export {
   getServerClubByWord,
   makeServerClub,
   setServerClubArchived,
+  listServerAccounts,
+  setServerOwner,
   getAccountSignIns,
   dropAccountSignIn,
   makeAccountReconnect,
