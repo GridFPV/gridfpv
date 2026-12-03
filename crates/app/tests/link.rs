@@ -2735,3 +2735,252 @@ async fn a_server_from_before_the_switch_still_loses_its_copy() {
         "an old server leaves no mark"
     );
 }
+
+// ── What a visitor reads on the server is what they would read at the race ──
+
+/// A page a visitor may read, on the Director's own public door.
+async fn at_the_race(d: &Director, what: &str) -> Value {
+    let (status, value) = ask(d, false, Method::GET, &format!("/public/{what}"), None).await;
+    assert_eq!(status, StatusCode::OK, "the Director's {what}: {value}");
+    value
+}
+
+/// The same page, on the server.
+async fn on_the_server(s: &Server, event: &str, what: &str) -> Value {
+    let (status, value) = s
+        .read(&format!("/api/clubs/club/events/{event}/public/{what}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "the server's {what}: {value}");
+    value
+}
+
+fn no_clock(mut view: Value) -> Value {
+    view.as_object_mut().unwrap().remove("now");
+    view
+}
+
+fn by_id(list: Value) -> Vec<Value> {
+    let mut list = list.as_array().expect("a list").clone();
+    list.sort_by_key(|item| item["id"].as_str().unwrap_or_default().to_owned());
+    list
+}
+
+/// Send what is new with the real pusher, then hold the server's every public page up
+/// against the Director's. Returns the state both agree on.
+async fn sent_and_the_same(s: &Server, d: &Director, event: &str, after: &str) -> Value {
+    sync_all(&d.registry, &client(d), &mut Memory::default())
+        .await
+        .unwrap();
+    assert_eq!(s.held(event).unwrap(), log_of(d, event), "after {after}");
+    let state = no_clock(on_the_server(s, event, "event/state").await);
+    assert_eq!(
+        state,
+        no_clock(at_the_race(d, "event/state").await),
+        "the state, after {after}"
+    );
+    for list in ["event/pilots", "event/classes"] {
+        let ours = by_id(at_the_race(d, list).await);
+        assert!(!ours.is_empty(), "{list}, after {after}");
+        assert_eq!(
+            by_id(on_the_server(s, event, list).await),
+            ours,
+            "{list}, after {after}"
+        );
+    }
+    assert_eq!(
+        on_the_server(s, event, "event/channels").await,
+        at_the_race(d, "event/channels").await,
+        "the channels, after {after}"
+    );
+    assert_eq!(
+        on_the_server(s, event, "event").await,
+        at_the_race(d, "event").await,
+        "the event, after {after}"
+    );
+    // A timer's live status is the Director's alone. Which timers, and their seats, match.
+    let ours = at_the_race(d, "event/timers").await;
+    let theirs = on_the_server(s, event, "event/timers").await;
+    let timers = |list: &Value| -> Vec<Value> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|timer| timer["timer"].clone())
+            .collect()
+    };
+    assert_eq!(timers(&theirs), timers(&ours), "the timers, after {after}");
+    state
+}
+
+fn laps_of(state: &Value, race: usize, seat: usize) -> Vec<Value> {
+    state["races"][race]["seats"][seat]["laps"]
+        .as_array()
+        .unwrap_or_else(|| panic!("laps of race {race} seat {seat}: {state}"))
+        .clone()
+}
+
+#[tokio::test]
+async fn what_a_marshal_changes_after_the_race_was_sent_reaches_the_server_as_the_director_has_it()
+{
+    let s = server().await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    let commands = format!("/events/{event}/commands");
+    let record = |fact: Value| json!({ "Record": fact });
+    passes(&d, &event, 10).await;
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        json!({"StopRace": {"race": "heat-1#1"}}),
+    )
+    .await;
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        json!({"SaveRace": {"race": "heat-1#1"}}),
+    )
+    .await;
+    link(&d, &s.url(), &s.token, true);
+
+    // The saved race, as first sent.
+    let sent = sent_and_the_same(&s, &d, &event, "the save").await;
+    assert_eq!(sent["races"].as_array().unwrap().len(), 1);
+    let first = laps_of(&sent, 0, 0);
+    assert!(first.len() >= 3, "{first:?}");
+    let crossing = first[1]["crossing"].clone();
+
+    // A lap is removed. The server's copy loses it too.
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        record(json!({"LapRemoved": {
+            "race": "heat-1#1", "crossing": crossing, "reason": "FalseDetection"
+        }})),
+    )
+    .await;
+    let removed = sent_and_the_same(&s, &d, &event, "a lap removed").await;
+    assert_ne!(laps_of(&removed, 0, 0), first);
+    assert_ne!(removed["races"][0], sent["races"][0]);
+
+    // It is put back.
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        record(json!({"LapRestored": {"race": "heat-1#1", "crossing": crossing}})),
+    )
+    .await;
+    let restored = sent_and_the_same(&s, &d, &event, "the lap restored").await;
+    assert_eq!(laps_of(&restored, 0, 0), first);
+
+    // A crossing the timer missed is put in on the other seat.
+    let before = laps_of(&restored, 0, 1);
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        record(json!({"LapInserted": {
+            "race": "heat-1#1", "adapter": "bench", "seat": "seat-2", "at": now_micros() + 60_000_000
+        }})),
+    )
+    .await;
+    let inserted = sent_and_the_same(&s, &d, &event, "a lap put in").await;
+    assert_eq!(laps_of(&inserted, 0, 1).len(), before.len() + 1);
+
+    // A crossing is moved, and a lap is marked as a restart.
+    let last = laps_of(&inserted, 0, 0).last().unwrap().clone();
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        record(json!({"LapAdjusted": {
+            "race": "heat-1#1", "crossing": last["crossing"], "at": now_micros() + 90_000_000
+        }})),
+    )
+    .await;
+    let adjusted = sent_and_the_same(&s, &d, &event, "a crossing moved").await;
+    assert_ne!(laps_of(&adjusted, 0, 0), laps_of(&inserted, 0, 0));
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        record(json!({"RestartMarked": {"race": "heat-1#1", "crossing": crossing}})),
+    )
+    .await;
+    let marked = sent_and_the_same(&s, &d, &event, "a restart marked").await;
+    assert_ne!(laps_of(&marked, 0, 0), laps_of(&adjusted, 0, 0));
+
+    // The heat is run again and that race is thrown away.
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        json!({"StartRace": {"heat": "heat-1"}}),
+    )
+    .await;
+    passes(&d, &event, 4).await;
+    let running = sent_and_the_same(&s, &d, &event, "a second race started").await;
+    assert_eq!(running["races"].as_array().unwrap().len(), 2);
+    direct(
+        &d,
+        Method::POST,
+        &commands,
+        json!({"DiscardRace": {"race": "heat-1#2", "reason": "Other"}}),
+    )
+    .await;
+    let discarded = sent_and_the_same(&s, &d, &event, "the second race discarded").await;
+    assert_eq!(discarded["races"][1]["state"], "Discarded");
+    // The first race is as the marshal left it.
+    assert_eq!(discarded["races"][0], marked["races"][0]);
+}
+
+#[tokio::test]
+async fn a_pilots_new_name_and_colour_and_a_pilot_removed_reach_the_servers_pages() {
+    let s = server().await;
+    let d = director();
+    let event = event(&d, "Friday").await;
+    passes(&d, &event, 6).await;
+    link(&d, &s.url(), &s.token, true);
+    let sent = sent_and_the_same(&s, &d, &event, "the first send").await;
+    let pilots = by_id(on_the_server(&s, &event, "event/pilots").await);
+    let ace = pilots
+        .iter()
+        .find(|pilot| pilot["callsign"] == "Ace of Friday")
+        .expect("Ace")
+        .clone();
+    let ace_id = ace["id"].as_str().unwrap().to_owned();
+
+    // A new name and a new colour, with nothing new in the log.
+    direct(
+        &d,
+        Method::PUT,
+        &format!("/pilots/{ace_id}"),
+        json!({"callsign": "Ace Renamed", "color": "#00FF00"}),
+    )
+    .await;
+    sent_and_the_same(&s, &d, &event, "a new name and colour").await;
+    let now = by_id(on_the_server(&s, &event, "event/pilots").await);
+    let renamed = now.iter().find(|pilot| pilot["id"] == ace_id).unwrap();
+    assert_eq!(renamed["callsign"], "Ace Renamed");
+    assert_eq!(renamed["color"], "#00FF00");
+    assert!(!now.iter().any(|pilot| pilot["callsign"] == "Ace of Friday"));
+
+    // The pilot is removed from Grid. Their laps stay in the race on both sides, and the
+    // server's pages still agree with the Director's.
+    let (status, body) = ask(&d, true, Method::DELETE, &format!("/pilots/{ace_id}"), None).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let after = sent_and_the_same(&s, &d, &event, "a pilot removed from Grid").await;
+    assert_eq!(laps_of(&after, 0, 0), laps_of(&sent, 0, 0));
+    // The club still knows the pilot: removing one in Grid removes nothing on the server.
+    let known = s
+        .state
+        .accounts
+        .club_pilots(&ClubId("club".into()))
+        .unwrap();
+    assert!(
+        known.iter().any(|known| known.pilot == ace_id),
+        "the club lost a pilot that was removed in Grid"
+    );
+}

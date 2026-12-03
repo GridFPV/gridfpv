@@ -139,6 +139,15 @@ fn decide_ask(
             .to_owned()
             .into());
     }
+    // The server goes by the pilots in the event as it was last sent. This is the event as
+    // it is now: a pilot taken out of it since then is not let in on the server's word.
+    let in_event = crate::pilot_access::pilots_in(registry, &request.event)
+        .is_ok_and(|pilots| pilots.contains(&request.pilot));
+    if !in_event {
+        return Err("That pilot is not in this event any more."
+            .to_owned()
+            .into());
+    }
     let pilot = request.pilot.clone();
     let by = SignupBy::Pilot;
     let command = match request.ask.clone() {

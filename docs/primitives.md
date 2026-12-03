@@ -2695,6 +2695,30 @@ show as she flies them, stay hers when she drops the seat, a second spell is lis
 from the first, and all of it is still there once the race is saved. Someone not signed in
 sees none of it.
 
+**Checked 2026-12-03**, in a pass over what is already built (Ryan: finish and test the
+primary features before anything new).
+
+- **Fixed:** an ask from the server (sign-up, taking or dropping a seat) is now refused by
+  the Director when the pilot is no longer in the event. The server goes by the event as it
+  was last sent, and the Director used to check only that Grid had the pilot at all.
+- **What a marshal changes after a race was sent reaches the server**: a lap removed,
+  restored, put in or moved, a restart marked, a race discarded. After each, every public
+  page of the server's copy is the same as the Director's own. The server's page shows it
+  to a visitor without a reload.
+- **A pilot's new name or colour** reaches the server's pages with nothing new in the log.
+  A pilot removed from Grid keeps their laps on both sides and stays in the club's list.
+- **A practice seat at the kiosk**: taken, dropped and handed over with the pilot's pass,
+  and refused without one. A pilot's own phone on the Public door does the same.
+
+**Known and left as it is.**
+
+- **A pilot two clubs both know shows one account in Grid:** the one in the club of the
+  open event. If different accounts hold the pilot in the two clubs, the pilot's callsign
+  and colour follow whichever club is connected. Not decided.
+- **There is no check-in for a heat.** A pilot signs up for a spot in a heat (§11.5) and
+  takes an open practice seat (§11.9). Nothing lets a pilot say "I am here and ready" for
+  a heat they are already in. Not designed.
+
 **Not done yet.**
 
 - None of this has been used on a real race day.
