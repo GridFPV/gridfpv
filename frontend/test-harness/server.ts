@@ -32,6 +32,10 @@ export interface RemoteServer {
   run(args: string[]): string;
   /** Stop it and remove its data. */
   stop(): Promise<void>;
+  /** Stop the program and keep its data: the server is away, as when its host is down. */
+  halt(): Promise<void>;
+  /** Start it again on the same address with the data it had. */
+  resume(): Promise<void>;
 }
 
 function freePort(): Promise<number> {
@@ -87,22 +91,52 @@ export async function startServer(
   if (!token) throw new Error('gridfpv-server made no token');
 
   let logs = '';
-  const child: ChildProcess = spawn(SERVER_BIN, [], { env, stdio: ['ignore', 'pipe', 'pipe'] });
-  child.stdout?.on('data', (chunk: Buffer) => (logs += chunk.toString('utf8')));
-  child.stderr?.on('data', (chunk: Buffer) => (logs += chunk.toString('utf8')));
-  let exited = false;
-  child.on('exit', () => (exited = true));
+  let child!: ChildProcess;
+  let exited = true;
+  const launch = (): void => {
+    const started = spawn(SERVER_BIN, [], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    started.stdout?.on('data', (chunk: Buffer) => (logs += chunk.toString('utf8')));
+    started.stderr?.on('data', (chunk: Buffer) => (logs += chunk.toString('utf8')));
+    exited = false;
+    started.on('exit', () => {
+      if (child === started) exited = true;
+    });
+    child = started;
+  };
+  launch();
 
   const baseUrl = `http://127.0.0.1:${port}`;
+  const halt = async (): Promise<void> => {
+    if (exited) return;
+    const running = child;
+    await new Promise<void>((done) => {
+      running.once('exit', () => done());
+      running.kill('SIGTERM');
+      setTimeout(() => running.exitCode === null && running.kill('SIGKILL'), 5_000).unref?.();
+    });
+    exited = true;
+  };
   const stop = async (): Promise<void> => {
-    if (!exited) {
-      await new Promise<void>((done) => {
-        child.once('exit', () => done());
-        child.kill('SIGTERM');
-        setTimeout(() => !exited && child.kill('SIGKILL'), 5_000).unref?.();
-      });
-    }
+    await halt();
     rmSync(data, { recursive: true, force: true });
+  };
+  const ready = async (): Promise<boolean> => {
+    try {
+      return (await fetch(`${baseUrl}/health`, { signal: AbortSignal.timeout(2_000) })).ok;
+    } catch {
+      return false;
+    }
+  };
+  const resume = async (): Promise<void> => {
+    if (!exited) return;
+    launch();
+    const until = Date.now() + 30_000;
+    while (!(await ready())) {
+      if (exited || Date.now() > until) {
+        throw new Error(`the server did not come back.\n--- server log ---\n${logs}`);
+      }
+      await new Promise((wait) => setTimeout(wait, 100));
+    }
   };
 
   const deadline = Date.now() + 30_000;
@@ -123,5 +157,5 @@ export async function startServer(
     }
     await new Promise((wait) => setTimeout(wait, 100));
   }
-  return { baseUrl, token, club, readLogs: () => logs, stop, run: cli };
+  return { baseUrl, token, club, readLogs: () => logs, stop, halt, resume, run: cli };
 }

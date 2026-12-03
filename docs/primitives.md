@@ -2725,7 +2725,8 @@ primary features before anything new).
 
 - **A pilot two clubs both know shows one account in Grid:** the one in the club of the
   open event. If different accounts hold the pilot in the two clubs, the pilot's callsign
-  and colour follow whichever club is connected. Not decided.
+  and colour follow whichever club is connected. Rare, and left as it is (Ryan,
+  2026-12-03).
 - **There is no check-in for a heat, and none is wanted for now (Ryan, 2026-12-03).** A
   pilot signs up for a spot in a heat (§11.5) and takes an open practice seat (§11.9).
   That is what was meant by checking in.
