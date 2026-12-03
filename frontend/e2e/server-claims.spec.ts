@@ -215,6 +215,40 @@ test('results reach the account that holds the pilot: by invite, and by asking',
   await expect(don.getByTestId('my-pilot')).toContainText('Eel');
   expect(await resultsOf(don)).toEqual([]);
 
+  // ── Cara lets go of Cat herself. Her results stop showing, and Cat is free. ──
+  await cara.goto(`${server.baseUrl}/#/account`);
+  await cara.getByRole('button', { name: 'Let go of Cat' }).click();
+  const sure = cara.getByRole('dialog');
+  await expect(sure).toContainText('Let go of Cat?');
+  // Cancelled, she still holds Cat.
+  await sure.getByRole('button', { name: 'Cancel' }).click();
+  await expect(sure).toHaveCount(0);
+  await expect(cara.getByTestId('my-pilot')).toContainText('Cat');
+  await cara.getByRole('button', { name: 'Let go of Cat' }).click();
+  await cara.getByRole('dialog').getByRole('button', { name: 'Let go' }).click();
+  await expect(cara.getByRole('dialog')).toHaveCount(0);
+  await expect(cara.getByTestId('my-pilots')).toContainText('None yet.');
+  expect(await resultsOf(cara)).toEqual([]);
+  await ryan.reload();
+  await expect(ryan.getByTestId('pilot-holder')).toHaveText(['Nobody yet', 'Nobody yet', 'Don']);
+
+  // ── Don asks for Cat now that it is free, then thinks better of it. ───────
+  await don.goto(`${server.baseUrl}/#/account`);
+  await don.getByRole('button', { name: 'Find yourself in Recon FPV' }).click();
+  await don.getByRole('button', { name: 'I am Cat' }).click();
+  const asking = don.getByTestId('my-pilot').filter({ hasText: 'Cat' });
+  await expect(asking).toContainText('Waiting for the club to say yes');
+  await dana.reload();
+  await expect(dana.getByTestId('pilot-ask')).toContainText('Don says they are Cat');
+  await don.getByRole('button', { name: 'Stop asking for Cat' }).click();
+  await expect(asking).toHaveCount(0);
+  await dana.reload();
+  await expect(dana.getByTestId('club-pilot')).toHaveCount(3);
+  await expect(dana.getByTestId('pilot-ask')).toHaveCount(0);
+  // He still holds Eel, and nothing of Cat's.
+  await expect(don.getByTestId('my-pilot')).toContainText('Eel');
+  expect(await resultsOf(don)).toEqual([]);
+
   // ── Someone with no account sees none of it. ──────────────────────────────
   const stranger = await fresh(browser);
   for (const path of ['/api/clubs/club/pilots', '/api/me/results']) {
