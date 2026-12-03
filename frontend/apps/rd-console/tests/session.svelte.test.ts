@@ -118,8 +118,26 @@ describe('Session', () => {
     session.setToken('tok');
 
     const ok = await session.deleteEvent('evt-a');
-    expect(deleteEvent).toHaveBeenCalledWith(session.baseUrl, 'evt-a', 'tok');
+    // Here only: the server is not asked for unless the director said so.
+    expect(deleteEvent).toHaveBeenCalledWith(session.baseUrl, 'evt-a', 'tok', {
+      server: undefined
+    });
     expect(ok).toBe(true);
+  });
+
+  it('deleteEvent asks for the server too only when told to', async () => {
+    const deleteEvent = vi.fn(async () => undefined as unknown as void);
+    const session = new Session({ autoRestore: false, api: { deleteEvent } });
+    session.setToken('tok');
+
+    expect(await session.deleteEvent('evt-a', { server: true })).toBe(true);
+    expect(deleteEvent).toHaveBeenLastCalledWith(session.baseUrl, 'evt-a', 'tok', {
+      server: true
+    });
+    await session.deleteEvent('evt-b', { server: false });
+    expect(deleteEvent).toHaveBeenLastCalledWith(session.baseUrl, 'evt-b', 'tok', {
+      server: false
+    });
   });
 
   it('deleteEvent leaves the event locally when deleting the current one', async () => {

@@ -11,11 +11,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, within } from '@testing-library/svelte';
 import { fireEvent, waitFor } from '@testing-library/dom';
-import type { EventMeta } from '@gridfpv/types';
+import type { EventMeta, LinkEvent, LinkView } from '@gridfpv/types';
 import EventPicker from '../src/screens/EventPicker.svelte';
 // The raw component source — jsdom does not inject Svelte's scoped <style>, so the `user-select:
 // all` styling is asserted against the box's rule in the source (it's load-bearing for the UX).
 import SOURCE from '../src/screens/EventPicker.svelte?raw';
+import { toasts } from '@gridfpv/components';
 import { makeTestSession } from './support.js';
 
 const EVENT: EventMeta = {
@@ -46,6 +47,7 @@ async function openDeleteDialog() {
 }
 
 afterEach(() => {
+  toasts.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -218,6 +220,135 @@ describe('EventPicker — selectable event-name box in the delete dialog', () =>
       target: { value: EVENT.name }
     });
     await waitFor(() => expect(confirm).toBeEnabled());
+  });
+});
+
+describe('EventPicker — deleting an event that is on a server', () => {
+  const linkWith = (over: Partial<LinkEvent> = {}): LinkView => ({
+    clubs: [
+      {
+        id: 'k1',
+        name: '',
+        url: 'https://grid.example.org',
+        trust: 'System',
+        club: { id: 'club', name: 'Recon FPV' }
+      }
+    ],
+    state: 'NotSet',
+    events: [
+      { id: EVENT.id, name: EVENT.name, club: 'k1', len: 4, sent: 4, state: 'Sent', ...over }
+    ]
+  });
+
+  async function openWith(
+    link: () => Promise<LinkView>,
+    deleteEvent = vi.fn(async () => undefined)
+  ) {
+    const { session } = makeTestSession({
+      noEnter: true,
+      listEventsImpl: vi.fn(async () => [EVENT]),
+      getActiveEventImpl: vi.fn(async () => ({ event: null })),
+      getServerLinkImpl: vi.fn(link),
+      deleteEventImpl: deleteEvent
+    });
+    render(EventPicker, { session });
+    await fireEvent.click(await screen.findByRole('button', { name: `Delete ${EVENT.name}` }));
+    const dialog = within(await screen.findByRole('dialog'));
+    return { dialog, deleteEvent };
+  }
+
+  async function confirm(dialog: ReturnType<typeof within>) {
+    await fireEvent.input(dialog.getByRole('textbox', { name: 'Confirm event name' }), {
+      target: { value: EVENT.name }
+    });
+    const button = dialog.getByRole('button', { name: 'Delete permanently' });
+    await waitFor(() => expect(button).toBeEnabled());
+    await fireEvent.click(button);
+  }
+
+  const serverOption = (call: unknown[] | undefined) =>
+    (call?.at(-1) as { server?: boolean } | undefined)?.server;
+
+  it('offers the switch, off, and deletes here only when it is left off', async () => {
+    const { dialog, deleteEvent } = await openWith(async () => linkWith());
+    const flip = await dialog.findByRole('switch', { name: 'Also remove from the server' });
+    expect(flip).not.toBeChecked();
+    // The tooltip names the club, never its id.
+    const row = dialog.getByTestId('delete-from-server');
+    expect(row.getAttribute('title')).toContain('Recon FPV');
+    expect(row.getAttribute('title')).not.toContain('k1');
+    await confirm(dialog);
+    await waitFor(() => expect(deleteEvent).toHaveBeenCalledTimes(1));
+    expect(serverOption(deleteEvent.mock.calls[0])).toBeFalsy();
+    await waitFor(() =>
+      expect(toasts.items.map((t) => t.message)).toEqual([
+        'Deleted “Friday Night Series” and all of its data.'
+      ])
+    );
+  });
+
+  it('asks the Director to remove it from the server when the switch is on', async () => {
+    const { dialog, deleteEvent } = await openWith(async () => linkWith());
+    const flip = await dialog.findByRole('switch', { name: 'Also remove from the server' });
+    await fireEvent.click(flip);
+    await waitFor(() => expect(flip).toBeChecked());
+    await confirm(dialog);
+    await waitFor(() => expect(deleteEvent).toHaveBeenCalledTimes(1));
+    expect(serverOption(deleteEvent.mock.calls[0])).toBe(true);
+    await waitFor(() =>
+      expect(toasts.items.map((t) => t.message)).toEqual([
+        'Deleted “Friday Night Series” here and from Recon FPV.'
+      ])
+    );
+  });
+
+  it('is off again each time the dialog is opened', async () => {
+    const { dialog } = await openWith(async () => linkWith());
+    const flip = await dialog.findByRole('switch', { name: 'Also remove from the server' });
+    await fireEvent.click(flip);
+    await waitFor(() => expect(flip).toBeChecked());
+    await fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+    await fireEvent.click(screen.getByRole('button', { name: `Delete ${EVENT.name}` }));
+    const again = within(await screen.findByRole('dialog'));
+    expect(
+      await again.findByRole('switch', { name: 'Also remove from the server' })
+    ).not.toBeChecked();
+  });
+
+  it('keeps the dialog open and says why when the server could not be reached', async () => {
+    const why = 'The event could not be removed from the server, so nothing was deleted.';
+    const refuse = vi.fn(async () =>
+      Promise.reject(Object.assign(new Error(why), { status: 409, code: 'Refused' }))
+    );
+    const { dialog } = await openWith(async () => linkWith(), refuse);
+    await fireEvent.click(
+      await dialog.findByRole('switch', { name: 'Also remove from the server' })
+    );
+    await confirm(dialog);
+    expect(await dialog.findByText(why)).toBeVisible();
+    // Still there to turn the switch off and delete here only.
+    expect(dialog.getByRole('switch', { name: 'Also remove from the server' })).toBeEnabled();
+  });
+
+  it.each([
+    ['goes to no club', { club: undefined, state: 'NoClub' as const }],
+    ['was already removed on the server', { state: 'Removed' as const }],
+    ['is a different event on the server', { state: 'Different' as const }]
+  ])('offers no switch for an event that %s', async (_why, over) => {
+    const { dialog, deleteEvent } = await openWith(async () => linkWith(over));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(dialog.queryByRole('switch')).toBeNull();
+    await confirm(dialog);
+    await waitFor(() => expect(deleteEvent).toHaveBeenCalledTimes(1));
+    expect(serverOption(deleteEvent.mock.calls[0])).toBeFalsy();
+  });
+
+  it('offers no switch, and still deletes, when the link cannot be read', async () => {
+    const { dialog, deleteEvent } = await openWith(async () => Promise.reject(new Error('down')));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(dialog.queryByRole('switch')).toBeNull();
+    await confirm(dialog);
+    await waitFor(() => expect(deleteEvent).toHaveBeenCalledTimes(1));
   });
 });
 

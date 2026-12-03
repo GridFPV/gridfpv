@@ -1029,7 +1029,8 @@ feature that CI does not enable, so CI on GitHub stays green.
 
 **Not in the first build:** timing with no timer (a manual adapter where the director taps
 laps), and seasons. Season rules such as "best N of M events" need measures that §5.5 does
-not have yet; they are added when seasons are built.
+not have yet; they are added when seasons are built. Seasons are for the server only
+(§13.11).
 
 **Video in marshaling: built** (asked for by Ryan on 2026-11-10, released in v0.5.1; the
 plan is kept here as written). When reviewing laps today,
@@ -2295,6 +2296,28 @@ signed-in people only, video.
 - Which long-term records come first: results per pilot, seasons (#129), records per
   track (#61).
 
+**Seasons and track records are for the server only** (agreed by Ryan, 2026-12-03; neither
+is built, and neither is built until what the server already does is complete and well
+tested). The Director and the server do not need to match feature for feature: the
+Director is for race day and the server is for the long-term record.
+
+- **A season** is a name, a list of a club's events and a points rule, with standings per
+  class. An event never knows it is in a season. Each event's final class standings turn
+  into points from a table, and the season adds them up, with an optional "count your best
+  N events". An event counts once it has been sent, so a round run with no internet joins
+  when the laptop next connects. A club with no server has no seasons. This replaces the
+  2026-06 call that seasons must work on the Director alone. The points maths lives in the
+  shared engine, so a Director view could be added later.
+- **A track is a layout, not a place.** A record only means something if the gates did not
+  move. A track is a name in a list that outlives events (§4), and an event picks one; it
+  is picked, not typed, so records can group. Lap length waits until something shows speed.
+- **Track records** are best lap, best 3 laps in a row and fastest full race, per track
+  and per class. They are worked out from saved races and never stored, so a marshal's fix
+  corrects the record too.
+- **Not decided:** the points table and whether a director can edit it; whether "best N of
+  M" is in the first build; the tie-break; whether a track is set per event or per phase;
+  whether a new record shows on the live results.
+
 ### 13.12 What is built (2026-11-27)
 
 All three steps of §13.10 are built on the `server` branch: a server, a push and the
@@ -2406,8 +2429,24 @@ code of §13.13.
    the way for a club's own authority.
 5. **Plain HTTP is allowed to a server on the same computer** (`http://localhost`), and
    nowhere else. It is how a server is tried out.
-6. **Removing an event on the Director does not remove it from the server.** It is
-   removed on the server's own page, by someone who runs the club. Not confirmed.
+6. **Removing an event on the Director does not remove it from the server** (confirmed by
+   Ryan, 2026-12-03). The server is the club's long-term record and the Director is one
+   laptop: a wiped laptop or a wrong click should not erase history, and a second laptop
+   may hold the same event. Changes inside an event, such as a discarded race or a removed
+   lap, do follow. A pilot removed on the Director stays on the server always, because
+   accounts are tied to pilots.
+   - **The Delete dialog has a switch, "Also remove from the server"** (built 2026-12-03).
+     It is off each time the dialog opens. It shows only for an event that goes to a saved
+     club, and not for one already removed there or one the server holds a different event
+     for.
+   - **On, the server's copy is removed first.** The event is then marked removed on the
+     server, the same as when someone who runs the club removes it on the server's page: a
+     second laptop that still holds it is told so and sends none of it until its director
+     says to send it again.
+   - **If the server cannot be reached, nothing is deleted** and the dialog says so. The
+     director can turn the switch off and delete it on the Director alone.
+   - A link token may do this because it can already replace a club's event. A server from
+     before the switch clears its copy and leaves no mark.
 7. **Link tokens were first made on the server's command line.** Now they are also made
    on the club's page, by a director or an owner.
 8. **The Director hears over a stream, not a WebSocket** (§13.4). Agreed (Ryan,

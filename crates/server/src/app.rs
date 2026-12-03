@@ -29,7 +29,7 @@
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -391,13 +391,47 @@ async fn delete_event(
     _auth: ControlAuth,
     State(registry): State<EventRegistry>,
     Path(event_id): Path<EventId>,
+    Query(ask): Query<DeleteEventAsk>,
 ) -> Result<StatusCode, ProtocolError> {
+    if registry.meta_of(&event_id).is_none() {
+        return Err(registry_error_to_protocol(RegistryError::not_found(
+            format!("no event with id {:?}", event_id.0),
+        )));
+    }
+    // The server's copy first. If it cannot be removed, nothing is: the director asked for
+    // both, and an event gone here but left there is the outcome they did not ask for.
+    if ask.server
+        && let Some(club) = registry.link().club_of(&event_id)
+    {
+        let gone = match crate::link_client::Client::new(&club) {
+            Ok(client) => client.remove(&event_id).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = gone {
+            return Err(ProtocolError::new(
+                ErrorCode::Refused,
+                format!(
+                    "The event could not be removed from the server, so nothing was deleted. {e}"
+                ),
+            ));
+        }
+    }
     // The registry types the failure: an unknown id is a 404, and a file-removal (I/O) failure
     // is a 500 — the in-memory drop already happened, so an I/O failure must NOT read as a 404.
     registry
         .delete(&event_id)
         .map_err(registry_error_to_protocol)?;
     Ok(StatusCode::OK)
+}
+
+/// What goes with `DELETE /events/{id}`.
+#[derive(Debug, Default, serde::Deserialize)]
+struct DeleteEventAsk {
+    /// Also remove the event from the server it was sent to (§13.12). Off unless asked:
+    /// the server is the club's long-term record, and a wrong click here should not
+    /// erase it. An event that goes to no club has nothing to remove there.
+    #[serde(default)]
+    server: bool,
 }
 
 /// `GET /active-event` — the Director's currently-active event, or `null`.

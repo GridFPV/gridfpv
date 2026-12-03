@@ -36,6 +36,18 @@ export function openEvent(view: LinkView): LinkEvent | undefined {
   return view.events.find((event) => event.id === view.open);
 }
 
+/**
+ * The saved club an event could also be removed from when it is deleted here. None when it
+ * goes to no club, was already removed there, or the server holds another event under its
+ * id, which is not this one to remove.
+ */
+export function clubToRemoveFrom(view: LinkView, eventId: string): LinkClub | undefined {
+  const event = view.events.find((e) => e.id === eventId);
+  if (!event || event.state === 'NoClub' || event.state === 'Removed') return undefined;
+  if (event.state === 'Different') return undefined;
+  return clubById(view, event.club);
+}
+
 /** The connection's state in a word or two. */
 export function linkLabel(view: LinkView): string {
   const state = view.state;

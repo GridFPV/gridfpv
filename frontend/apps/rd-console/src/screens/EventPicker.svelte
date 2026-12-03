@@ -16,7 +16,9 @@
    * page's own origin — there is no address to type.
    */
   import { Badge, Button, Card, Dialog, Field, Input, toast } from '@gridfpv/components';
-  import type { EventMeta } from '@gridfpv/types';
+  import Switch from '../lib/Switch.svelte';
+  import type { EventMeta, LinkClub } from '@gridfpv/types';
+  import { clubName, clubToRemoveFrom } from '../lib/serverLink.js';
   import type { Session, CreateEventFields } from '../lib/session.svelte.js';
   import Page from '../Page.svelte';
 
@@ -57,16 +59,32 @@
     !!deleteTarget && deleteConfirmName.trim() === deleteTarget.name.trim()
   );
 
+  // The club on a server this event was sent to, when there is one. Then the dialog offers
+  // to remove it there too. Off each time: the server is the club's long-term record.
+  let deleteClub = $state<LinkClub | undefined>(undefined);
+  let deleteFromServer = $state(false);
+
   function openDelete(ev: EventMeta) {
     deleteTarget = ev;
     deleteConfirmName = '';
     deleteError = undefined;
+    deleteClub = undefined;
+    deleteFromServer = false;
+    // No answer means no switch: the event is then deleted here only, as it always was.
+    void session
+      .getServerLink()
+      .then((view) => {
+        if (deleteTarget?.id === ev.id) deleteClub = clubToRemoveFrom(view, ev.id);
+      })
+      .catch(() => undefined);
   }
 
   function closeDelete() {
     deleteTarget = undefined;
     deleteConfirmName = '';
     deleteError = undefined;
+    deleteClub = undefined;
+    deleteFromServer = false;
   }
 
   async function confirmDelete() {
@@ -75,14 +93,20 @@
     deleting = true;
     deleteError = undefined;
     try {
-      const ok = await session.deleteEvent(target.id);
+      // Kept here: closing the dialog below forgets the club.
+      const club = deleteFromServer ? deleteClub : undefined;
+      const ok = await session.deleteEvent(target.id, { server: club !== undefined });
       if (!ok) {
         // A gated Director's token prompt was cancelled — keep the dialog open, hint why.
         deleteError = 'A control token is required to delete an event.';
         return;
       }
       closeDelete();
-      toast.success(`Deleted “${target.name}” and all of its data.`);
+      toast.success(
+        club
+          ? `Deleted “${target.name}” here and from ${clubName(club)}.`
+          : `Deleted “${target.name}” and all of its data.`
+      );
       // If the deleted event was the active one, clear the local pill, then refresh the list.
       if (activeEventId === target.id) activeEventId = undefined;
       await load();
@@ -356,6 +380,21 @@
           autocomplete="off"
         />
       </Field>
+      {#if deleteClub}
+        <div
+          class="delete-server"
+          data-testid="delete-from-server"
+          title={`Off: ${clubName(deleteClub)} keeps its copy, and the results stay there.`}
+        >
+          <span>Also remove from the server</span>
+          <Switch
+            checked={deleteFromServer}
+            label="Also remove from the server"
+            disabled={deleting}
+            onchange={(next) => (deleteFromServer = next)}
+          />
+        </div>
+      {/if}
     </div>
   {/if}
   {#snippet footer()}
@@ -427,6 +466,13 @@
     flex: 1;
     min-width: 0;
   }
+  .delete-server {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--gf-space-3);
+  }
+
   .event-delete {
     flex-shrink: 0;
     padding: 0 var(--gf-space-4);

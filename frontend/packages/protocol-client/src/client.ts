@@ -319,11 +319,13 @@ export async function deleteEvent(
   baseUrl: string,
   id: EventId,
   token?: string,
-  options: { fetch?: FetchLike } = {}
+  options: { fetch?: FetchLike; server?: boolean } = {}
 ): Promise<void> {
+  // `server`: also remove the event from the server it was sent to. If that cannot be
+  // done the Director refuses, and nothing is deleted.
   await apiRequest(
     baseUrl,
-    `/events/${encodeURIComponent(id)}`,
+    `/events/${encodeURIComponent(id)}${options.server ? '?server=true' : ''}`,
     { method: 'DELETE', token, fetch: options.fetch },
     'delete the event'
   );

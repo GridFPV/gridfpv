@@ -6,6 +6,7 @@ import {
   changed,
   clubById,
   clubName,
+  clubToRemoveFrom,
   dataSize,
   dataUsed,
   eventLabel,
@@ -67,6 +68,29 @@ const notSent = (over: Partial<LinkView> = {}): LinkView => {
   return rest;
 };
 const PEM = '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----';
+
+describe('the club an event can also be removed from', () => {
+  it('is the club it goes to, whatever is connected now', () => {
+    expect(clubToRemoveFrom(view(), 'friday')).toBe(RECON);
+    for (const state of ['Sending', 'Waiting', { Failed: { message: 'x' } }] as const) {
+      expect(clubToRemoveFrom(view({ events: [event({ state })] }), 'friday')).toBe(RECON);
+    }
+    expect(clubToRemoveFrom(view({ events: [event({ club: 'k2' })] }), 'friday')).toBe(NORTH);
+  });
+
+  it('is none when there is nothing of this event to remove there', () => {
+    expect(clubToRemoveFrom(notSent(), 'friday')).toBeUndefined();
+    expect(
+      clubToRemoveFrom(view({ events: [event({ state: 'Removed' })] }), 'friday')
+    ).toBeUndefined();
+    expect(
+      clubToRemoveFrom(view({ events: [event({ state: 'Different' })] }), 'friday')
+    ).toBeUndefined();
+    // A club that is no longer saved, and an event the link does not know.
+    expect(clubToRemoveFrom(view({ events: [event({ club: 'gone' })] }), 'friday')).toBeUndefined();
+    expect(clubToRemoveFrom(view(), 'saturday')).toBeUndefined();
+  });
+});
 
 describe('what a saved club is called', () => {
   it("uses the director's name, then the club's own, then the address", () => {

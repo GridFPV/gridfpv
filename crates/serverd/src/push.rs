@@ -22,7 +22,7 @@
 //! and is not kept: an entry that cannot be read would spoil the whole copy.
 
 use axum::Json;
-use axum::extract::{FromRequestParts, Path, State};
+use axum::extract::{FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
@@ -315,15 +315,45 @@ pub async fn post_log(
     })
 }
 
-/// `DELETE /push/events/{id}`.
+/// What a Director means by `DELETE /push/events/{id}`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct DeleteAsk {
+    /// The director removed the event and wants it gone here too (§13.12). It is then
+    /// marked removed, as when someone who runs the club removes it on the server's page.
+    /// Left out, the copy is cleared so the event can be sent again.
+    #[serde(default)]
+    pub removed: bool,
+}
+
+/// `DELETE /push/events/{id}`: clear the server's copy so the event can be sent again, or
+/// with `?removed=true` remove the event from the server.
 pub async fn delete_event(
     State(state): State<AppState>,
     Pusher(club): Pusher,
     Path(id): Path<String>,
+    Query(ask): Query<DeleteAsk>,
 ) -> Result<StatusCode, ApiError> {
     let id = event_id(id)?;
-    // The director says to send it again: an event removed here may come back.
     let was_removed = is_removed(&state, &club, &id);
+    if ask.removed {
+        if !was_removed && state.store.get(&club.id, &id)?.is_none() {
+            return Err(ApiError::not_held(&id.0));
+        }
+        // The mark first, as on the server's page: a Director that pushes between the two
+        // steps is refused, and the copy it could have put back is not made.
+        if !was_removed {
+            state
+                .book
+                .note_event(&club.id, &id.0, |note| {
+                    note.hidden = false;
+                    note.removed_at = Some(crate::people::now_ms());
+                })
+                .map_err(crate::manage::book_error)?;
+        }
+        state.store.delete(&club.id, &id)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    // The director says to send it again: an event removed here may come back.
     if was_removed {
         state
             .book

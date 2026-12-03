@@ -456,6 +456,25 @@ describe("request failures carry the Director's words (#433)", () => {
   });
 });
 
+describe('deleting an event from the server too', () => {
+  const asked = async (options: { server?: boolean }) => {
+    const { deleteEvent } = await import('./client.js');
+    const urls: string[] = [];
+    const fetch = (async (url: unknown) => {
+      urls.push(String(url));
+      return { ok: true, status: 200, json: async () => ({}) } as Response;
+    }) as never;
+    await deleteEvent('http://d', 'friday night' as never, 'tok', { fetch, ...options });
+    return urls[0];
+  };
+
+  it('asks for it only when told to', async () => {
+    expect(await asked({ server: true })).toBe('http://d/events/friday%20night?server=true');
+    expect(await asked({ server: false })).toBe('http://d/events/friday%20night');
+    expect(await asked({})).toBe('http://d/events/friday%20night');
+  });
+});
+
 describe('other devices on the network (docs/primitives.md §11)', () => {
   const answer = (status: number, body: unknown): Response =>
     ({
