@@ -868,7 +868,7 @@ fn unknown_event(id: &EventId) -> ProtocolError {
 
 /// Everyone in an event right now: the event's pilot list, the rosters, the fields and
 /// the lineups.
-fn pilots_in(
+pub(crate) fn pilots_in(
     registry: &EventRegistry,
     event: &EventId,
 ) -> Result<BTreeSet<PilotId>, ProtocolError> {

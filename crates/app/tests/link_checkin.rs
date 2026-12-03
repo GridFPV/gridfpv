@@ -819,6 +819,67 @@ async fn only_someone_signed_in_and_tied_to_a_pilot_of_the_event_reaches_the_dir
 }
 
 #[tokio::test]
+async fn a_pilot_taken_out_of_the_event_since_it_was_sent_is_turned_away_by_the_director() {
+    let s = server().await;
+    let d = director();
+    let day = practice_day(&s, &d).await;
+    // Ace is taken out of the class. Nothing is sent, so the server still lists Ace.
+    let classes = direct(&d, Method::GET, "/classes", Value::Null).await;
+    let class = classes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|class| class["name"] == "Open")
+        .unwrap()["id"]
+        .clone();
+    direct(
+        &d,
+        Method::POST,
+        &format!("/events/{}/commands", day.event),
+        json!({"Record": {"RosterSet": {"class": class, "pilots": [day.bee]}}}),
+    )
+    .await;
+
+    // Pia holds Ace on the server, and has the code. The server passes the ask on, and
+    // the Director says no in its own words.
+    let (status, answer) = decided(&d, take(&s, &day.pia, &day, 1, Some(&day.code))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(
+        answer["message"], "That pilot is not in this event any more.",
+        "{answer}"
+    );
+    assert_eq!(holders_here(&d, &day.event).await, ["-", "-", "-"]);
+    // Giving a seat up is turned away the same way: there is none to give up.
+    let mut body = json!({});
+    body["race"] = json!(RACE);
+    let (status, _) = decided(&d, as_member(&s, Some(&day.pia), &day.event, "drop", body)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Bee is still in the event, and is let in.
+    let (status, answer) = decided(&d, take(&s, &day.quin, &day, 2, Some(&day.code))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        holders_here(&d, &day.event).await,
+        ["-", day.bee.as_str(), "-"]
+    );
+
+    // Put back in, Ace is let in again.
+    direct(
+        &d,
+        Method::POST,
+        &format!("/events/{}/commands", day.event),
+        json!({"Record": {"RosterSet": {"class": class, "pilots": [day.ace, day.bee]}}}),
+    )
+    .await;
+    let (status, answer) = decided(&d, take(&s, &day.pia, &day, 1, Some(&day.code))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        holders_here(&d, &day.event).await,
+        [day.ace.as_str(), day.bee.as_str(), "-"]
+    );
+}
+
+#[tokio::test]
 async fn with_no_director_connected_the_pilot_is_told_at_once() {
     let s = server().await;
     let d = director();
