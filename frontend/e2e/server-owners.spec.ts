@@ -166,9 +166,7 @@ test('owners make and remove owners on the page, and never themselves', async ({
   await ryan.reload();
   await expect(ryan.getByTestId('server-owners')).toBeVisible();
   expect(await names(ryan, 'owner')).toEqual(['Mateo', 'Ryan']);
-  expect(server.run(['owner', 'remove', ryanId])).toContain(
-    'Ryan is not an owner of this server.'
-  );
+  expect(server.run(['owner', 'remove', ryanId])).toContain('Ryan is not an owner of this server.');
   await mateo.reload();
   expect(await names(mateo, 'owner')).toEqual(['Mateo']);
 });

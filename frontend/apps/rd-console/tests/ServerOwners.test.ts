@@ -152,9 +152,7 @@ describe('the owners page', () => {
 
   it('says so when the accounts cannot be read', async () => {
     open({ account: { ...OZ, owner: false } });
-    await waitFor(() =>
-      expect(screen.getByText('The accounts could not be read.')).toBeTruthy()
-    );
+    await waitFor(() => expect(screen.getByText('The accounts could not be read.')).toBeTruthy());
     expect(screen.queryByTestId('owner')).toBeNull();
   });
 
