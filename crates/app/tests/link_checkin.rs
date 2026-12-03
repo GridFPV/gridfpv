@@ -880,6 +880,40 @@ async fn a_pilot_taken_out_of_the_event_since_it_was_sent_is_turned_away_by_the_
 }
 
 #[tokio::test]
+async fn a_director_that_does_not_answer_in_time_leaves_the_pilot_told_so_and_takes_no_seat() {
+    let s = server().await;
+    let d = director();
+    let day = practice_day(&s, &d).await;
+
+    // The Director is connected, and answers nothing: it is busy, or its link is slow.
+    let started = std::time::Instant::now();
+    let (status, answer) = take(&s, &day.pia, &day, 1, Some(&day.code)).await.unwrap();
+    let waited = started.elapsed();
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(
+        answer["message"],
+        "The race computer did not answer. Look at the list again before you try once more."
+    );
+    assert!(
+        waited >= Duration::from_secs(9) && waited < Duration::from_secs(15),
+        "the pilot waited {waited:?}"
+    );
+    // Nothing is left waiting, so a Director that wakes up late does not act on it: the
+    // pilot was told no, and no seat is taken behind their back.
+    assert!(s.state.asks.waiting(&club()).is_empty());
+    answer_waiting(&d.registry, &client(&d)).await.unwrap();
+    assert_eq!(holders_here(&d, &day.event).await, ["-", "-", "-"]);
+
+    // The pilot tries once more, the Director is back, and the seat is theirs.
+    let (status, answer) = decided(&d, take(&s, &day.pia, &day, 1, Some(&day.code))).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        holders_here(&d, &day.event).await,
+        [day.ace.as_str(), "-", "-"]
+    );
+}
+
+#[tokio::test]
 async fn with_no_director_connected_the_pilot_is_told_at_once() {
     let s = server().await;
     let d = director();
