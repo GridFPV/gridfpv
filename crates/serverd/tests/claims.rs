@@ -1167,6 +1167,207 @@ async fn an_account_with_pilots_in_two_clubs_sees_both() {
     assert_eq!(names, [("South FPV", "Pia South"), ("North FPV", "Ace")]);
 }
 
+/// The names of the clubs `/api/me` says an account is in.
+async fn my_clubs(rig: &Rig, who: &Person) -> Vec<String> {
+    let (status, me) = call(rig, who, Method::GET, "/api/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    me["account"]["clubs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["club"]["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_archived_club_detaches_its_members_and_gives_them_back() {
+    let rig = rig();
+    let owner = rig.owner("Olive");
+    let dee = rig.member("Dee", "south", Role::Director);
+    let pia = rig.member("Pia", "north", Role::Pilot);
+    let (_, secret) = rig
+        .state
+        .accounts
+        .new_invite(
+            NewInvite {
+                kind: InviteKind::Personal {
+                    club: club("south"),
+                    role: Role::Pilot,
+                    pilot: None,
+                },
+                label: "Pia".into(),
+                max_uses: 1,
+                expires_at: None,
+            },
+            None,
+            now_ms(),
+        )
+        .unwrap();
+    rig.state
+        .accounts
+        .accept_invite(&secret, &pia.id, now_ms())
+        .unwrap();
+    push_event(
+        &rig,
+        &rig.north,
+        "spring",
+        "Spring Race",
+        10,
+        &[("ace-1", "Ace")],
+    )
+    .await;
+    push_event(
+        &rig,
+        &rig.south,
+        "south-day",
+        "South Day",
+        40,
+        &[("pia-9", "Pia South"), ("zed-3", "Zed")],
+    )
+    .await;
+    for (club, pilot) in [("north", "ace-1"), ("south", "pia-9")] {
+        let (status, why) = call(
+            &rig,
+            &owner,
+            Method::PUT,
+            &format!("/api/clubs/{club}/pilots/{pilot}/holder"),
+            Some(json!({"account": pia.id.0})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{why}");
+    }
+    // Pia has also asked for a second pilot of South, and marked South as primary.
+    assert_eq!(
+        call(
+            &rig,
+            &pia,
+            Method::POST,
+            "/api/clubs/south/pilots/zed-3/claim",
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, _) = call(
+        &rig,
+        &pia,
+        Method::PUT,
+        "/api/me/primary-club",
+        Some(json!({"club": "south"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    async fn seen(rig: &Rig, pia: &Person) -> (Vec<String>, Value, Vec<String>, Value) {
+        let clubs = my_clubs(rig, pia).await;
+        let pilots = my_pilots(rig, pia).await;
+        let (_, results) = call(rig, pia, Method::GET, "/api/me/results", None).await;
+        let events = results
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["event"]["name"].as_str().unwrap().to_owned())
+            .collect();
+        let (_, me) = call(rig, pia, Method::GET, "/api/me", None).await;
+        (clubs, pilots, events, me["account"]["primary"].clone())
+    }
+
+    let before = seen(&rig, &pia).await;
+    assert_eq!(before.0, ["North FPV", "South FPV"]);
+    assert_eq!(before.1.as_array().unwrap().len(), 3);
+    assert_eq!(before.2, ["South Day", "Spring Race"]);
+    assert_eq!(before.3, "south");
+
+    // ── South is archived. ──────────────────────────────────────────────────
+    let (status, _) = call(
+        &rig,
+        &owner,
+        Method::PUT,
+        "/api/clubs/south/archived",
+        Some(json!({"archived": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // South is not one of Pia's clubs, its pilots are not hers, and its results are not
+    // listed as hers. North is untouched.
+    let during = seen(&rig, &pia).await;
+    assert_eq!(during.0, ["North FPV"]);
+    assert_eq!(
+        during.1,
+        json!([{"club": {"id": "north", "name": "North FPV"}, "id": "ace-1", "callsign": "Ace", "held": true}])
+    );
+    assert_eq!(during.2, ["Spring Race"]);
+    assert_eq!(during.3, "north");
+
+    // A role in the archived club opens nothing: its director and its pilot are as any
+    // signed-in person who is not in it.
+    assert_eq!(my_clubs(&rig, &dee).await, Vec::<String>::new());
+    for who in [&dee, &pia] {
+        for path in [
+            "/api/clubs/south/members",
+            "/api/clubs/south/pilots",
+            "/api/clubs/south/invites",
+        ] {
+            let (status, _) = call(&rig, who, Method::GET, path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+    // The event itself still opens by its link, for anyone.
+    let (status, _) = send(
+        &rig,
+        By::Nobody,
+        Method::GET,
+        "/api/clubs/south/events/south-day",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // An owner still sees who is in it, and who holds which pilot.
+    let (status, members) = call(&rig, &owner, Method::GET, "/api/clubs/south/members", None).await;
+    assert_eq!(status, StatusCode::OK, "{members}");
+    let mut names: Vec<&str> = members
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Dee", "Pia"]);
+    let list = pilots(&rig, &owner, "south").await;
+    assert_eq!(one(&list, "Pia South")["holder"]["name"], "Pia");
+
+    // Nobody can leave it or let go of a pilot there: there is nothing of it to see.
+    let (status, _) = call(&rig, &pia, Method::DELETE, "/api/clubs/south/join", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &rig,
+        &pia,
+        Method::DELETE,
+        "/api/clubs/south/pilots/pia-9/claim",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // ── South is brought back. Everything is as it was. ─────────────────────
+    let (status, _) = call(
+        &rig,
+        &owner,
+        Method::PUT,
+        "/api/clubs/south/archived",
+        Some(json!({"archived": false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(seen(&rig, &pia).await, before);
+    assert_eq!(my_clubs(&rig, &dee).await, ["South FPV"]);
+    let (status, _) = call(&rig, &dee, Method::GET, "/api/clubs/south/members", None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn the_claims_are_there_when_the_server_starts_again() {
     let dir = tempfile::tempdir().unwrap();

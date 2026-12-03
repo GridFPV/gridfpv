@@ -159,6 +159,9 @@ not touched.
 
 Ask an owner of the server to bring the club back. Grid then carries on by itself.
 
+While a club is archived, its members do not see it in their clubs, and its results are
+not in their own list. Nobody is taken out. It all comes back with the club.
+
 ## Removed on the server
 
 Someone who runs your club removed this event on the server's page, or deleted it from

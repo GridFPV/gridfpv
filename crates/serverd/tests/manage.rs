@@ -1696,16 +1696,19 @@ async fn an_archived_club_is_off_the_list_and_read_only_and_its_events_still_ope
         ["Friday"],
         "nothing was removed"
     );
-    // Reading is as it was for those who run it.
-    let (status, _) = send(
-        &rig,
-        By::Session(&director),
-        Method::GET,
-        "/api/clubs/north/members",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    // Its members are detached while it is archived: an owner reads it, its director
+    // does not.
+    for (by, expected) in [(&owner, StatusCode::OK), (&director, StatusCode::FORBIDDEN)] {
+        let (status, _) = send(
+            &rig,
+            By::Session(by),
+            Method::GET,
+            "/api/clubs/north/members",
+            None,
+        )
+        .await;
+        assert_eq!(status, expected);
+    }
 
     // The invite that was out no longer works.
     let (status, _) = send(

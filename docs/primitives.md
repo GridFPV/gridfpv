@@ -2095,6 +2095,10 @@ that opens on it, and the list of clubs in Grid. Ryan's answers:
 - **A club can be archived.** It leaves the main list and becomes read-only: pushes are
   refused with a plain reason, and there are no new invites, sign-ups or check-ins. Its
   results still open by link. An owner can bring it back. There is no true delete yet.
+  - **Its members are detached while it is archived (Ryan, 2026-12-03).** It is not one
+    of their clubs, their role in it opens nothing, and the pilots and results they hold
+    there are not listed as theirs. Nothing is taken out of what is stored: an owner
+    still sees who is in the club, and everything is back when the club is brought back.
 - **Grid keeps a list of clubs.** On Grid's Server page a director saves several clubs
   (an address, a link token and a name). Each event picks one of them, or none.
   - **An event does not need a club.** A director can run an event with none. To send
@@ -2480,8 +2484,8 @@ confirmed, and nor is the race code of §13.13.
     - An owner in no club has no primary club until they mark one. They may mark any.
     - An archived club is never primary. The mark is kept, and holds again when the club
       is brought back.
-    - A director of an archived club cannot open its members page: the club is off the
-      list they are given. An owner can.
+    - A director of an archived club cannot open its members page, on the page or by
+      the API: they are detached from it (§13.2). An owner can.
 12. **Getting back in is for owners only.** Ryan asked for an admin who can remove a
     sign-in and send a link to re-connect. Built for server owners and not for a club's
     directors, for the reason in §13.8. Agreed (Ryan, 2026-11-27).
@@ -2715,9 +2719,9 @@ primary features before anything new).
 - **A pilot two clubs both know shows one account in Grid:** the one in the club of the
   open event. If different accounts hold the pilot in the two clubs, the pilot's callsign
   and colour follow whichever club is connected. Not decided.
-- **There is no check-in for a heat.** A pilot signs up for a spot in a heat (§11.5) and
-  takes an open practice seat (§11.9). Nothing lets a pilot say "I am here and ready" for
-  a heat they are already in. Not designed.
+- **There is no check-in for a heat, and none is wanted for now (Ryan, 2026-12-03).** A
+  pilot signs up for a spot in a heat (§11.5) and takes an open practice seat (§11.9).
+  That is what was meant by checking in.
 
 **Not done yet.**
 
