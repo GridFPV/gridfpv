@@ -235,6 +235,10 @@ pub(crate) fn my_pilots(state: &AppState, account: &AccountId) -> Result<Vec<MyP
     let mine = state.accounts.profile(account)?;
     for claim in state.accounts.claims_of(account)? {
         // A club that is gone from the server, or a pilot it no longer knows, is not shown.
+        // Nor is a pilot of an archived club: its members are detached from it (§13.2).
+        if crate::people::is_archived(state, &claim.club) {
+            continue;
+        }
         let Some(club) = club_of(state, &claim.club) else {
             continue;
         };
@@ -445,6 +449,10 @@ pub async fn get_my_results(
     let mine = state.accounts.profile(&standing.account)?;
     let mut results = Vec::new();
     for (club_id, pilots) in held {
+        // An archived club's results are not listed as theirs until it is brought back.
+        if crate::people::is_archived(&state, &club_id) {
+            continue;
+        }
         let Some(club) = club_of(&state, &club_id) else {
             continue;
         };

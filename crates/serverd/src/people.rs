@@ -429,8 +429,32 @@ impl FromRequestParts<AppState> for MaybeSigned {
         let Some(secret) = session_secret(&parts.headers) else {
             return Ok(Self(None));
         };
-        Ok(Self(state.accounts.session(secret, now_ms())?))
+        Ok(Self(
+            state
+                .accounts
+                .session(secret, now_ms())?
+                .map(|standing| detached(state, standing)),
+        ))
     }
+}
+
+/// A standing without its places in archived clubs (§13.2).
+///
+/// While a club is archived its members are detached from it: it is not one of their
+/// clubs, their role in it gives them nothing, and the pilots they hold there are not
+/// shown as theirs. Nothing is taken out of what is stored, so all of it is back the
+/// moment an owner brings the club back. An owner still sees the club's members.
+pub(crate) fn detached(state: &AppState, mut standing: Standing) -> Standing {
+    standing.clubs.retain(|m| !is_archived(state, &m.club));
+    standing
+}
+
+/// Whether a club is archived. A club that is not there is not.
+pub(crate) fn is_archived(state: &AppState, club: &ClubId) -> bool {
+    state
+        .book
+        .club(club)
+        .is_some_and(|found| found.archived_at.is_some())
 }
 
 impl FromRequestParts<AppState> for Signed {
@@ -581,6 +605,7 @@ pub(crate) fn me_of(state: &AppState, account: &AccountId) -> Result<Me, ApiErro
     let Some(standing) = state.accounts.standing(account)? else {
         return Ok(Me { account: None });
     };
+    let standing = detached(state, standing);
     Ok(Me {
         account: my_account(state, &standing)?,
     })
@@ -772,6 +797,7 @@ pub async fn post_accept_invite(
     let standing = state
         .accounts
         .standing(&standing.account)?
+        .map(|standing| detached(&state, standing))
         .ok_or_else(not_signed_in)?;
     Ok(Json(Me {
         account: my_account(&state, &standing)?,

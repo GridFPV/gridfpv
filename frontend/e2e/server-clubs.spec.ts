@@ -232,4 +232,30 @@ test('an owner makes a second club, a director sends to it, and it is archived a
   await mateo.reload();
   await expect(mateo.getByTestId('server-event-link')).toContainText(E2E_EVENT_NAME);
   await expect(mateo.getByRole('heading', { name: 'Northern Whoops', level: 1 })).toBeVisible();
+
+  // ── Archived again: Mateo is detached from it, and it all comes back. ─────
+  await openServerPart(ryan, 'Server');
+  await northRow.getByRole('button', { name: 'Archive Northern Whoops' }).click();
+  await ryan.getByRole('dialog').getByRole('button', { name: 'Archive' }).click();
+  await expect(northRow).toContainText('Archived');
+  // It is not one of Mateo's clubs, and the front page opens on the club that is left.
+  await mateo.reload();
+  await expect(mateo.getByRole('heading', { name: 'Recon FPV', level: 1 })).toBeVisible();
+  await openServerPart(mateo, 'Account');
+  await openServerPage(mateo, 'Clubs');
+  await expect(mateo.getByTestId('my-club')).toHaveCount(1);
+  await expect(mateo.getByTestId('my-club')).toContainText('Recon FPV');
+  // The owner still sees Mateo in the club.
+  await ryan.goto(`${northPage}/members`);
+  await expect(ryan.getByTestId('club-archived')).toBeVisible();
+  await expect(ryan.getByRole('list', { name: 'Members' })).toContainText('Mateo');
+
+  await openServerPart(ryan, 'Server');
+  await northRow.getByRole('button', { name: 'Bring back Northern Whoops' }).click();
+  await expect(northRow).not.toContainText('Archived');
+  await mateo.reload();
+  await expect(mateo.getByTestId('my-club')).toHaveCount(2);
+  await expect(mateo.getByTestId('my-club').filter({ hasText: 'Northern Whoops' })).toContainText(
+    'Primary'
+  );
 });
