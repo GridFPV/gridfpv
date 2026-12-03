@@ -45,6 +45,7 @@ import type {
   ReconnectMade,
   ReconnectView,
   ServerClub,
+  ServerAccount,
   LinkTokenMade,
   LinkTokenView,
   InviteRequest,
@@ -985,6 +986,32 @@ export async function getServerClubByWord(
     if (isRequestFailure(err) && err.status === 404) return undefined;
     throw err;
   }
+}
+
+/** Every account on a remote server (`GET /api/accounts`). For an owner of the server. */
+export async function listServerAccounts(
+  baseUrl: string,
+  options: { fetch?: FetchLike } = {}
+): Promise<ServerAccount[]> {
+  return apiJson<ServerAccount[]>(baseUrl, '/api/accounts', options, 'read the accounts');
+}
+
+/**
+ * Make an account an owner of the server, or stop it being one
+ * (`PUT /api/accounts/{account}/owner`). For an owner, and never for themselves.
+ */
+export async function setServerOwner(
+  baseUrl: string,
+  account: string,
+  owner: boolean,
+  options: { fetch?: FetchLike } = {}
+): Promise<ServerAccount> {
+  return apiJson<ServerAccount>(
+    baseUrl,
+    `/api/accounts/${encodeURIComponent(account)}/owner`,
+    { method: 'PUT', body: { owner }, fetch: options.fetch },
+    owner ? 'make them an owner' : 'remove them as an owner'
+  );
 }
 
 /** Make a club (`POST /api/clubs`). For an owner of the server. */

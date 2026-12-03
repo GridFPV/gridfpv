@@ -39,6 +39,8 @@ import {
   listServerClubs,
   makeServerClub,
   setServerClubArchived,
+  listServerAccounts,
+  setServerOwner,
   setServerPrimaryClub,
   setServerProfile,
   getServerInfo,
@@ -68,6 +70,7 @@ import {
 } from '@gridfpv/protocol-client';
 import type {
   AccountSignIns,
+  ServerAccount,
   ServerClub,
   ReconnectMade,
   ReconnectView,
@@ -155,6 +158,10 @@ export interface PeopleApi {
   makeClub(name: string): Promise<ServerClub>;
   /** Archive a club, or bring it back. */
   archiveClub(club: string, archived: boolean): Promise<ServerClub>;
+  /** Every account on the server. For an owner, as is the next. */
+  serverAccounts(): Promise<ServerAccount[]>;
+  /** Make an account an owner, or stop it being one. Never for themselves. */
+  setOwner(account: string, owner: boolean): Promise<ServerAccount>;
   /** Mark the club the signed-in account's front page opens on. */
   setPrimary(club: string): Promise<Me>;
   /** Set the signed-in account's pilot profile, all of it. A part left out is cleared. */
@@ -249,6 +256,8 @@ export function peopleApi(baseUrl: string): PeopleApi {
     serverClubs: () => listServerClubs(baseUrl),
     makeClub: (name) => makeServerClub(baseUrl, name),
     archiveClub: (club, archived) => setServerClubArchived(baseUrl, club, archived),
+    serverAccounts: () => listServerAccounts(baseUrl),
+    setOwner: (account, owner) => setServerOwner(baseUrl, account, owner),
     setPrimary: (club) => setServerPrimaryClub(baseUrl, club),
     setProfile: (profile) => setServerProfile(baseUrl, profile),
     serverInfo: () => getServerInfo(baseUrl),

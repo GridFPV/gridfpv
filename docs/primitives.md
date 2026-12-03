@@ -2083,6 +2083,13 @@ that opens on it, and the list of clubs in Grid. Ryan's answers:
   where strangers ask for a club comes later and stays small at first. No open sign-up
   for clubs is built now.
 - **Server owners make clubs.** Nobody else does.
+- **Owners make and remove owners, on the page (Ryan, 2026-12-03).** Nobody else does,
+  for now. Under **Server → Owners** an owner makes any account an owner, or removes one.
+  - Nobody changes this for themselves. Another owner does it, so one is always left.
+  - A removed owner loses it at once, with no new sign-in, and keeps their account and
+    their clubs.
+  - The command line does the same when no owner can sign in (`owner add`, `owner remove`),
+    and it alone can remove the last owner.
 - **Owners control everything, and people are told so.** The sign-in page and the club's
   page say plainly that the owners of this server can see and change everything on it.
 - **A club has an id that never changes, and a friendly address that can.** The id is

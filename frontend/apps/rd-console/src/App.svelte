@@ -219,6 +219,8 @@
   <div class="gridfpv-root">
     <ServerHome baseUrl={session.baseUrl} />
   </div>
+  <!-- The server's pages say what they did in toasts, as the console's do. -->
+  <ToastHost />
 {:else if visitor && hello}
   <div class="gridfpv-root">
     <VisitorPage {session} {hello} source={publicSource(session.baseUrl)} />

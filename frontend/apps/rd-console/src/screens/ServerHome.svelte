@@ -68,6 +68,7 @@
   import ServerJoin from './ServerJoin.svelte';
   import ServerReconnect from './ServerReconnect.svelte';
   import ServerClubs from './ServerClubs.svelte';
+  import ServerOwners from './ServerOwners.svelte';
   import ServerConfirmEmail from './ServerConfirmEmail.svelte';
   import ServerResults from './ServerResults.svelte';
   import ServerSignIn from './ServerSignIn.svelte';
@@ -362,6 +363,7 @@
   };
   const ADMIN_TITLES: Record<AdminPage, string> = {
     clubs: 'Clubs',
+    owners: 'Owners',
     'sign-in': 'Sign-in',
     email: 'Email'
   };
@@ -702,6 +704,8 @@
             listAgain += 1;
           }}
         />
+      {:else if place.page === 'owners'}
+        <div class="cards"><ServerOwners api={people} me={account.id} /></div>
       {:else if place.page === 'sign-in'}
         <div class="cards">
           <ServerSignUpSetting api={people} onchange={(open) => (openSignUp = open)} />

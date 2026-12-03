@@ -30,6 +30,7 @@ pub mod claims;
 pub mod email;
 pub mod join;
 pub mod manage;
+pub mod owners;
 pub mod page;
 pub mod password;
 pub mod people;

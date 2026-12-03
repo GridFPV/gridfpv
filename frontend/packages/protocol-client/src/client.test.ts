@@ -821,6 +821,34 @@ describe('other devices on the network (docs/primitives.md §11)', () => {
     expect(serverEventBase('', 'a b', 'c/d')).toBe('/api/clubs/a%20b/events/c%2Fd');
   });
 
+  it('a server is asked for its accounts, and told who is an owner', async () => {
+    const { listServerAccounts, setServerOwner } = await import('./client.js');
+    const dee = { id: 'acct a/b', name: 'Dee', owner: false, clubs: ['North FPV'] };
+    const all = recorder(200, [dee]);
+    expect(await listServerAccounts('https://grid.example.org/', { fetch: all.fetch })).toEqual([
+      dee
+    ]);
+    expect(all.seen[0].url).toBe('https://grid.example.org/api/accounts');
+
+    for (const owner of [true, false]) {
+      const set = recorder(200, { ...dee, owner });
+      expect(
+        await setServerOwner('https://grid.example.org', 'acct a/b', owner, { fetch: set.fetch })
+      ).toEqual({ ...dee, owner });
+      expect(set.seen[0].url).toBe('https://grid.example.org/api/accounts/acct%20a%2Fb/owner');
+      expect(set.seen[0].init?.method).toBe('PUT');
+      expect(JSON.parse(String(set.seen[0].init?.body))).toEqual({ owner });
+    }
+
+    const no = recorder(409, {
+      code: 'Refused',
+      message: 'You cannot change this for yourself. Another owner has to do it.'
+    });
+    await expect(
+      setServerOwner('https://grid.example.org', 'me', false, { fetch: no.fetch })
+    ).rejects.toThrow('You cannot change this for yourself. Another owner has to do it.');
+  });
+
   it("saveLinkClub rejects with the Director's own words", async () => {
     const { fetch } = recorder(400, {
       code: 'BadRequest',

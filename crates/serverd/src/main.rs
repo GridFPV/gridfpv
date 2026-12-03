@@ -60,6 +60,8 @@ const USAGE: &str = "usage:
   gridfpv-server club archive <club>   make a club read-only and take it off the list
   gridfpv-server club restore <club>   bring an archived club back
   gridfpv-server owner invite          make a link that makes its user an owner
+  gridfpv-server owner add <id>        make an account an owner (ids: account list)
+  gridfpv-server owner remove <id>     stop an account being an owner
   gridfpv-server email test <address>  send a test email with the email settings
   gridfpv-server password              say whether people may sign in with a password
   gridfpv-server password on           let people sign in with a username and password
@@ -93,6 +95,8 @@ fn main() -> ExitCode {
         ["club", "archive", club] => club_archive(club, true),
         ["club", "restore", club] => club_archive(club, false),
         ["owner", "invite"] => owner_invite(),
+        ["owner", "add", id] => owner_set(id, true),
+        ["owner", "remove", id] => owner_set(id, false),
         ["email", "test", to] => email_test(to),
         ["password"] => password(None),
         ["password", "on"] => password(Some(true)),
@@ -292,6 +296,27 @@ fn owner_invite() -> Done {
     println!("  {base}/#/invite/{secret}");
     println!();
     println!("It works once, and for one day. It is not kept here and cannot be shown again.");
+    Ok(())
+}
+
+/// Make an account an owner, or stop it being one. For when no owner can do it on the
+/// page. The last owner can be removed here: `owner invite` makes the next one.
+fn owner_set(id: &str, owner: bool) -> Done {
+    use gridfpv_serverd::accounts::{AccountId, Accounts};
+    let accounts = Accounts::open(&data_dir())?;
+    let id = AccountId(id.to_owned());
+    let Some(account) = accounts.account(&id)? else {
+        return Err("No account has that id. See them with: gridfpv-server account list".into());
+    };
+    accounts.set_owner(&id, owner)?;
+    if owner {
+        println!("{} is an owner of this server.", account.name);
+    } else {
+        println!("{} is not an owner of this server.", account.name);
+        if accounts.owner_count()? == 0 {
+            println!("This server has no owner now. Make one: gridfpv-server owner invite");
+        }
+    }
     Ok(())
 }
 

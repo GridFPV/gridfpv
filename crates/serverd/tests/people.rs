@@ -1589,3 +1589,270 @@ async fn only_an_owner_says_whether_an_account_needs_an_invite() {
     assert!(status.is_client_error(), "{status}");
     assert!(!rig.state.book.open_sign_up());
 }
+
+// ── Who owns the server (§13.2) ─────────────────────────────────────────────
+
+/// The accounts an owner is shown, as "name" or "name (owner)", in the order given.
+async fn accounts_as(rig: &Rig, who: &Person) -> Vec<String> {
+    let (status, all) = call(rig, Some(who), Method::GET, "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{all}");
+    all.as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            let name = a["name"].as_str().unwrap();
+            if a["owner"] == json!(true) {
+                format!("{name} (owner)")
+            } else {
+                name.to_owned()
+            }
+        })
+        .collect()
+}
+
+async fn set_owner(rig: &Rig, by: &Person, whom: &Person, owner: bool) -> (StatusCode, Value) {
+    call(
+        rig,
+        Some(by),
+        Method::PUT,
+        &format!("/api/accounts/{}/owner", whom.id.0),
+        Some(json!({"owner": owner})),
+    )
+    .await
+}
+
+async fn is_owner(rig: &Rig, who: &Person) -> bool {
+    let (_, me) = call(rig, Some(who), Method::GET, "/api/me", None).await;
+    me["account"]["owner"] == json!(true)
+}
+
+/// Whether an account can do what only an owner can: read the email settings.
+async fn can_run_the_server(rig: &Rig, who: &Person) -> bool {
+    let (status, _) = call(rig, Some(who), Method::GET, "/api/server/email", None).await;
+    status == StatusCode::OK
+}
+
+#[tokio::test]
+async fn only_an_owner_sees_the_accounts_and_says_who_is_an_owner() {
+    let rig = rig();
+    let olive = rig.owner("Olive");
+    let dee = rig.member("Dee", "north", Role::Director);
+    let abe = rig.member("Abe", "north", Role::Approver);
+    let pia = rig.member("Pia", "south", Role::Pilot);
+
+    // Owners first, then by name. Each with the clubs it is in.
+    assert_eq!(
+        accounts_as(&rig, &olive).await,
+        ["Olive (owner)", "Abe", "Dee", "Pia"]
+    );
+    let (_, all) = call(&rig, Some(&olive), Method::GET, "/api/accounts", None).await;
+    assert_eq!(
+        all[3],
+        json!({"id": pia.id.0, "name": "Pia", "owner": false, "clubs": ["South FPV"]})
+    );
+    assert_eq!(all[0]["clubs"], json!([]));
+
+    // Nobody else: not a director, an approver or a pilot, and not someone signed out.
+    for who in [&dee, &abe, &pia] {
+        let (status, said) = call(&rig, Some(who), Method::GET, "/api/accounts", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+        // Not for themselves, not for another, and not told whether an account is there.
+        for whom in [who.id.0.as_str(), olive.id.0.as_str(), "no-such-account"] {
+            for owner in [true, false] {
+                let (status, said) = call(
+                    &rig,
+                    Some(who),
+                    Method::PUT,
+                    &format!("/api/accounts/{whom}/owner"),
+                    Some(json!({"owner": owner})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{whom}: {said}");
+            }
+        }
+    }
+    let (status, _) = call(&rig, None, Method::GET, "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &rig,
+        None,
+        Method::PUT,
+        &format!("/api/accounts/{}/owner", pia.id.0),
+        Some(json!({"owner": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Nothing changed.
+    assert_eq!(
+        accounts_as(&rig, &olive).await,
+        ["Olive (owner)", "Abe", "Dee", "Pia"]
+    );
+    assert_eq!(rig.state.accounts.owner_count().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn an_owner_makes_another_owner_and_it_holds_at_once() {
+    let rig = rig();
+    let olive = rig.owner("Olive");
+    let dee = rig.member("Dee", "north", Role::Director);
+    assert!(!is_owner(&rig, &dee).await);
+    assert!(!can_run_the_server(&rig, &dee).await);
+
+    let (status, made) = set_owner(&rig, &olive, &dee, true).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(
+        made,
+        json!({"id": dee.id.0, "name": "Dee", "owner": true, "clubs": ["North FPV"]})
+    );
+    // Dee did not sign in again: the session they had is an owner's now.
+    assert!(is_owner(&rig, &dee).await);
+    assert!(can_run_the_server(&rig, &dee).await);
+    assert_eq!(
+        accounts_as(&rig, &dee).await,
+        ["Dee (owner)", "Olive (owner)"]
+    );
+    // And may do what an owner does in a club they are not in.
+    let (status, _) = call(
+        &rig,
+        Some(&dee),
+        Method::GET,
+        "/api/clubs/south/members",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // They are still North's director.
+    let (_, me) = call(&rig, Some(&dee), Method::GET, "/api/me", None).await;
+    assert_eq!(me["account"]["clubs"][0]["role"], "Director");
+
+    // Said again, it is the same.
+    let (status, again) = set_owner(&rig, &olive, &dee, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, made);
+    assert_eq!(rig.state.accounts.owner_count().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn an_owner_is_removed_by_another_and_loses_it_at_once() {
+    let rig = rig();
+    let olive = rig.owner("Olive");
+    let otto = rig.owner("Otto");
+    let pia = rig.member("Pia", "north", Role::Pilot);
+    // Otto is also a pilot of South.
+    let (_, secret) = rig
+        .state
+        .accounts
+        .new_invite(
+            NewInvite {
+                kind: InviteKind::Personal {
+                    club: club("south"),
+                    role: Role::Pilot,
+                    pilot: None,
+                },
+                label: "Otto".into(),
+                max_uses: 1,
+                expires_at: None,
+            },
+            None,
+            now_ms(),
+        )
+        .unwrap();
+    rig.state
+        .accounts
+        .accept_invite(&secret, &otto.id, now_ms())
+        .unwrap();
+    assert!(can_run_the_server(&rig, &otto).await);
+
+    let (status, done) = set_owner(&rig, &olive, &otto, false).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["owner"], false);
+    // Otto's open session is no longer an owner's.
+    assert!(!is_owner(&rig, &otto).await);
+    assert!(!can_run_the_server(&rig, &otto).await);
+    let (status, _) = call(&rig, Some(&otto), Method::GET, "/api/accounts", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Otto cannot undo it, or take Olive down with them.
+    assert_eq!(
+        set_owner(&rig, &otto, &otto, true).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        set_owner(&rig, &otto, &olive, false).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // Otto is still signed in, with the account and the place in South they had.
+    let (_, me) = call(&rig, Some(&otto), Method::GET, "/api/me", None).await;
+    assert_eq!(me["account"]["name"], "Otto");
+    assert_eq!(me["account"]["clubs"][0]["club"]["id"], "south");
+    assert_eq!(me["account"]["clubs"][0]["role"], "Pilot");
+    // But reaches nothing in a club they are not in.
+    let (status, _) = call(
+        &rig,
+        Some(&otto),
+        Method::GET,
+        "/api/clubs/north/members",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    assert_eq!(
+        accounts_as(&rig, &olive).await,
+        ["Olive (owner)", "Otto", "Pia"]
+    );
+    // Taking it from someone who is not an owner changes nothing.
+    let (status, same) = set_owner(&rig, &olive, &pia, false).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(same["owner"], false);
+    // Olive can make Otto an owner again.
+    assert_eq!(set_owner(&rig, &olive, &otto, true).await.0, StatusCode::OK);
+    assert!(can_run_the_server(&rig, &otto).await);
+}
+
+#[tokio::test]
+async fn an_owner_cannot_change_themselves_so_one_is_always_left() {
+    let rig = rig();
+    let olive = rig.owner("Olive");
+    let otto = rig.owner("Otto");
+
+    for owner in [false, true] {
+        let (status, said) = set_owner(&rig, &olive, &olive, owner).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        assert_eq!(
+            said["message"],
+            "You cannot change this for yourself. Another owner has to do it."
+        );
+    }
+    assert!(is_owner(&rig, &olive).await);
+
+    // Each of two owners removes the other at the same moment. One of them is left.
+    let (a, b) = tokio::join!(
+        set_owner(&rig, &olive, &otto, false),
+        set_owner(&rig, &otto, &olive, false)
+    );
+    let mut done = [a.0, b.0];
+    done.sort();
+    assert_eq!(done, [StatusCode::OK, StatusCode::FORBIDDEN]);
+    assert_eq!(rig.state.accounts.owner_count().unwrap(), 1);
+    // The same in the store itself, where the two cannot be told apart by timing.
+    let rig = self::rig();
+    let (olive, otto) = (rig.owner("Olive"), rig.owner("Otto"));
+    let accounts = &rig.state.accounts;
+    assert!(accounts.set_owner_as(&olive.id, &otto.id, false).unwrap());
+    assert!(!accounts.set_owner_as(&otto.id, &olive.id, false).unwrap());
+    assert_eq!(accounts.owner_count().unwrap(), 1);
+
+    // An account that is not there.
+    let rig = self::rig();
+    let olive = rig.owner("Olive");
+    let (status, said) = call(
+        &rig,
+        Some(&olive),
+        Method::PUT,
+        "/api/accounts/no-such-account/owner",
+        Some(json!({"owner": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{said}");
+    assert_eq!(rig.state.accounts.owner_count().unwrap(), 1);
+}

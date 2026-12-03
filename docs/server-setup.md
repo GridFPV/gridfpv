@@ -235,7 +235,7 @@ Press it to go from one area to the other. Nobody else sees the switch.
 | Pilot | **Events** | everyone | events, clubs, and your own results |
 | Pilot | **Account** | anyone signed in | your profile, your clubs, and how you sign in |
 | Admin | **Club** | directors and approvers | members, invites, pilots, events, link tokens, settings |
-| Admin | **Server** | owners | clubs, sign-in, email |
+| Admin | **Server** | owners | clubs, owners, sign-in, email |
 
 Each part has its own row of pages beside it. If you run more than one club, the **Club**
 part has a box to pick which one.
@@ -450,6 +450,21 @@ gridfpv-serverctl owner invite
 
 It prints a link. Open it and sign in. Whoever does becomes an owner of the server. The
 link works once, and for one day.
+
+**More owners.** Open **Server → Owners**. Every account on the server is listed. Press
+**Make owner…** beside one to make it an owner, or **Remove…** beside an owner to take
+that away. A removed owner keeps their account and their clubs.
+
+You cannot change this for yourself. Another owner has to do it, so the server always has
+an owner left.
+
+If no owner can sign in, use the command line on the server:
+
+```
+gridfpv-serverctl account list
+gridfpv-serverctl owner add <id>
+gridfpv-serverctl owner remove <id>
+```
 
 ### 5. Invite your club
 
