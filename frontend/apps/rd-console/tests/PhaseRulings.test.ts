@@ -68,6 +68,26 @@ describe('heat and phase rulings', () => {
     })
   ];
 
+  it('does not lock over a race that needs a look, and says which race by name', async () => {
+    const flagged = race('q-1', 1, 'Saved', { needs_marshal: true });
+    const { session } = await open(eventView({ phases: phases(), races: [flagged] }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock Finals' }));
+    expect(
+      await screen.findByText('Not locked. Final Heat 1 · race 1 needs a look.')
+    ).toBeVisible();
+    expect(sent(session)).toEqual([]);
+    expectNoRawIds();
+  });
+
+  it('locks once the race has been looked at', async () => {
+    const looked = race('q-1', 1, 'Saved', { needs_marshal: false });
+    const { session } = await open(eventView({ phases: phases(), races: [looked] }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Lock Finals' }));
+    await waitFor(() =>
+      expect(sent(session)).toEqual([{ Record: { PhaseLocked: { phase: 'finals' } } }])
+    );
+  });
+
   it('locks a phase, and unlocks only the phase that carries the lock', async () => {
     const first = await open(eventView({ phases: phases() }));
     await fireEvent.click(screen.getByRole('button', { name: 'Lock Finals' }));

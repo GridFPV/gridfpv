@@ -4568,6 +4568,83 @@ mod tests {
     }
 
     #[test]
+    fn a_race_that_needs_a_look_counts_but_blocks_the_lock_until_it_is_cleared() {
+        let mut director = bracket_event();
+        let heat = "bracket/winners-1/heat-1";
+        director
+            .send(Command::StartRace { heat: pid(heat) })
+            .unwrap();
+        let race = rid(&format!("{heat}#1"));
+        director
+            .send(Command::StopRace { race: race.clone() })
+            .unwrap();
+        director
+            .send(Command::SaveRace {
+                race: race.clone(),
+                needs_marshal: true,
+                note: None,
+            })
+            .unwrap();
+        // It counts while it waits.
+        assert!(director.state.races.get(&race).unwrap().counts());
+        // Neither the heat nor anything above it can be locked.
+        for phase in [heat, "bracket/winners-1", "bracket"] {
+            assert_eq!(
+                director.record(Event::PhaseLocked { phase: pid(phase) }),
+                Err(Refusal::Lock(LockError::NeedsMarshal(race.clone()))),
+                "{phase}"
+            );
+        }
+        // A heat beside it is not held up.
+        director
+            .record(Event::PhaseLocked {
+                phase: pid("bracket/winners-1/heat-2"),
+            })
+            .unwrap();
+        // Looked at: the lock goes through, and the flag cannot be set under it.
+        let flag = |needs_marshal| Event::MarshalFlagSet {
+            race: rid(&format!("{heat}#1")),
+            needs_marshal,
+        };
+        director.record(flag(false)).unwrap();
+        director
+            .record(Event::PhaseLocked { phase: pid(heat) })
+            .unwrap();
+        assert_eq!(director.record(flag(true)), Err(Refusal::Locked(pid(heat))));
+        assert_eq!(director.replayed(), director.state);
+    }
+
+    #[test]
+    fn a_discarded_race_that_was_flagged_does_not_block_the_lock() {
+        let mut director = bracket_event();
+        let heat = "bracket/winners-1/heat-1";
+        director
+            .send(Command::StartRace { heat: pid(heat) })
+            .unwrap();
+        let race = rid(&format!("{heat}#1"));
+        director
+            .send(Command::StopRace { race: race.clone() })
+            .unwrap();
+        director
+            .send(Command::SaveRace {
+                race: race.clone(),
+                needs_marshal: true,
+                note: None,
+            })
+            .unwrap();
+        director
+            .send(Command::DiscardRace {
+                race: race.clone(),
+                reason: None,
+                note: None,
+            })
+            .unwrap();
+        director
+            .record(Event::PhaseLocked { phase: pid(heat) })
+            .unwrap();
+    }
+
+    #[test]
     fn a_crossing_that_arrives_just_after_the_stop_still_belongs_to_the_race() {
         fn pass(at: i64) -> Pass {
             Pass {

@@ -6,7 +6,8 @@
  * "Needs a look" and a note. On the Marshal page the race is in the to-do list. They remove
  * the stray lap and see the lap times and the heat's ranking change, restore it, mark a lap
  * as a restart and unmark it, file a protest and resolve it, and mark the race as looked at.
- * Then they lock the heat: the race is read-only and the Director refuses a ruling on it,
+ * While the race still needs a look it counts and Results marks it, and the heat cannot be
+ * locked, from the page or past it. Then they lock the heat: the race is read-only and the Director refuses a ruling on it,
  * until the heat is unlocked again.
  *
  * Everything is the race-day path: real commands to the real Director, the real change feed,
@@ -305,6 +306,34 @@ test('a marshal reviews a flagged race: lap rulings, a protest, looked at, and t
     // A quiet button puts it back, and "Looked at" clears it again.
     await page.getByRole('button', { name: 'Needs a look', exact: true }).click();
     await expect(todoItem).toContainText('Needs a look.', { timeout: 15_000 });
+
+    // ── While it needs a look: it counts, it is marked, and the heat cannot be locked ────
+    await openPage(page, 'Results');
+    const waiting = page.getByRole('table', { name: `Results of ${HEAT}` }).getByRole('row');
+    await expect(waiting.nth(1)).toContainText(ACE);
+    await expect(waiting.nth(2)).toContainText(BEE);
+    const resultState = page.getByTestId('result-state');
+    await expect(resultState).toContainText('Provisional');
+    await expect(resultState.getByRole('link', { name: 'Needs a look' })).toBeVisible();
+    await openPage(page, 'Phases');
+    await page.getByRole('link', { name: 'Open Practice' }).click();
+    await phase.getByRole('button', { name: `Lock ${HEAT}` }).click();
+    await expect(page.getByText(`Not locked. ${RACE_NAME} needs a look.`)).toBeVisible();
+    await expect(phase.getByRole('button', { name: `Lock ${HEAT}` })).toBeVisible();
+    await expect(phase).not.toContainText('Locked');
+    // The Director refuses the lock too, sent past the page.
+    const waitingState = (await (await page.request.get(`/events/${eventId}/state`)).json()) as {
+      phases: { def: { id: string; label: string }; locked: boolean }[];
+    };
+    const heatId = waitingState.phases.find((entry) => entry.def.label === HEAT)!.def.id;
+    const lockRefused = await page.request.post(`/events/${eventId}/commands`, {
+      data: { Record: { PhaseLocked: { phase: heatId } } }
+    });
+    expect(lockRefused.status()).toBe(409);
+    // The mark on Results leads to the race on the Marshal page.
+    await openPage(page, 'Results');
+    await resultState.getByRole('link', { name: 'Needs a look' }).click();
+    await expect(page.getByTestId('review-title')).toHaveText(RACE_NAME);
     await page.getByRole('button', { name: 'Looked at', exact: true }).click();
     await expect(page.getByText('Nothing needs a look.')).toBeVisible({ timeout: 15_000 });
 
