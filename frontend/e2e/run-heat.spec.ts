@@ -12,6 +12,10 @@
  * The spec also checks the display rule: no wire handle (a race id's `#1`, the `bench`
  * timer, a seat handle, the phase id, a pilot id) is anywhere on the page.
  *
+ * It also listens: the start sound chosen on the page is the one played, and each seat's hole
+ * shot sounds its own tone. The browser's sound is watched, not heard: every beep the page
+ * starts is written down with its pitch.
+ *
  * The worker's Director is shared, so every name here is unique and the spec deletes what it
  * made and puts the active event back.
  */
@@ -38,6 +42,14 @@ async function addPilot(page: Page, callsign: string): Promise<void> {
   ).toBeVisible({ timeout: 15_000 });
 }
 
+/** The pitch of every beep the page has started since it loaded, in order. */
+const beeps = (page: Page): Promise<number[]> =>
+  page.evaluate(() => (window as unknown as { beeps?: number[] }).beeps ?? []);
+/** The pips before the start, the start tone, and the hole shot tone. */
+const PIP = 660;
+const GO = 990;
+const HOLE_SHOT = 1320;
+
 /** The lap count shown on a seat card. */
 const lapCount = (seat: Locator): Locator => seat.locator('[data-stat="laps"]');
 
@@ -49,6 +61,16 @@ test('RD adds a heat, runs one race with bench crossings, saves it, and sees the
     event: { id: string } | null;
   };
   let eventId: string | undefined;
+  // Write down each beep as the page starts it.
+  await page.addInitScript(() => {
+    const heard: number[] = [];
+    (window as unknown as { beeps: number[] }).beeps = heard;
+    const start = OscillatorNode.prototype.start;
+    OscillatorNode.prototype.start = function (when?: number) {
+      heard.push(this.frequency.value);
+      return start.call(this, when);
+    };
+  });
 
   try {
     // ── Two pilots, through the Pilots page ──────────────────────────────────────────────
@@ -132,6 +154,14 @@ test('RD adds a heat, runs one race with bench crossings, saves it, and sees the
     await expect(ace.getByText('Bench', { exact: true })).toBeVisible();
     await expect(aceCrossing).toBeDisabled();
 
+    // ── The start sound: three pips until another is chosen, and the choice is kept ──────
+    const startSound = page.getByRole('combobox', { name: 'Start sound' });
+    await expect(startSound).toHaveValue('pips');
+    await startSound.selectOption({ label: 'Every second, then go' });
+    await page.reload();
+    await expect(startSound).toHaveValue('seconds', { timeout: 15_000 });
+    expect(await beeps(page)).toEqual([]);
+
     // ── Start: a 5 second countdown, then the race is running ────────────────────────────
     await page.getByRole('button', { name: 'Start', exact: true }).click();
     await expect(status).toHaveText('Counting down to the start.');
@@ -140,6 +170,13 @@ test('RD adds a heat, runs one race with bench crossings, saves it, and sees the
     const stop = page.getByRole('button', { name: 'Stop', exact: true });
     await expect(stop).toBeVisible({ timeout: 20_000 });
     await expect(status).toHaveText('Racing.');
+    // A pip on each whole second left of the countdown (more than the three of "pips"),
+    // then one start tone, and nothing else.
+    const start = await beeps(page);
+    expect(start.at(-1)).toBe(GO);
+    expect(start.slice(0, -1).every((pitch) => pitch === PIP)).toBe(true);
+    expect(start.length - 1).toBeGreaterThanOrEqual(4);
+    expect(start.length - 1).toBeLessThanOrEqual(5);
 
     // ── Crossings. The first one on a seat starts lap 1; each one after ends a lap. ──────
     // Ace always crosses before Bee, so Ace is first to 3 laps.
@@ -147,6 +184,10 @@ test('RD adds a heat, runs one race with bench crossings, saves it, and sees the
     await expect(ace.getByText('On course')).toBeVisible();
     await beeCrossing.click();
     await expect(bee.getByText('On course')).toBeVisible();
+    // Each seat's hole shot sounded its tone.
+    await expect
+      .poll(async () => (await beeps(page)).slice(start.length))
+      .toEqual([HOLE_SHOT, HOLE_SHOT]);
     for (const laps of [1, 2, 3]) {
       await aceCrossing.click();
       await expect(lapCount(ace)).toHaveText(String(laps));
@@ -158,6 +199,8 @@ test('RD adds a heat, runs one race with bench crossings, saves it, and sees the
     await expect(
       ace.getByRole('list', { name: 'Laps for Seat 1' }).getByRole('listitem')
     ).toHaveCount(3);
+    // A lap is spoken, not toned: the six laps added no beep.
+    expect((await beeps(page)).slice(start.length)).toEqual([HOLE_SHOT, HOLE_SHOT]);
 
     // ── Stop, then save. Nothing is saved by itself. ─────────────────────────────────────
     await stop.click();

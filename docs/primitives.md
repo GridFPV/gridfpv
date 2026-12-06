@@ -586,7 +586,7 @@ call were put to him and are folded in above.
 
 ---
 
-### 5.11 Start sounds (Wanted 2026-11-19, not designed, not built)
+### 5.11 Start sounds (Wanted 2026-11-19; part built 2026-12-06)
 
 Notes from a night of flying. This also takes over from issue #193 (the sounds panel),
 which was closed in favour of this section.
@@ -595,6 +595,21 @@ which was closed in favour of this section.
 start. That is fixed in the code. The format holds a staging time and nothing else about
 the start. The random hold in §5.1 is not built. Laps are spoken. A hole shot makes no
 sound.
+
+**Built 2026-12-06.**
+
+- **A tone on the hole shot.** A seat's first crossing of a race sounds a short high tone
+  on the Run page. Seats that cross together sound one after the other. A lap sounds no
+  tone: it is spoken.
+- **A choice of start sounds**, on the Run page: "3 pips, then go" (as before), "Every
+  second, then go" and "Go only". It is a console setting, kept in the browser.
+- **Lap callouts do not jam.** A line the browser swallows is given up on after 6 seconds
+  by a timer. Before, it held every lap behind it until the next lap arrived, up to 10
+  seconds, and those laps were then too old to call. The lap that lands with the stop is
+  called too.
+
+Still wanted: the spoken start with a random wait, and the sounds panel (test tone,
+volume, what callouts say).
 
 **Wanted.**
 

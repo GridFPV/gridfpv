@@ -8,7 +8,15 @@ import {
   raceStateLabel,
   readClock
 } from '../src/lib/run.js';
-import { StartCue } from '../src/lib/startTone.js';
+import {
+  HoleShotCue,
+  StartCue,
+  pipOffsets,
+  playHoleShotTone,
+  readStartSound,
+  saveStartSound,
+  scheduleStartTone
+} from '../src/lib/startTone.js';
 import { heat, race, raceSeat, timerView } from './competition.js';
 
 const S = 1_000_000;
@@ -193,5 +201,146 @@ describe('StartCue', () => {
     c.update('counting', 30 * S, 25 * S);
     expect(schedule).toHaveBeenCalledTimes(2);
     expect(schedule).toHaveBeenLastCalledWith(5000);
+  });
+});
+
+describe('the start sound', () => {
+  it('pips three times, on every second, or not at all', () => {
+    expect(pipOffsets('pips', 5)).toEqual([3, 2, 1]);
+    expect(pipOffsets('seconds', 5)).toEqual([5, 4, 3, 2, 1]);
+    expect(pipOffsets('seconds', 2.4)).toEqual([2, 1]);
+    expect(pipOffsets('seconds', 0.5)).toEqual([]);
+    expect(pipOffsets('go', 5)).toEqual([]);
+  });
+
+  it('does not pip a very long countdown from its first second', () => {
+    expect(pipOffsets('seconds', 600)).toHaveLength(60);
+    expect(pipOffsets('seconds', 600)[0]).toBe(60);
+  });
+
+  it('is three pips until another is chosen, and remembers the choice', () => {
+    const kept = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => void kept.set(key, value)
+    };
+    expect(readStartSound(storage)).toBe('pips');
+    saveStartSound(storage, 'go');
+    expect(readStartSound(storage)).toBe('go');
+    kept.set([...kept.keys()][0], 'nonsense');
+    expect(readStartSound(storage)).toBe('pips');
+    expect(readStartSound(undefined)).toBe('pips');
+  });
+});
+
+describe('HoleShotCue', () => {
+  it('sounds once for each seat that crosses for the first time', () => {
+    const play = vi.fn();
+    const cue = new HoleShotCue(play);
+    cue.update('q#1', []);
+    cue.update('q#1', ['a']);
+    expect(play).toHaveBeenLastCalledWith(1);
+    cue.update('q#1', ['a']);
+    cue.update('q#1', ['a', 'b', 'c']);
+    expect(play).toHaveBeenLastCalledWith(2);
+    expect(play).toHaveBeenCalledTimes(2);
+  });
+
+  it('is quiet about hole shots a race already had when it first sees it', () => {
+    const play = vi.fn();
+    const cue = new HoleShotCue(play);
+    cue.update('q#1', ['a', 'b']);
+    expect(play).not.toHaveBeenCalled();
+    cue.update('q#1', ['a', 'b', 'c']);
+    expect(play).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts over with each race, and when there is none', () => {
+    const play = vi.fn();
+    const cue = new HoleShotCue(play);
+    cue.update('q#1', []);
+    cue.update('q#2', ['a']);
+    expect(play).not.toHaveBeenCalled();
+    cue.update(undefined, []);
+    cue.update('q#2', ['a', 'b']);
+    expect(play).not.toHaveBeenCalled();
+  });
+
+  it('sounds again when a ruling took a hole shot away and the seat crosses again', () => {
+    const play = vi.fn();
+    const cue = new HoleShotCue(play);
+    cue.update('q#1', []);
+    cue.update('q#1', ['a']);
+    cue.update('q#1', []);
+    cue.update('q#1', ['a']);
+    expect(play).toHaveBeenCalledTimes(2);
+  });
+});
+
+/** A stand-in for Web Audio that keeps the pitch of every beep it was asked to play. */
+function stubAudio() {
+  const pitches: number[] = [];
+  const param = () => ({
+    value: 0,
+    setValueAtTime: () => undefined,
+    linearRampToValueAtTime: () => undefined
+  });
+  vi.stubGlobal(
+    'AudioContext',
+    class {
+      currentTime = 0;
+      state = 'running';
+      destination = {};
+      createOscillator() {
+        const frequency = {
+          set value(hz: number) {
+            pitches.push(hz);
+          }
+        };
+        const node = {
+          frequency,
+          connect: () => node,
+          start: () => undefined,
+          stop: () => undefined,
+          disconnect: () => undefined
+        };
+        return node;
+      }
+      createGain() {
+        const node = { gain: param(), connect: () => node };
+        return node;
+      }
+    }
+  );
+  return pitches;
+}
+
+describe('the sounds themselves', () => {
+  // The audio context is made once and kept, so one stand-in serves every test here.
+  const pitches = stubAudio();
+  const played = (play: () => void) => {
+    pitches.length = 0;
+    play();
+    return [...pitches];
+  };
+
+  it('plays the pips of the chosen start sound, then the start tone', () => {
+    expect(played(() => scheduleStartTone(5000))).toEqual([660, 660, 660, 990]);
+    expect(played(() => scheduleStartTone(5000, 'pips'))).toEqual([660, 660, 660, 990]);
+    expect(played(() => scheduleStartTone(5000, 'seconds'))).toEqual([
+      660, 660, 660, 660, 660, 990
+    ]);
+    expect(played(() => scheduleStartTone(5000, 'go'))).toEqual([990]);
+  });
+
+  it('plays only what is left of a countdown it joins late', () => {
+    expect(played(() => scheduleStartTone(1500, 'pips'))).toEqual([660, 990]);
+    expect(played(() => scheduleStartTone(1500, 'seconds'))).toEqual([660, 990]);
+    expect(played(() => scheduleStartTone(-2000, 'seconds'))).toEqual([]);
+  });
+
+  it('plays the hole shot tone once for each seat, at a pitch of its own', () => {
+    expect(played(() => playHoleShotTone())).toEqual([1320]);
+    expect(played(() => playHoleShotTone(3))).toEqual([1320, 1320, 1320]);
   });
 });

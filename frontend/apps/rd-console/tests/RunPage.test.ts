@@ -941,6 +941,87 @@ describe('RunPage: keyboard', () => {
   });
 });
 
+/** A stand-in for Web Audio that keeps the pitch of every beep it was asked to play. */
+function stubAudio() {
+  const pitches: number[] = [];
+  const param = () => ({
+    value: 0,
+    setValueAtTime: () => undefined,
+    linearRampToValueAtTime: () => undefined
+  });
+  vi.stubGlobal(
+    'AudioContext',
+    class {
+      currentTime = 0;
+      state = 'running';
+      destination = {};
+      createOscillator() {
+        const frequency = {
+          set value(hz: number) {
+            pitches.push(hz);
+          }
+        };
+        const node = {
+          frequency,
+          connect: () => node,
+          start: () => undefined,
+          stop: () => undefined,
+          disconnect: () => undefined
+        };
+        return node;
+      }
+      createGain() {
+        const node = { gain: param(), connect: () => node };
+        return node;
+      }
+    }
+  );
+  return pitches;
+}
+
+describe('RunPage: the start sound and the hole shot tone', () => {
+  const startSound = () => screen.getByRole('combobox', { name: 'Start sound' });
+
+  it('offers the start sounds, three pips first, and keeps the choice in this browser', async () => {
+    const first = await open(eventView({ phases: [quali()] }));
+    expect(startSound()).toHaveValue('pips');
+    expect(
+      within(startSound())
+        .getAllByRole('option')
+        .map((o) => o.textContent)
+    ).toEqual(['3 pips, then go', 'Every second, then go', 'Go only']);
+    await fireEvent.change(startSound(), { target: { value: 'go' } });
+    first.unmount();
+    await open(eventView({ phases: [quali()] }));
+    expect(startSound()).toHaveValue('go');
+  });
+
+  it('sounds a tone when a seat crosses the gate for the first time, and not for a lap', async () => {
+    const pitches = stubAudio();
+    const running = (ace: Partial<ReturnType<typeof raceSeat>>, bee = {}) => {
+      const flown = race(HEAT, 1, 'Running', {
+        started_at: 0,
+        seats: [raceSeat(0, 'p-1a', ace), raceSeat(1, 'p-2b', bee)]
+      });
+      return eventView({ phases: [quali()], races: [flown], current_race: flown.race });
+    };
+    let view = running({});
+    const opened = await open(view, { getEventState: vi.fn(async () => view) });
+    const next = async (later: EventView) => {
+      view = later;
+      await opened.live.reload();
+    };
+    expect(pitches).toEqual([]);
+    const holeShot = { hole_shot: { crossing: 1, at: 2 * S } };
+    await next(running(holeShot));
+    await waitFor(() => expect(pitches).toEqual([1320]));
+    // A lap after it is called out, not toned.
+    await next(running({ ...holeShot, laps: [lap(2, 9.5)] }));
+    await next(running({ ...holeShot, laps: [lap(2, 9.5)] }, holeShot));
+    await waitFor(() => expect(pitches).toEqual([1320, 1320]));
+  });
+});
+
 describe('RunPage: lap callouts', () => {
   /** A stand-in for the browser's speech engine that keeps what it was asked to say. */
   function stubSpeech() {
