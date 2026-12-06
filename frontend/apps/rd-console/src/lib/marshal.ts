@@ -24,6 +24,7 @@ import type {
 } from '@gridfpv/types';
 import type { Names } from './names.js';
 import { racesOfHeat } from './phases.js';
+import { heatsUnder } from './results.js';
 import { raceStateLabel } from './run.js';
 import { isBench } from './seats.js';
 import { isLap } from './laps.js';
@@ -90,6 +91,38 @@ export function marshalCount(view: EventView): number {
     (race) =>
       (race.state === 'Saved' && race.needs_marshal) || openProtests(view, race.race).length > 0
   ).length;
+}
+
+/** Whether a race is saved and still flagged "needs a look". It counts while it waits. */
+export const needsLook = (race: Pick<RaceView, 'state' | 'needs_marshal'>): boolean =>
+  race.state === 'Saved' && race.needs_marshal;
+
+/**
+ * Why a phase cannot be locked yet, one sentence for each race at or beneath it that holds
+ * the lock up: a race not saved or discarded, an open protest, a race that needs a look.
+ * Empty when nothing does. The Director refuses the same locks; this says why by name.
+ */
+export function lockBlockers(view: EventView, names: Names, phase: PhaseId): string[] {
+  const heats = new Set(heatsUnder(view, phase).map((heat) => heat.def.id));
+  const blockers: string[] = [];
+  for (const race of view.races) {
+    if (!heats.has(race.heat) || race.state === 'Discarded') continue;
+    const name = raceName(view, names, race);
+    if (race.state !== 'Saved') blockers.push(`${name} is not saved or discarded yet.`);
+    else if (openProtests(view, race.race).length > 0)
+      blockers.push(`${name} has an open protest.`);
+    else if (race.needs_marshal) blockers.push(`${name} needs a look.`);
+  }
+  return blockers;
+}
+
+/** What to say when a lock is held up: the first reason, and how many more there are. */
+export function lockRefusal(view: EventView, names: Names, phase: PhaseId): string | undefined {
+  const [first, ...rest] = lockBlockers(view, names, phase);
+  if (first === undefined) return undefined;
+  return rest.length === 0
+    ? `Not locked. ${first}`
+    : `Not locked. ${first} And ${rest.length} more.`;
 }
 
 /** One heat and its races, for the list every race can be opened from. */

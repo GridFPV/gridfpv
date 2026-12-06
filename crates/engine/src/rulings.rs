@@ -50,6 +50,10 @@ pub enum LockError {
     /// A race beneath the phase is staging, running, or waiting to be saved or discarded.
     #[error("race {0:?} is not decided yet")]
     UndecidedRace(RaceId),
+    /// A saved race beneath the phase is still flagged for the marshal (Ryan, 2026-12-06:
+    /// the race counts while it waits, but nothing becomes official unlooked-at).
+    #[error("race {0:?} still needs a look; clear its flag first")]
+    NeedsMarshal(RaceId),
 }
 
 /// The fold of every pilot and phase ruling in an event's log.
@@ -297,7 +301,7 @@ impl Rulings {
     }
 
     /// Check that a phase can be locked: it exists, is not locked already, and every race
-    /// beneath it is decided and free of open protests.
+    /// beneath it is decided, free of open protests, and not waiting for the marshal.
     pub fn check_lock(&self, tree: &Tree, races: &Races, phase: &PhaseId) -> Result<(), LockError> {
         if tree.get(phase).is_none() {
             return Err(LockError::UnknownPhase(phase.clone()));
@@ -324,6 +328,9 @@ impl Rulings {
                     protest: id.clone(),
                     race: race.setup.race.clone(),
                 });
+            }
+            if race.needs_marshal {
+                return Err(LockError::NeedsMarshal(race.setup.race.clone()));
             }
         }
         Ok(())

@@ -1,6 +1,6 @@
 /** The Marshal page's pure helpers: the to-do list, race names, lap rows and times. */
 import { describe, expect, it } from 'vitest';
-import type { LapView, ProtestView, RaceSeatView, SeatSignal } from '@gridfpv/types';
+import type { EventView, LapView, ProtestView, RaceSeatView, SeatSignal } from '@gridfpv/types';
 import {
   canRule,
   countedLaps,
@@ -20,6 +20,9 @@ import {
   otherRaces,
   parseOffset,
   protestStateLabel,
+  lockBlockers,
+  lockRefusal,
+  needsLook,
   raceName,
   raceNumber,
   signalForSeat,
@@ -664,5 +667,59 @@ describe('a race on more than one start/finish timer', () => {
       expect(signalForSeat(undefined, seat0, BACKUP)).toBeUndefined();
       expect(signalForSeat([], seat0, BACKUP)).toBeUndefined();
     });
+  });
+});
+
+describe('what holds a lock up', () => {
+  const day = (races: EventView['races'], protests: ProtestView[] = []) =>
+    eventView({ phases, races, protests });
+
+  it('is nothing when every race is saved, looked at and free of protests', () => {
+    const view = day([race('q-1', 1, 'Saved'), race('q-2', 1, 'Saved')]);
+    expect(lockBlockers(view, names, 'quali')).toEqual([]);
+    expect(lockRefusal(view, names, 'quali')).toBeUndefined();
+  });
+
+  it('names each race that needs a look, has an open protest, or is not decided', () => {
+    const view = day(
+      [
+        race('q-1', 1, 'Saved', { needs_marshal: true }),
+        race('q-1', 2, 'Stopped'),
+        race('q-2', 1, 'Saved'),
+        race('q-2', 2, 'Running')
+      ],
+      [protest('pr-1', 'q-2#1')]
+    );
+    expect(lockBlockers(view, names, 'quali')).toEqual([
+      'Qualifying Heat 1 · race 1 needs a look.',
+      'Qualifying Heat 1 · race 2 is not saved or discarded yet.',
+      'Qualifying Heat 2 · race 1 has an open protest.',
+      'Qualifying Heat 2 · race 2 is not saved or discarded yet.'
+    ]);
+    expect(lockRefusal(view, names, 'quali')).toBe(
+      'Not locked. Qualifying Heat 1 · race 1 needs a look. And 3 more.'
+    );
+  });
+
+  it('looks only at the races at or beneath the phase', () => {
+    const view = day([race('q-1', 1, 'Saved', { needs_marshal: true }), race('q-2', 1, 'Saved')]);
+    expect(lockBlockers(view, names, 'q-2')).toEqual([]);
+    expect(lockRefusal(view, names, 'q-1')).toBe(
+      'Not locked. Qualifying Heat 1 · race 1 needs a look.'
+    );
+  });
+
+  it('is not held up by a discarded race, whatever was on it', () => {
+    const view = day(
+      [race('q-1', 1, 'Discarded', { needs_marshal: true })],
+      [protest('pr-1', 'q-1#1')]
+    );
+    expect(lockBlockers(view, names, 'quali')).toEqual([]);
+  });
+
+  it('a race needs a look only while it is saved and flagged', () => {
+    expect(needsLook({ state: 'Saved', needs_marshal: true })).toBe(true);
+    expect(needsLook({ state: 'Saved', needs_marshal: false })).toBe(false);
+    expect(needsLook({ state: 'Discarded', needs_marshal: true })).toBe(false);
   });
 });

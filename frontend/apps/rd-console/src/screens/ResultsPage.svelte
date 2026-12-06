@@ -28,6 +28,7 @@
     type RaceLap,
     resultTable
   } from '../lib/results.js';
+  import { needsLook } from '../lib/marshal.js';
   import { formatHash } from '../lib/route.js';
   import { standingRows } from '../lib/rulings.js';
   import { finishOrder, raceStateLabel, trapBestRows } from '../lib/run.js';
@@ -53,6 +54,8 @@
   const heat = $derived(choices.find((choice) => choice.id === shownId)?.heat ?? false);
   /** Every race under the phase, oldest first. */
   const races = $derived(view && phase ? phaseRaces(view, phase.def.id, names) : []);
+  /** The saved races under the phase that still need a look. They count while they wait. */
+  const flagged = $derived(races.filter((entry) => needsLook(entry.view)));
   /** What a race is called here: inside its own heat the number says it all. */
   const raceLabel = (entry: { name: string; number: number }): string =>
     heat ? `Race ${entry.number}` : entry.name;
@@ -125,6 +128,15 @@
               <Badge tone="neutral">Provisional</Badge>
               {phase.complete ? 'Complete, not locked yet.' : 'Still being raced.'}
             {/if}
+            {#if flagged.length > 0}
+              <a
+                class="look"
+                href={formatHash({ kind: 'marshal', race: flagged[0].race })}
+                title={flagged.map((entry) => entry.name).join(', ')}
+              >
+                <Badge tone="warn">Needs a look</Badge>
+              </a>
+            {/if}
             {#if phase.format}<span class="faint">{phase.format.name}</span>{/if}
           </span>
         </div>
@@ -142,6 +154,7 @@
               <Badge tone={opened.view.state === 'Saved' ? 'success' : 'neutral'}>
                 {raceStateLabel(opened.view)}
               </Badge>
+              {#if needsLook(opened.view)}<Badge tone="warn">Needs a look</Badge>{/if}
               {#if opened.view.state !== 'Saved'}
                 <span class="faint">It does not count toward the results.</span>
               {/if}
@@ -307,6 +320,7 @@
                   <Badge tone={race.state === 'Saved' ? 'success' : 'neutral'}>
                     {raceStateLabel(race)}
                   </Badge>
+                  {#if needsLook(race)}<Badge tone="warn">Needs a look</Badge>{/if}
                   <span class="finish">
                     {#each finishOrder(race) as seat (`${seat.adapter}/${seat.seat}`)}
                       {@const laps = seat.laps.filter((lap) => !lap.restart).length}
@@ -408,6 +422,10 @@
     gap: var(--gf-space-2);
     flex-wrap: wrap;
     font-size: var(--gf-font-size-sm);
+  }
+  .look {
+    display: inline-flex;
+    text-decoration: none;
   }
   .scroll {
     overflow-x: auto;

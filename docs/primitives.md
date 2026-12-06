@@ -539,6 +539,10 @@ Results become official by **locking a phase**. Locking a phase locks everything
 - **Protests:** a protest is filed against a race and resolved once. A phase cannot be
   locked while it holds an open protest. There is no timed protest window; the lock is the
   cut-off.
+- **Needs a look** (Ryan, 2026-12-06): a saved race flagged "needs a look" still counts
+  while it waits. Results mark it. A phase cannot be locked while a race in it is flagged,
+  so nothing becomes official unlooked-at. Holding a flagged race out of results, or
+  holding bracket advancement on it, was considered and not built.
 - Single pilot mode never shows the lock or the protest tools.
 - When a ruling changes a finished heat that later lineups refer to: lineups that
   have not raced yet update by themselves. A heat that has already raced is flagged for the

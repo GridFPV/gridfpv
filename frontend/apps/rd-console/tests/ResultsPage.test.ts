@@ -316,6 +316,29 @@ describe('ResultsPage', () => {
     expect(screen.getByRole('table', { name: 'Results of Qualifying Heat 1' })).toBeVisible();
   });
 
+  it('marks a phase with a race that needs a look, and the race itself; it still counts', async () => {
+    const day = raceDay();
+    day.races[0] = { ...day.races[0], needs_marshal: true };
+    await open(day);
+    await fireEvent.change(picker(), { target: { value: 'quali' } });
+    const state = screen.getByTestId('result-state');
+    expect(state).toHaveTextContent('Provisional');
+    const mark = within(state).getByRole('link', { name: 'Needs a look' });
+    expect(mark).toHaveAttribute('title', 'Qualifying Heat 1 race 1');
+    expect(mark.getAttribute('href')).toContain('marshal');
+    // The ranking is unchanged: the race counts while it waits.
+    expect(screen.getByRole('table', { name: 'Results of Qualifying' })).toHaveTextContent('Ace');
+    // The heat beside it carries no mark.
+    await fireEvent.change(picker(), { target: { value: 'q-2' } });
+    expect(within(screen.getByTestId('result-state')).queryByText('Needs a look')).toBeNull();
+    // The race says so when opened.
+    await fireEvent.change(picker(), { target: { value: 'q-1' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Open Qualifying Heat 1 race 1' }));
+    expect(screen.getByRole('region', { name: 'Qualifying Heat 1 race 1' })).toHaveTextContent(
+      'Needs a look'
+    );
+  });
+
   it('says a locked phase is official', async () => {
     const day = raceDay();
     day.phases[3] = { ...day.phases[3], locked: true, locked_here: true };

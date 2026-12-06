@@ -13,6 +13,7 @@
   import ConfirmButton from '../lib/ConfirmButton.svelte';
   import ErrorBanner from '../lib/ErrorBanner.svelte';
   import { toProtocolError, type EventLive } from '../lib/eventLive.svelte.js';
+  import { lockRefusal } from '../lib/marshal.js';
   import {
     holdsOnlyRounds,
     isHeat,
@@ -90,6 +91,16 @@
     } finally {
       busy = false;
     }
+  }
+
+  /** Lock a phase, unless a race beneath it holds the lock up: then say which, by name. */
+  function lock(phase: PhaseId) {
+    const held = view ? lockRefusal(view, live.names, phase) : undefined;
+    if (held) {
+      error = { code: 'Refused', message: held };
+      return;
+    }
+    void act({ Record: { PhaseLocked: { phase } } });
   }
 
   let addingUnder = $state<PhaseId | undefined>(undefined);
@@ -188,7 +199,7 @@
             disabled={busy}
             title="Make the results official. Rulings are refused until it is unlocked."
             aria-label="Lock {own.def.label}"
-            onclick={() => act({ Record: { PhaseLocked: { phase: own.def.id } } })}>Lock</Button
+            onclick={() => lock(own.def.id)}>Lock</Button
           >
         {/if}
         {#if phaseRemovable(view, own)}
