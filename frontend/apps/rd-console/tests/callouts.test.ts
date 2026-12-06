@@ -273,6 +273,96 @@ describe('Caller', () => {
     expect(voice.said).toEqual(['Ana, lap 1, 30.00', 'Bee, lap 1, 31.00']);
   });
 
+  it('moves on by a timer when a line never reports and no lap follows it', () => {
+    vi.useFakeTimers();
+    try {
+      const voice = slowVoice();
+      const caller = new Caller(voice, () => Date.now());
+      caller.update('q-1#1', [row(0, 'Ana')], true);
+      caller.update('q-1#1', [row(0, 'Ana', 7)], true);
+      // The line is swallowed. The next lap comes while it is still thought to be said.
+      vi.advanceTimersByTime(4_000);
+      caller.update('q-1#1', [row(0, 'Ana', 7, 8)], true);
+      expect(voice.said).toEqual(['7.00']);
+      // Nothing else happens, and the waiting lap is still called, well inside its limit.
+      vi.advanceTimersByTime(LINE_STUCK_MS - 4_000 + 100);
+      expect(voice.cancel).toHaveBeenCalledTimes(1);
+      expect(voice.said).toEqual(['7.00', '8.00']);
+      expect(LINE_STUCK_MS).toBeLessThan(CALL_WITHIN_MS / 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('leaves a line alone that reports in time', () => {
+    vi.useFakeTimers();
+    try {
+      const voice = slowVoice();
+      const caller = new Caller(voice, () => Date.now());
+      caller.update('q-1#1', [row(0, 'Ana')], true);
+      caller.update('q-1#1', [row(0, 'Ana', 7)], true);
+      vi.advanceTimersByTime(2_000);
+      voice.finish();
+      vi.advanceTimersByTime(LINE_STUCK_MS * 3);
+      expect(voice.cancel).not.toHaveBeenCalled();
+      expect(voice.said).toEqual(['7.00']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('calls every lap of a pilot flying alone, even when lines are swallowed now and then', () => {
+    vi.useFakeTimers();
+    try {
+      const voice = slowVoice();
+      const caller = new Caller(voice, () => Date.now());
+      const flown: number[] = [];
+      caller.update('q-1#1', [row(0, 'Ana')], true);
+      for (let lap = 1; lap <= 20; lap++) {
+        // An 8 second lap. Every fourth line is swallowed; the rest take 1.5 seconds.
+        flown.push(8);
+        caller.update('q-1#1', [row(0, 'Ana', ...flown)], true);
+        vi.advanceTimersByTime(1_500);
+        if (lap % 4 !== 0) voice.finish();
+        vi.advanceTimersByTime(6_500);
+      }
+      expect(voice.said).toHaveLength(20);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('calls the lap that lands with the stop, and nothing added to the stopped race', () => {
+    const voice = speaker();
+    const caller = new Caller(voice);
+    caller.update('q-1#1', [row(0, 'Ana'), row(1, 'Bee')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30), row(1, 'Bee', 31)], true, undefined, true);
+    expect(voice.said).toEqual(['Ana, lap 1, 30.00', 'Bee, lap 1, 31.00']);
+    // A lap added by hand afterwards is not a lap just flown.
+    caller.update('q-1#1', [row(0, 'Ana', 30, 29), row(1, 'Bee', 31)], true, undefined, true);
+    expect(voice.said).toHaveLength(2);
+  });
+
+  it('recites nothing of a race it first sees stopped', () => {
+    const voice = speaker();
+    const caller = new Caller(voice);
+    caller.update('q-1#1', [row(0, 'Ana', 30)], true, undefined, true);
+    caller.update('q-1#1', [row(0, 'Ana', 30, 31)], true, undefined, true);
+    expect(voice.said).toEqual([]);
+  });
+
+  it('warms the engine up, but never over a line being said', () => {
+    const voice = { ...slowVoice(), warmUp: vi.fn() };
+    const caller = new Caller(voice, voice.now);
+    caller.warmUp();
+    expect(voice.warmUp).toHaveBeenCalledTimes(1);
+    caller.update('q-1#1', [row(0, 'Ana')], true);
+    caller.update('q-1#1', [row(0, 'Ana', 30)], true);
+    caller.warmUp();
+    expect(voice.warmUp).toHaveBeenCalledTimes(1);
+  });
+
   it('drops what was waiting when another race starts or callouts are switched off', () => {
     const voice = slowVoice();
     const caller = new Caller(voice, voice.now);

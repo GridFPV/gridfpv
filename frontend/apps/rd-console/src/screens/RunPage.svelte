@@ -17,6 +17,8 @@
    *
    * The buttons have keys (`lib/shortcuts.ts`), and each new lap is spoken
    * (`lib/callouts.ts`); both can be switched off for a browser that only shows the page.
+   * The start sound is chosen here too, and a seat's hole shot sounds a tone
+   * (`lib/startTone.ts`).
    */
   import { onDestroy, untrack } from 'svelte';
   import {
@@ -74,7 +76,17 @@
     readClock,
     type SeatRow
   } from '../lib/run.js';
-  import { StartCue, unlockAudio, type CuePhase } from '../lib/startTone.js';
+  import {
+    HoleShotCue,
+    START_SOUNDS,
+    StartCue,
+    readStartSound,
+    saveStartSound,
+    scheduleStartTone,
+    unlockAudio,
+    type CuePhase,
+    type StartSound
+  } from '../lib/startTone.js';
   import { runVideo } from '../lib/video.js';
   import DiscardDialog from './DiscardDialog.svelte';
   import { takesCheckIns } from '../lib/checkin.js';
@@ -307,7 +319,12 @@
   const clock = $derived(readClock(race, now));
 
   // ── The start tone ─────────────────────────────────────────────────────────
-  const cue = new StartCue();
+  let startSound = $state(readStartSound(globalThis.localStorage));
+  const cue = new StartCue((msUntilTone) => scheduleStartTone(msUntilTone, startSound));
+  function setStartSound(sound: StartSound) {
+    startSound = sound;
+    saveStartSound(globalThis.localStorage, sound);
+  }
   const cuePhase: CuePhase = $derived(
     race?.state === 'Staging' ? 'counting' : race ? 'started' : 'off'
   );
@@ -321,6 +338,20 @@
     );
   });
   onDestroy(() => cue.dispose());
+
+  // ── The hole shot tone ─────────────────────────────────────────────────────
+  const holeShots = new HoleShotCue();
+  $effect(() => {
+    const flying = race?.state === 'Staging' || race?.state === 'Running';
+    holeShots.update(
+      flying ? race?.race : undefined,
+      flying
+        ? (race?.seats ?? [])
+            .filter((seat) => seat.hole_shot !== undefined)
+            .map((seat) => `${seat.adapter}\u0000${seat.seat}`)
+        : []
+    );
+  });
 
   // ── Actions ────────────────────────────────────────────────────────────────
   let busy = $state(false);
@@ -363,6 +394,7 @@
     if (heatId === undefined) return;
     // The click is what lets the browser play sound.
     unlockAudio();
+    caller.warmUp();
     void act({ StartRace: { heat: heatId } });
   }
 
@@ -372,11 +404,13 @@
   $effect(() => {
     // A pilot's phonetic spelling, where they have one, is how their callsign is said.
     const pilots = live.pilots;
+    // A race that has just stopped is still given: its last lap often lands with the stop.
     caller.update(
-      race?.state === 'Running' ? race.race : undefined,
+      race?.state === 'Running' || race?.state === 'Stopped' ? race.race : undefined,
       rows,
       calloutsOn,
-      (row) => pilots.find((pilot) => pilot.id === row.pilot)?.phonetic
+      (row) => pilots.find((pilot) => pilot.id === row.pilot)?.phonetic,
+      race?.state === 'Stopped'
     );
   });
   onDestroy(() => caller.dispose());
@@ -738,6 +772,19 @@
             onchange={(e) => setCallouts(e.currentTarget.checked)}
           />
           Call out laps
+        </label>
+        <label class="option">
+          Start sound
+          <Select
+            size="sm"
+            value={startSound}
+            onchange={(e: Event) =>
+              setStartSound((e.currentTarget as HTMLSelectElement).value as StartSound)}
+          >
+            {#each START_SOUNDS as sound (sound.value)}
+              <option value={sound.value}>{sound.label}</option>
+            {/each}
+          </Select>
         </label>
         <button
           type="button"
