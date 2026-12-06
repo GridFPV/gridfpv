@@ -1,6 +1,6 @@
 /** The Marshal page's pure helpers: the to-do list, race names, lap rows and times. */
 import { describe, expect, it } from 'vitest';
-import type { LapView, ProtestView, RaceSeatView, SeatSignal } from '@gridfpv/types';
+import type { EventView, LapView, ProtestView, RaceSeatView, SeatSignal } from '@gridfpv/types';
 import {
   canRule,
   countedLaps,
