@@ -671,7 +671,7 @@ describe('a race on more than one start/finish timer', () => {
 });
 
 describe('what holds a lock up', () => {
-  const day = (races: Parameters<typeof eventView>[0]['races'], protests: ProtestView[] = []) =>
+  const day = (races: EventView['races'], protests: ProtestView[] = []) =>
     eventView({ phases, races, protests });
 
   it('is nothing when every race is saved, looked at and free of protests', () => {
